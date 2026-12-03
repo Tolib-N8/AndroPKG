@@ -39,6 +39,113 @@ final class LocalService {
         public String getInterfaceDescriptor() {
             return descriptor;
         }
+
+        /**
+         * A raw transaction (IBinder.transact with a Parcel the caller wrote, as AIDL's Stub.Proxy
+         * does): native code does this to reach system services without going through Java
+         * objects it could not trust (MangaLib's integrity check asks the package manager for
+         * its signatures this way). The code names the method (Stub.TRANSACTION_<name>); the
+         * arguments are read by their types, the result written as AIDL's Stub would.
+         */
+        @Override
+        protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags)
+                throws android.os.RemoteException {
+            Method m = transactionMethod(code);
+            if (m == null) return super.onTransact(code, data, reply, flags);
+            Object[] args;
+            try {
+                data.enforceInterface(descriptor);
+                Class<?>[] types = m.getParameterTypes();
+                args = new Object[types.length];
+                for (int i = 0; i < types.length; i++) args[i] = read(data, types[i]);
+            } catch (UnsupportedOperationException e) {
+                Log.w(TAG, descriptor + " transaction " + m.getName() + ": " + e.getMessage());
+                return false;
+            }
+            try {
+                Object r = m.invoke(iface, args);
+                if (reply != null) {
+                    reply.writeNoException();
+                    write(reply, m.getReturnType(), r);
+                }
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                Throwable t = e.getCause();
+                if (reply != null && t instanceof Exception) reply.writeException((Exception) t);
+                else throw new RuntimeException(t);
+            } catch (ReflectiveOperationException e) {
+                throw new RuntimeException(e);
+            }
+            return true;
+        }
+
+        private java.util.Map<Integer, Method> transactions;
+
+        private synchronized Method transactionMethod(int code) {
+            if (transactions == null) {
+                transactions = new java.util.HashMap<>();
+                try {
+                    Class<?> stub = Class.forName(descriptor + "$Stub", false, iface.getClass().getClassLoader());
+                    Class<?> itf = Class.forName(descriptor, false, iface.getClass().getClassLoader());
+                    for (java.lang.reflect.Field f : stub.getDeclaredFields()) {
+                        if (!f.getName().startsWith("TRANSACTION_") || f.getType() != int.class) continue;
+                        f.setAccessible(true);
+                        String name = f.getName().substring(12);
+                        for (Method m : itf.getMethods()) {
+                            if (m.getName().equals(name)) transactions.put(f.getInt(null), m);
+                        }
+                    }
+                } catch (ReflectiveOperationException e) {
+                    Log.w(TAG, "no transaction codes for " + descriptor, e);
+                }
+            }
+            return transactions.get(code);
+        }
+
+        private static Object read(android.os.Parcel p, Class<?> t) {
+            if (t == String.class) return p.readString();
+            if (t == int.class) return p.readInt();
+            if (t == long.class) return p.readLong();
+            if (t == boolean.class) return p.readBoolean();
+            if (t == float.class) return p.readFloat();
+            if (t == double.class) return p.readDouble();
+            if (t == byte[].class) return p.createByteArray();
+            if (t == int[].class) return p.createIntArray();
+            if (t == String[].class) return p.createStringArray();
+            if (t == IBinder.class) return p.readStrongBinder();
+            if (android.os.Parcelable.class.isAssignableFrom(t)) {
+                try {
+                    java.lang.reflect.Field f = t.getField("CREATOR");
+                    return p.readTypedObject((android.os.Parcelable.Creator<?>) f.get(null));
+                } catch (ReflectiveOperationException e) {
+                    throw new UnsupportedOperationException("no CREATOR in " + t.getName());
+                }
+            }
+            if (IInterface.class.isAssignableFrom(t)) {
+                IBinder b = p.readStrongBinder();
+                return b == null ? null : Hidden.callStatic(Hidden.cls(t.getName() + "$Stub"), "asInterface", b);
+            }
+            throw new UnsupportedOperationException("argument type " + t.getName());
+        }
+
+        private static void write(android.os.Parcel p, Class<?> t, Object v) {
+            if (t == void.class) return;
+            if (t == String.class) p.writeString((String) v);
+            else if (t == int.class) p.writeInt((Integer) v);
+            else if (t == long.class) p.writeLong((Long) v);
+            else if (t == boolean.class) p.writeBoolean((Boolean) v);
+            else if (t == float.class) p.writeFloat((Float) v);
+            else if (t == double.class) p.writeDouble((Double) v);
+            else if (t == byte[].class) p.writeByteArray((byte[]) v);
+            else if (t == int[].class) p.writeIntArray((int[]) v);
+            else if (t == String[].class) p.writeStringArray((String[]) v);
+            else if (t == IBinder.class) p.writeStrongBinder((IBinder) v);
+            else if (IInterface.class.isAssignableFrom(t)) p.writeStrongBinder(v == null ? null : ((IInterface) v).asBinder());
+            else if (android.os.Parcelable.class.isAssignableFrom(t) || v instanceof android.os.Parcelable) {
+                p.writeTypedObject((android.os.Parcelable) v, android.os.Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+            } else {
+                throw new UnsupportedOperationException("result type " + t.getName());
+            }
+        }
     }
 
     /** Returns the IBinder for `aidlInterface` backed by `impl`. */

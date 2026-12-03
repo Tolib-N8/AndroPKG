@@ -118,9 +118,18 @@ static int linux_clock_to_darwin(long id, clockid_t *out) {
     }
 }
 
+// The NDK layer's emulation of the whole syscall surface (ndk-libs libc_core.c sets it): raw
+// `svc` instructions in app libraries (rewritten by the converter to reach this function) get
+// the same files, sockets, mmap and ioctls as syscall(). It returns ANDROPKG_SYSCALL_UNHANDLED
+// for numbers it has no emulation of; this function's own cases are the fallback.
+long (*andropkg_syscall_hook)(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+
 long andropkg_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
-    (void)a3; (void)a4; (void)a5;
     atomic_fetch_add_explicit(&andropkg_syscall_count, 1, memory_order_relaxed);
+    if (andropkg_syscall_hook) {
+        long r = andropkg_syscall_hook(nr, a0, a1, a2, a3, a4, a5);
+        if (r != ANDROPKG_SYSCALL_UNHANDLED) return r;
+    }
     switch (nr) {
     case NR_read: return ret(read((int)a0, (void *)a1, (size_t)a2));
     case NR_write: return ret(write((int)a0, (const void *)a1, (size_t)a2));

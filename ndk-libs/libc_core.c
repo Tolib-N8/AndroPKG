@@ -423,6 +423,25 @@ static sysfn syscall_wrapper(long nr) {
     return NULL;
 }
 
+// Raw `svc` instructions (anti-tamper code makes syscalls without libc) reach the shim's
+// andropkg_syscall, which asks this first: the same emulation syscall() gets. Linux convention:
+// the result, or -errno.
+static long svc_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    static int trace = -1;
+    if (trace < 0) trace = getenv("ANDROPKG_LOG_SVC") != NULL;
+    sysfn f = syscall_wrapper(nr);
+    if (trace) ndk_log(NDK_LOG_INFO, "svc %ld (%lx, %lx, %lx)%s", nr, a0, a1, a2, f ? "" : " -> shim");
+    if (!f) return ANDROPKG_SYSCALL_UNHANDLED;
+    errno = 0;
+    long r = f(a0, a1, a2, a3, a4, a5);
+    bool wide = nr == 222 || nr == 62 || nr == 206 || nr == 207;  // mmap, lseek, sendto, recvfrom
+    if (!wide) r = (long)(int)r;
+    if (r == -1 && errno != 0) return -(long)errno;  // (errno holds the Linux value: ndk_fix_errno)
+    return r;
+}
+
+__attribute__((constructor)) static void install_svc_syscalls(void) { andropkg_syscall_hook = svc_syscall; }
+
 NDK_EXPORT long bionic_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     sysfn f = syscall_wrapper(nr);
     if (f) {  // (errno set by it)

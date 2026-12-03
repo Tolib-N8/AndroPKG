@@ -116,6 +116,15 @@ public final class AndroPkgSystem {
         // hwui's GPU pipeline (RenderThread over Metal) is ported.
         Hidden.setStaticField(Hidden.cls("android.view.ThreadedRenderer"), "sRendererEnabled", false);
         parsePackage();
+        // The app's APKs, for /proc/self/maps (ndk-libs linker.c): on Android they are mapped
+        // (ART maps the dex files from them), and integrity checks find their APK there.
+        try {
+            StringBuilder apks = new StringBuilder(appInfo.sourceDir != null ? appInfo.sourceDir : apkPath);
+            if (appInfo.splitSourceDirs != null) for (String sp : appInfo.splitSourceDirs) apks.append(':').append(sp);
+            android.system.Os.setenv("ANDROPKG_APP_APKS", apks.toString(), true);
+        } catch (Exception e) {
+            Log.w(TAG, "ANDROPKG_APP_APKS", e);
+        }
         String iconOut = System.getenv("ANDROPKG_RENDER_ICON");
         if (iconOut != null) {
             if (!renderIcon(iconOut, 1024)) System.exit(1);

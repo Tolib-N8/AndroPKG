@@ -20,6 +20,12 @@ int andropkg_errno_to_linux(int darwin_errno);
 /// Count of syscalls handled (diagnostics / tests).
 extern _Atomic uint64_t andropkg_syscall_count;
 
+// The NDK layer's syscall emulation (see shim/src/syscall.c): the result, or
+// ANDROPKG_SYSCALL_UNHANDLED for a number it does not emulate.
+#define ANDROPKG_SYSCALL_UNHANDLED ((long)0x8000000000000000L)
+extern long (*andropkg_syscall_hook)(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+
 #ifdef __cplusplus
 }
 #endif
+

@@ -547,6 +547,10 @@ const char *ndk_virtual_file(const char *path, char *buf, size_t n) {
         return buf;
     }
     if (!strcmp(path, "/proc/self/cmdline")) return "app_process64";
+    if (!strcmp(path, "/proc/self/maps") || !strcmp(path, "/proc/thread-self/maps")) {
+        extern const char *ndk_proc_maps(void);  // linker.c
+        return ndk_proc_maps();
+    }
     if (!strcmp(path, "/proc/self/status") || !strcmp(path, "/proc/thread-self/status")) {
         extern size_t andropkg_proc_status(char *, size_t);  // runtime/compat/src/paths.cc
         andropkg_proc_status(buf, n);

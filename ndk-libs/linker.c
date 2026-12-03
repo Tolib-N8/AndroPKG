@@ -428,6 +428,58 @@ NDK_EXPORT int bionic_dl_iterate_phdr(int (*cb)(struct bionic_dl_phdr_info *, si
     return r;
 }
 
+// ---- /proc/self/maps ------------------------------------------------------------------------
+
+/// /proc/self/maps as Linux writes it, for the loaded Android libraries (one line per PT_LOAD
+/// segment, at its real address) plus the process image and stack apps expect to see.
+/// Integrity checks read it to find their own library; there is no /proc on Darwin. The text
+/// stays valid until the next call.
+const char *ndk_proc_maps(void) {
+    static char *buf;
+    static size_t cap;
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&m);
+    size_t len = 0;
+#define MAPS_APPEND(...) do { \
+        int _n = snprintf(NULL, 0, __VA_ARGS__); \
+        if (len + (size_t)_n + 1 > cap) { cap = (len + (size_t)_n + 1) * 2 + 4096; buf = realloc(buf, cap); } \
+        snprintf(buf + len, cap - len, __VA_ARGS__); len += (size_t)_n; } while (0)
+    MAPS_APPEND("%s", "");
+    MAPS_APPEND("5c00000000-5c00004000 r--p 00000000 fd:00 2048 /system/bin/app_process64\n");
+    MAPS_APPEND("5c00004000-5c00008000 r-xp 00004000 fd:00 2048 /system/bin/app_process64\n");
+    // The app's APKs (AndroPkgSystem sets ANDROPKG_APP_APKS: base, then splits), mapped as ART
+    // maps the dex files in them.
+    const char *apks = getenv("ANDROPKG_APP_APKS");
+    for (int k = 0; apks && *apks; k++) {
+        const char *e = strchr(apks, ':');
+        size_t pl = e ? (size_t)(e - apks) : strlen(apks);
+        unsigned long at = 0x6f00000000ul + (unsigned long)k * 0x10000000ul;
+        MAPS_APPEND("%lx-%lx r--p 00000000 fd:00 %d %.*s\n", at, at + 0x400000, 3072 + k, (int)pl, apks);
+        apks = e ? e + 1 : NULL;
+    }
+    lock();
+    size_t n = atomic_load(&g_nlibs);
+    for (size_t i = 0; i < n; i++) {
+        ndk_lib *l = g_libs[i];
+        int phnum = 0;
+        uintptr_t base = apk_image_base(l->img);
+        const Elf64_Phdr *ph = (const Elf64_Phdr *)apk_image_phdr(l->img, &phnum);
+        for (int k = 0; ph && k < phnum; k++) {
+            if (ph[k].p_type != 1 /* PT_LOAD */) continue;
+            uintptr_t start = (base + ph[k].p_vaddr) & ~(uintptr_t)0xfff;
+            uintptr_t end = (base + ph[k].p_vaddr + ph[k].p_memsz + 0xfff) & ~(uintptr_t)0xfff;
+            MAPS_APPEND("%lx-%lx %c%c%cp %08lx fd:00 %zu %s\n", (unsigned long)start, (unsigned long)end,
+                        ph[k].p_flags & 4 ? 'r' : '-', ph[k].p_flags & 2 ? 'w' : '-', ph[k].p_flags & 1 ? 'x' : '-',
+                        (unsigned long)(ph[k].p_offset & ~(uint64_t)0xfff), 4096 + i, l->path);
+        }
+    }
+    unlock();
+    MAPS_APPEND("7ff0000000-7ff0800000 rw-p 00000000 00:00 0 [stack]\n");
+#undef MAPS_APPEND
+    pthread_mutex_unlock(&m);
+    return buf;
+}
+
 // ---- ART: System.loadLibrary of an Android ELF (runtime/patches/art.patch) -------------------
 
 void ndk_jni_install(void);
