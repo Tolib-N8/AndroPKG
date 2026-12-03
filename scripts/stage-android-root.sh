@@ -34,8 +34,12 @@ cp -R "$pb/apex-etc/com.android.tzdata/." "$out/apex/com.android.tzdata/etc/"
 mkdir -p "$out/apex/com.android.conscrypt"
 cp -R "$pb/cacerts" "$out/apex/com.android.conscrypt/cacerts"
 cp "$root/build/services/services.dex" "$out/system/framework/andropkg-services.dex"
-# ANDROPKG_STAGE_ONLY=<name>: only that app (an IPA of one app, scripts/convert-ipa.sh).
+# ANDROPKG_STAGE_ONLY=<name>: only that app (an IPA of one app, scripts/convert-ipa.sh; the
+# runner's --apk). ANDROPKG_STAGE_ONLY=- : no apps (the runner's plain-Java tests). Unset: all.
+# The apps of an earlier staging are removed: the iPhone gets what is asked for, nothing more.
 only="${ANDROPKG_STAGE_ONLY:-}"
+rm -rf "$out/test" "$out/native"
+mkdir -p "$out/test"
 for a in "$root"/build/apps/*.apk "$root"/build/apps-ext/*.apk; do
   [ -f "$a" ] || continue
   [ -z "$only" ] || [ "$(basename "$a" .apk)" = "$only" ] || continue
@@ -51,7 +55,7 @@ for d in "$root"/build/apps-ext/*/; do
   if [ -z "${ANDROPKG_NO_PREVERIFY:-}" ] && [ -d "$d/oat" ]; then cp -R "$d/oat" "$out/test/$n/"; fi
 done
 for t in "$root"/build/tests/*/classes.dex; do
-  [ -z "$only" ] || break
+  [ -z "$only" ] || [ "$only" = - ] || break
   cp "$t" "$out/test/$(basename "$(dirname "$t")").dex"
 done
 du -sh "$out"

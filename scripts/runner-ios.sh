@@ -30,6 +30,11 @@ if [ -z "${ANDROPKG_NO_PREVERIFY:-}" ]; then
     done
   fi
 fi
+# Only the app being run goes to the iPhone (its storage is limited); ANDROPKG_STAGE_ALL=1
+# bundles every APK in build/apps and build/apps-ext.
+if [ -z "${ANDROPKG_STAGE_ALL:-}" ]; then
+  if [ "${1:-}" = --apk ]; then export ANDROPKG_STAGE_ONLY="$2"; else export ANDROPKG_STAGE_ONLY=-; fi
+fi
 "$root/scripts/stage-android-root.sh" "$root/build/ios-stage" >/dev/null
 # Native code of every staged APK: converted + signed with the development identity, inside the
 # app bundle (android-root/native/<apk>/), where the host points nativeLibraryDir.
