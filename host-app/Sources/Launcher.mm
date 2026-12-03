@@ -196,9 +196,24 @@ BOOL AndropkgImportApk(NSURL* url, NSString** error) {
   c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
   return c;
 }
+- (void)viewDidAppear:(BOOL)animated {
+  [super viewDidAppear:animated];
+  // An app another one asked to open (a store's "Open"; AndropkgOpenAppAfterRelaunch).
+  NSString* next = [NSUserDefaults.standardUserDefaults stringForKey:AndropkgOpenNextKey];
+  if (!next) return;
+  [NSUserDefaults.standardUserDefaults removeObjectForKey:AndropkgOpenNextKey];
+  for (AndropkgApp* a in self.apps) {
+    if ([a.path isEqualToString:next]) {
+      [self openApp:a];
+      return;
+    }
+  }
+}
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip {
   [t deselectRowAtIndexPath:ip animated:YES];
-  AndropkgApp* a = self.apps[ip.row];
+  [self openApp:self.apps[ip.row]];
+}
+- (void)openApp:(AndropkgApp*)a {
   if (a.needsNative && ![AndropkgNativeInstaller isPreparedWithApp:a.name]) {
     if (!AndropkgNativeInstaller.hasCertificate) {
       [self askForCertificate:a.label];
@@ -424,25 +439,62 @@ UIViewController* AndropkgLauncherController(void (^open)(NSString* apkPath)) {
 }
 @end
 
+void AndropkgSuspendAndExit(void) {
+  // To the iOS home screen (the scene's background notification pauses and stops the app),
+  // then end the process once the app has had a moment to save.
+  // (A background task keeps the process running there: a suspended app's timers wait until it
+  // is opened again, which then ended it under the user.)
+  UIApplication* app = UIApplication.sharedApplication;
+  [app beginBackgroundTaskWithName:@"andropkg.home" expirationHandler:^{ exit(0); }];
+  SEL suspend = NSSelectorFromString(@"suspend");
+  if ([app respondsToSelector:suspend]) {
+    ((void (*)(id, SEL))[app methodForSelector:suspend])(app, suspend);
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ exit(0); });
+}
+
+NSString* const AndropkgOpenNextKey = @"andropkg.openNext";
+
 void AndropkgAddHomeButton(UIView* root) {
   AndropkgHomeButton* b = [AndropkgHomeButton new];
   __weak AndropkgHomeButton* weak = b;
   b.home = ^{
     weak.hidden = YES;
-    // To the iOS home screen (the scene's background notification pauses and stops the app),
-    // then end the process once the app has had a moment to save.
-    // (A background task keeps the process running there: a suspended app's timers wait until it
-    // is opened again, which then ended it under the user.)
-    UIApplication* app = UIApplication.sharedApplication;
-    [app beginBackgroundTaskWithName:@"andropkg.home" expirationHandler:^{ exit(0); }];
-    SEL suspend = NSSelectorFromString(@"suspend");
-    if ([app respondsToSelector:suspend]) {
-      ((void (*)(id, SEL))[app methodForSelector:suspend])(app, suspend);
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ exit(0); });
+    AndropkgSuspendAndExit();
   };
   [root addSubview:b];
   dispatch_async(dispatch_get_main_queue(), ^{ [b layoutInSuperview]; });
   b.autoresizingMask = UIViewAutoresizingNone;
+}
+
+// Another app asked to open an installed one (runtime/media/notifications.mm, HostBridge):
+// one ART per process, so after the user agrees AndroPkg goes to the home screen and ends;
+// opened again, the launcher starts that app right away.
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_open_app(const char* path) {
+  NSString* p = @(path);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSString* name = p.lastPathComponent.stringByDeletingPathExtension;
+    NSString* label = [NSString stringWithContentsOfFile:[AndropkgMetaDir(name) stringByAppendingPathComponent:@"label"]
+                                                encoding:NSUTF8StringEncoding error:nil];
+    if (!label.length) label = name;
+    UIWindow* window = nil;
+    for (UIScene* sc in UIApplication.sharedApplication.connectedScenes) {
+      if ([sc isKindOfClass:UIWindowScene.class]) window = ((UIWindowScene*)sc).windows.firstObject;
+    }
+    UIViewController* top = window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    UIAlertController* a = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"Открыть «%@»?", label]
+                         message:@"AndroPkg закроет текущее приложение и свернётся. Откройте AndroPkg снова — "
+                                 @"запустится выбранное."
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Открыть" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+      [NSUserDefaults.standardUserDefaults setObject:p forKey:AndropkgOpenNextKey];
+      [NSUserDefaults.standardUserDefaults synchronize];
+      AndropkgSuspendAndExit();
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [top presentViewController:a animated:YES completion:nil];
+  });
 }

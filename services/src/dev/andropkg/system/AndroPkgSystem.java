@@ -570,6 +570,16 @@ public final class AndroPkgSystem {
                 // A system settings screen (android.settings.*): Android always has the Settings
                 // app, so apps open them without checking; there is none here. Started, as far as
                 // the app can tell (an ActivityNotFoundException would end most of them).
+                // Another installed app (an app store's "Open", getLaunchIntentForPackage): the
+                // host switches to it.
+                String pkg = intent.getPackage() != null ? intent.getPackage()
+                        : intent.getComponent() != null ? intent.getComponent().getPackageName() : null;
+                java.io.File apk = pkg != null && !pkg.equals(appInfo.packageName) ? PackageInstallerImpl.apkOf(pkg) : null;
+                if (apk != null) {
+                    java.io.File target = apk.getName().equals("base.apk") ? apk.getParentFile() : apk;
+                    Log.i(TAG, "open " + pkg + " (" + target + ")");
+                    if (HostBridge.openApp(target.getPath())) return 0;  // START_SUCCESS
+                }
                 String action = intent.getAction();
                 if (action != null && action.startsWith("android.settings.")) {
                     Log.w(TAG, "no settings screen for " + intent + " (ignored)");

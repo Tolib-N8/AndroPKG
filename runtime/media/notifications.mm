@@ -6,6 +6,7 @@
 // (andropkg_notification_opened), and the app's contentIntent is sent from Java.
 // Media and ongoing notifications are not posted: the lock screen's Now Playing stands for a
 // player's notification (audio_track.mm).
+#include <dlfcn.h>
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
 
@@ -126,4 +127,24 @@ extern "C" __attribute__((visibility("default"))) void andropkg_notification_ope
     }
   }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ DeliverOpen(k); });
+}
+
+// dev.andropkg.system.HostBridge.nativeOpenApp(path): another installed app is to be opened (an
+// app store's "Open"). One ART per process: the host (host-app main.mm) asks, then relaunches
+// into it. A host without that function (the Mac's dalvikvm) logs it.
+static void hb_open_app(JNIEnv* env, jclass, jstring jpath) {
+  std::string path = Utf(env, jpath);
+  auto open = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "andropkg_host_open_app"));
+  if (open == nullptr) {
+    NSLog(@"andropkg: open app %s: not supported by this host", path.c_str());
+    return;
+  }
+  open(path.c_str());
+}
+
+void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
+  static const JNINativeMethod kMethods[] = {
+      {const_cast<char*>("nativeOpenApp"), const_cast<char*>("(Ljava/lang/String;)V"), reinterpret_cast<void*>(hb_open_app)},
+  };
+  if (env->RegisterNatives(c, kMethods, 1) != JNI_OK) env->ExceptionClear();
 }

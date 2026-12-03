@@ -27,6 +27,7 @@
 #include "jni_defaults.h"
 
 void andropkg_bind_notifications(JNIEnv* env, jclass c);  // notifications.mm
+void andropkg_bind_host_bridge(JNIEnv* env, jclass c);  // notifications.mm
 
 namespace {
 
@@ -765,6 +766,10 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
   if (jclass n = LoadServicesClass(env, "dev.andropkg.system.NotificationManagerImpl")) {
     andropkg_bind_notifications(env, n);  // (notifications.mm)
     env->DeleteLocalRef(n);
+  }
+  if (jclass h = LoadServicesClass(env, "dev.andropkg.system.HostBridge")) {
+    andropkg_bind_host_bridge(env, h);  // (notifications.mm)
+    env->DeleteLocalRef(h);
   }
   InstallRemoteCommands();
   env->CallStaticVoidMethod(c, env->GetStaticMethodID(c, "onHostReady", "()V"));

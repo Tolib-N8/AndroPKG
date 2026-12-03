@@ -17,3 +17,7 @@ void AndropkgAddHomeButton(UIView* root);
 void AndropkgCertificateOpened(NSURL* url);
 // Where the app's native libraries are when converted on the device (may not exist).
 NSString* AndropkgDeviceNativeDir(NSString* name);
+// Takes AndroPkg to the home screen and ends it (the Android app is paused and stopped first).
+void AndropkgSuspendAndExit(void);
+// NSUserDefaults key: the app (path) the launcher opens on its next start.
+extern NSString* const AndropkgOpenNextKey;
