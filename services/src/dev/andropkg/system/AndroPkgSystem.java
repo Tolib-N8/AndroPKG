@@ -575,6 +575,10 @@ public final class AndroPkgSystem {
                 String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flags,
                 Object profilerInfo, Bundle options) {
             ActivityInfo info = ActivityStack.resolve(intent);
+            if (info == null && PhotoPicker.isPickIntent(intent)) {
+                // Choose a photo/video from the gallery -> the iOS photo picker.
+                return stack.startPicker(intent, resultTo, resultWho, requestCode) ? 0 : -92;
+            }
             if (info == null) {
                 // A system settings screen (android.settings.*): Android always has the Settings
                 // app, so apps open them without checking; there is none here. Started, as far as

@@ -297,6 +297,58 @@ final class ActivityStack {
                 forward, false);
     }
 
+    /**
+     * A gallery pick (ACTION_GET_CONTENT / PICK / PICK_IMAGES): shown as the iOS photo picker
+     * instead of a real activity. The calling activity is paused, as it would be for a chooser,
+     * and gets its onActivityResult when the picker returns (content:// URIs, or CANCELED).
+     */
+    synchronized boolean startPicker(Intent intent, IBinder resultTo, String resultWho, int requestCode) {
+        final Record caller = resultTo != null ? find(resultTo) : null;
+        final boolean images = PhotoPicker.imagesOnly(intent);
+        final boolean multiple = PhotoPicker.allowsMultiple(intent);
+        final String who = resultWho;
+        final int code = requestCode;
+        int reqId = PhotoPicker.register(paths -> onPicked(caller, who, code, images, multiple, paths));
+        if (caller != null) AndroPkgSystem.schedule(caller.token, null, pauseItem(false));
+        if (!HostBridge.pickMedia(reqId, multiple, images)) PhotoPicker.deliver(reqId, null);  // no host: cancel
+        return true;
+    }
+
+    private void onPicked(Record caller, String resultWho, int requestCode, boolean images, boolean multiple,
+            String[] paths) {
+        synchronized (this) {
+            int resultCode = 0;  // RESULT_CANCELED
+            Intent data = null;
+            if (paths != null && paths.length > 0) {
+                MediaStoreProvider ms = MediaStoreProvider.instance();
+                List<android.net.Uri> uris = new ArrayList<>();
+                for (String p : paths) {
+                    android.net.Uri u = ms != null ? ms.addPicked(new java.io.File(p)) : null;
+                    if (u != null) uris.add(u);
+                }
+                if (!uris.isEmpty()) {
+                    resultCode = -1;  // RESULT_OK
+                    data = new Intent();
+                    data.setData(uris.get(0));
+                    data.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    if (multiple || uris.size() > 1) {
+                        android.content.ClipData clip = new android.content.ClipData("picked",
+                                new String[] {images ? "image/*" : "*/*"}, new android.content.ClipData.Item(uris.get(0)));
+                        for (int i = 1; i < uris.size(); i++) clip.addItem(new android.content.ClipData.Item(uris.get(i)));
+                        data.setClipData(clip);
+                    }
+                }
+            }
+            Log.i(TAG, "picker result " + (resultCode == -1 ? "OK " + (data != null ? data.getData() : null) : "CANCELED"));
+            if (caller != null && requestCode >= 0 && stack.contains(caller)) {
+                caller.stopped = false;
+                caller.pendingResults.add(Hidden.newInstance(Hidden.cls("android.app.ResultInfo"),
+                        resultWho, requestCode, resultCode, data));
+                AndroPkgSystem.schedule(caller.token, takeResults(caller), resumeItem(false));
+            }
+        }
+    }
+
     /** ActivityInfo.isTranslucentOrFloating, from the activity's theme. */
     static boolean isTranslucentOrFloating(ActivityInfo info) {
         try {

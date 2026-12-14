@@ -11,6 +11,7 @@
 // (android-root/native/<name>, scripts/convert-ipa.sh) or here, the first time it opens, with
 // the signing certificate imported once (Sources/NativeInstaller.swift).
 #import <UIKit/UIKit.h>
+#import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #import "AndroPkgRunner-Swift.h"
@@ -496,5 +497,105 @@ extern "C" __attribute__((visibility("default"), used)) void andropkg_host_open_
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
     [top presentViewController:a animated:YES completion:nil];
+  });
+}
+
+
+// ---- the photo picker (HostBridge.nativePickMedia -> andropkg_media_picked) ------------------
+// An app's gallery intent (ACTION_GET_CONTENT / PICK_IMAGES) is shown as PHPickerViewController.
+// Chosen images are written as JPEG into shared storage (so any Android app can decode them,
+// not HEIC), and their paths go back to the runtime, which returns content:// URIs.
+
+extern "C" void andropkg_media_picked(int requestId, const char* const* paths, int count);
+
+@interface AndropkgPickerDelegate : NSObject <PHPickerViewControllerDelegate>
+@property(nonatomic) int requestId;
+@property(nonatomic, strong) AndropkgPickerDelegate* selfRef;  // alive until the pick finishes
+@end
+
+@implementation AndropkgPickerDelegate
+- (void)deliver:(NSArray<NSString*>*)paths {
+  NSUInteger n = paths.count;
+  const char** c = (const char**)calloc(n ? n : 1, sizeof(char*));
+  for (NSUInteger i = 0; i < n; i++) c[i] = paths[i].fileSystemRepresentation;
+  andropkg_media_picked(self.requestId, c, (int)n);
+  free(c);
+  self.selfRef = nil;  // release
+}
+
+- (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
+  [picker dismissViewControllerAnimated:YES completion:nil];
+  if (results.count == 0) {
+    [self deliver:@[]];
+    return;
+  }
+  NSString* storage = @(getenv("ANDROPKG_STORAGE_DIR") ?: "");
+  NSString* dir = [storage stringByAppendingPathComponent:@"Pictures/andropkg"];
+  [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSMutableArray<NSString*>* paths = [NSMutableArray array];
+  NSLock* lock = [NSLock new];
+  dispatch_group_t group = dispatch_group_create();
+  for (PHPickerResult* r in results) {
+    NSItemProvider* ip = r.itemProvider;
+    NSString* base = [NSString stringWithFormat:@"IMG_%@", NSUUID.UUID.UUIDString];
+    if ([ip canLoadObjectOfClass:UIImage.class]) {
+      dispatch_group_enter(group);
+      [ip loadObjectOfClass:UIImage.class completionHandler:^(id<NSItemProviderReading> obj, NSError* err) {
+        UIImage* img = (UIImage*)obj;
+        if (img) {
+          NSData* jpeg = UIImageJPEGRepresentation(img, 0.9);
+          NSString* path = [dir stringByAppendingPathComponent:[base stringByAppendingString:@".jpg"]];
+          if ([jpeg writeToFile:path atomically:YES]) {
+            [lock lock]; [paths addObject:path]; [lock unlock];
+          }
+        } else {
+          NSLog(@"andropkg: picker image load failed: %@", err);
+        }
+        dispatch_group_leave(group);
+      }];
+    } else if ([ip hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
+      dispatch_group_enter(group);
+      [ip loadFileRepresentationForTypeIdentifier:UTTypeMovie.identifier
+                               completionHandler:^(NSURL* url, NSError* err) {
+        if (url) {
+          NSString* path = [dir stringByAppendingPathComponent:[base stringByAppendingString:@".mp4"]];
+          [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+          if ([NSFileManager.defaultManager copyItemAtPath:url.path toPath:path error:nil]) {
+            [lock lock]; [paths addObject:path]; [lock unlock];
+          }
+        }
+        dispatch_group_leave(group);
+      }];
+    }
+  }
+  dispatch_group_notify(group, dispatch_get_main_queue(), ^{ [self deliver:paths]; });
+}
+@end
+
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_pick_media(int requestId, bool multiple,
+                                                                                      bool imagesOnly) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    PHPickerConfiguration* cfg = [[PHPickerConfiguration alloc] init];
+    cfg.selectionLimit = multiple ? 0 : 1;
+    cfg.filter = imagesOnly ? [PHPickerFilter imagesFilter]
+                            : [PHPickerFilter anyFilterMatchingSubfilters:@[ PHPickerFilter.imagesFilter,
+                                                                             PHPickerFilter.videosFilter ]];
+    PHPickerViewController* picker = [[PHPickerViewController alloc] initWithConfiguration:cfg];
+    AndropkgPickerDelegate* d = [AndropkgPickerDelegate new];
+    d.requestId = requestId;
+    d.selfRef = d;
+    picker.delegate = d;
+    UIWindow* window = nil;
+    for (UIScene* sc in UIApplication.sharedApplication.connectedScenes) {
+      if ([sc isKindOfClass:UIWindowScene.class]) window = ((UIWindowScene*)sc).windows.firstObject;
+    }
+    UIViewController* top = window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    if (top) {
+      [top presentViewController:picker animated:YES completion:nil];
+    } else {
+      andropkg_media_picked(requestId, NULL, 0);
+      d.selfRef = nil;
+    }
   });
 }

@@ -34,6 +34,11 @@ import java.util.Locale;
  */
 final class MediaStoreProvider {
     static final String AUTHORITY = "media";
+    private static volatile MediaStoreProvider instance;
+    static MediaStoreProvider instance() { return instance; }
+
+    MediaStoreProvider() { instance = this; }
+
     private static final String TAG = "andropkg";
     private static final String ROOT = StorageManagerImpl.PRIMARY;
     private static final int TYPE_NONE = 0, TYPE_IMAGE = 1, TYPE_AUDIO = 2, TYPE_VIDEO = 3;
@@ -132,6 +137,28 @@ final class MediaStoreProvider {
         if (mime.startsWith("image/")) return TYPE_IMAGE;
         if (mime.startsWith("video/")) return TYPE_VIDEO;
         return TYPE_NONE;
+    }
+
+    /**
+     * Indexes a file just written into shared storage (the photo picker's result) and returns
+     * its content:// URI, which the app opens as it would any gallery item.
+     */
+    synchronized android.net.Uri addPicked(File f) {
+        if (!f.isFile()) return null;
+        SQLiteDatabase d = db();
+        generation++;
+        index(f);
+        try (Cursor c = d.rawQuery("SELECT _id, media_type FROM files WHERE _data=?", new String[] {f.getPath()})) {
+            if (!c.moveToFirst()) return null;
+            long id = c.getLong(0);
+            int type = c.getInt(1);
+            android.net.Uri base =
+                    type == TYPE_VIDEO ? android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    : type == TYPE_AUDIO ? android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                    : type == TYPE_IMAGE ? android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    : android.provider.MediaStore.Files.getContentUri("external");
+            return android.content.ContentUris.withAppendedId(base, id);
+        }
     }
 
     private void index(File f) {

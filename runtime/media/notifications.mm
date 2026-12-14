@@ -21,6 +21,8 @@ namespace {
 JavaVM* gVm;
 jclass gNotifications;   // dev.andropkg.system.NotificationManagerImpl (global)
 jmethodID gOpened;       // static void hostOpened(String key)
+jclass gBridge;          // dev.andropkg.system.HostBridge (global)
+jmethodID gMediaPicked;  // static void onMediaPicked(int, String[])
 std::mutex gLock;
 std::vector<std::string> gPendingOpens;  // taps before the runtime was bound
 
@@ -142,9 +144,50 @@ static void hb_open_app(JNIEnv* env, jclass, jstring jpath) {
   open(path.c_str());
 }
 
+// dev.andropkg.system.HostBridge.nativePickMedia: show the iOS photo picker. The host answers
+// later through andropkg_media_picked. False where the host has no picker (the Mac's dalvikvm).
+static jboolean hb_pick_media(JNIEnv*, jclass, jint request_id, jboolean multiple, jboolean images_only) {
+  auto pick = reinterpret_cast<void (*)(int, bool, bool)>(dlsym(RTLD_DEFAULT, "andropkg_host_pick_media"));
+  if (pick == nullptr) return JNI_FALSE;
+  pick(static_cast<int>(request_id), multiple == JNI_TRUE, images_only == JNI_TRUE);
+  return JNI_TRUE;
+}
+
 void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
   static const JNINativeMethod kMethods[] = {
       {const_cast<char*>("nativeOpenApp"), const_cast<char*>("(Ljava/lang/String;)V"), reinterpret_cast<void*>(hb_open_app)},
+      {const_cast<char*>("nativePickMedia"), const_cast<char*>("(IZZ)Z"), reinterpret_cast<void*>(hb_pick_media)},
   };
-  if (env->RegisterNatives(c, kMethods, 1) != JNI_OK) env->ExceptionClear();
+  if (env->RegisterNatives(c, kMethods, 2) != JNI_OK) {
+    env->ExceptionClear();
+    return;
+  }
+  env->GetJavaVM(&gVm);
+  std::lock_guard<std::mutex> g(gLock);
+  gBridge = static_cast<jclass>(env->NewGlobalRef(c));
+  gMediaPicked = env->GetStaticMethodID(c, "onMediaPicked", "(I[Ljava/lang/String;)V");
+}
+
+// The host: the photo picker finished. `paths` are the chosen files (NULL/empty = cancelled),
+// already copied into shared storage.
+extern "C" __attribute__((visibility("default"))) void andropkg_media_picked(int request_id,
+                                                                             const char* const* paths, int count) {
+  JNIEnv* env = nullptr;
+  jclass bridge;
+  jmethodID method;
+  {
+    std::lock_guard<std::mutex> g(gLock);
+    bridge = gBridge;
+    method = gMediaPicked;
+  }
+  if (gVm == nullptr || bridge == nullptr || gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+  jobjectArray arr = env->NewObjectArray(count < 0 ? 0 : count, env->FindClass("java/lang/String"), nullptr);
+  for (int i = 0; i < count; i++) {
+    jstring s = env->NewStringUTF(paths[i] ? paths[i] : "");
+    env->SetObjectArrayElement(arr, i, s);
+    env->DeleteLocalRef(s);
+  }
+  env->CallStaticVoidMethod(bridge, method, request_id, arr);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->DeleteLocalRef(arr);
 }

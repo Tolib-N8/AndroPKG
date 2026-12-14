@@ -13,6 +13,8 @@ final class HostBridge {
 
     private static native void nativeOpenApp(String path);
 
+    private static native boolean nativePickMedia(int requestId, boolean multiple, boolean imagesOnly);
+
     /**
      * Opens another installed app (its APK, or a split install's directory): one ART per
      * process, so the host asks the user, then relaunches into it. False where the host can't.
@@ -25,5 +27,28 @@ final class HostBridge {
             Log.w(TAG, "cannot open " + path + " from here (no host bridge)");
             return false;
         }
+    }
+
+    /** Shows the host photo picker; false where the host has none (the Mac's dalvikvm). */
+    static boolean pickMedia(int requestId, boolean multiple, boolean imagesOnly) {
+        try {
+            return nativePickMedia(requestId, multiple, imagesOnly);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
+
+    private static android.os.Handler main;
+
+    /** The host calls this when the picker finishes (paths null/empty = cancelled). On the main thread. */
+    static void onMediaPicked(int requestId, String[] paths) {
+        if (main == null) main = new android.os.Handler(android.os.Looper.getMainLooper());
+        main.post(() -> {
+            try {
+                PhotoPicker.deliver(requestId, paths);
+            } catch (Throwable t) {
+                Log.w(TAG, "onMediaPicked", t);
+            }
+        });
     }
 }
