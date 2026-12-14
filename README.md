@@ -244,4 +244,6 @@ andropkg isn't affiliated with Google, Apple or the makers of any app mentioned 
 - **AOSP code.** The AOSP sources it builds on are under their own licenses (mostly
   Apache 2.0); see `third_party/` after fetching.
 - **Apps.** You need the rights to the APKs you run.
-- **This project's license.** No license has been chosen for andropkg's own code yet.
+- **This project's license.** andropkg's own code is under the **GNU General Public License
+  v3.0** (see [`LICENSE`](LICENSE)). Anyone who distributes a modified version must release its
+  source under the same license. The AOSP code under `third_party/` keeps its own licenses.
