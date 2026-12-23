@@ -152,6 +152,9 @@ final class DocumentsImpl extends DocumentsProvider {
         return new File(g.file, rel.substring(slash + 1));
     }
 
+    /** content:// for a file of andropkg's own (a pasted picture). */
+    static Uri uriOf(File file) { return DocumentsContract.buildDocumentUri(AUTHORITY, grant(file, "")); }
+
     // ---- activity results ----
 
     /** {path, bookmark, path, bookmark, ...} -> the result of OPEN_DOCUMENT, GET_CONTENT, CREATE_DOCUMENT. */

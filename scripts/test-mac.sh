@@ -221,6 +221,41 @@ for want in "features mic=true touch=true tv=false listed=true" "without permiss
 done
 grep -qF "[rec] WRONG" "$log/recorder.log" && fail "recorder: $(grep -F "[rec] WRONG" "$log/recorder.log" | head -1)" recorder
 echo "ok   recorder checks"
+# The phone itself, played by ANDROPKG_TEST_DEVICE: clipboard, vibration, power, battery, alarms
+# (also one set by the last run), Face ID, location, the geocoder. Then a user who cancels, and a
+# phone without any of it.
+device() { ANDROPKG_TEST_DEVICE=$2 run "$1" "\[device\] destroyed" $(apk device); }
+device device0 "battery=80"
+device device "battery=42,charging;biometry=ok;location=41.3111,69.2797;location-ask=1;clip=from another app"
+for want in "[device] location not allowed yet" "permissions [0, 0]" "alarm from the last run: hello again" \
+    'clip from outside: has=true text=true text/plain "from another app"' "clip own: a label, own text" \
+    "clip html: <b>bold</b> true" "device: copied pass sensitive" "clip uri: https://example.com/a" \
+    "type of a picture image/png at once=true" "clip picture: image/png true" "device: copied - image" \
+    "clip cleared: has=false told=6" "vibrator has=true amplitude=true effects=[1, 1] primitives=true" \
+    "device: vibrate tap@0*0.70" "device: vibrate buzz@0+300*0.50" "vibrate buzz@0+100*0.70 buzz@150+200*0.70" \
+    "vibrate buzz@500+500*0.70 loop 0-1000" "device: vibration cancelled" "haptic feedback true" \
+    "power interactive=true save=false unrestricted=true proximity=true" "device: screen stays on" \
+    "device: brightness 0.25" "device: brightness -1.00" "battery 42/100 status=2 plugged=2 capacity=42 charging=true" \
+    "alarm listener true in time=true exact=true" "alarm intent second" "alarm repeating count=3" "alarm clock true" \
+    "alarm clock cancelled true more=0" "biometrics strong=0 weak=0 passcode=0 secure=truetrue locked=false" \
+    "prompt succeeded by 2" "prompt with passcode succeeded by 2" "location last network 41.31,69.28 accurate=true recent=true" \
+    "location updates gps 41.31,69.28 accurate=true recent=true more=true" "location removed true" \
+    "location current fused 41.31,69.28" "location intent gps 41.31,69.28" "geocoder true UZ, City: Street 1, City"; do
+  grep -qF -- "$want" "$log/device.log" || fail "device: $want" device
+done
+device device2 "battery=9;biometry=cancel;location=41.3111,69.2797;location-coarse=1"
+for want in "permissions [0, -1]" "prompt password" "prompt with passcode error 10" "location on precise=0"; do
+  grep -qF -- "$want" "$log/device2.log" || fail "device: $want" device2
+done
+device device3 "biometry=none;location=denied"
+for want in "permissions [-1, -1]" "biometrics strong=12 weak=12 passcode=14 secure=falsefalse" "prompt error 12" \
+    "location refused"; do
+  grep -qF -- "$want" "$log/device3.log" || fail "device: $want" device3
+done
+for l in device0 device device2 device3; do
+  grep -qF "[device] WRONG" "$log/$l.log" && fail "device: $(grep -F "[device] WRONG" "$log/$l.log" | head -1)" $l
+done
+echo "ok   device checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.

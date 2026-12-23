@@ -253,6 +253,18 @@ final class SystemIntents {
     /** The app's page in iOS's Settings (its permissions). */
     static Request appSettings() { return new Request("open").arg("url", "app-settings:"); }
 
+    private static final String CREDENTIAL = "credential";
+
+    private static Request credential(Intent intent) {
+        Request r = new Request(CREDENTIAL);
+        for (String key : new String[] {"android.app.extra.TITLE", "android.app.extra.DESCRIPTION"}) {
+            CharSequence t = intent.getCharSequenceExtra(key);
+            if (t != null && t.length() > 0) r.args.add(t.toString());
+        }
+        r.answer = a -> a == null || a.length == 0 ? null : new Intent();
+        return r;
+    }
+
     private static Request share(Intent intent) {
         CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
         if (text == null) {
@@ -491,6 +503,11 @@ final class SystemIntents {
     /** Has the host show it; `done` gets the answer on the main thread. */
     static void show(Request r, PhotoPicker.Callback done) {
         int id = PhotoPicker.register(done);
+        if (r.kind.equals(CREDENTIAL)) {  // (KeyguardManager.createConfirmDeviceCredentialIntent)
+            BiometricImpl.INSTANCE.ask(String.join("\n", r.args), null, null, true,
+                    result -> PhotoPicker.deliver(id, result == Device.AUTH_OK ? new String[] {"ok"} : null));
+            return;
+        }
         if (r.files.isEmpty()) {
             send(id, r);
             return;
@@ -562,7 +579,8 @@ final class SystemIntents {
 
     /** From startActivity: true if a system app's place is taken by the host. */
     static boolean start(Intent intent, String type, IBinder resultTo, String resultWho, int requestCode) {
-        Request r = request(intent, type);
+        Request r = "android.app.action.CONFIRM_DEVICE_CREDENTIAL".equals(intent.getAction())
+                ? credential(intent) : request(intent, type);
         if (r == null) return false;
         AndroPkgSystem.stack.startOutside(r, resultTo, resultWho, requestCode);
         return true;

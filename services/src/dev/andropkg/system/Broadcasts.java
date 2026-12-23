@@ -50,6 +50,9 @@ final class Broadcasts {
         return ((android.os.IInterface) receiver).asBinder();
     }
 
+    /** What a sticky broadcast says before it is first sent. */
+    synchronized void putSticky(Intent intent) { sticky.put(intent.getAction(), intent); }
+
     /** registerReceiver: returns the matching sticky broadcast, if any. */
     synchronized Intent register(Object receiver, IntentFilter filter) {
         Intent stickyMatch = null;

@@ -32,6 +32,7 @@ void andropkg_register_audio_record(JNIEnv* env);  // audio_input.mm
 void andropkg_bind_notifications(JNIEnv* env, jclass c);  // notifications.mm
 void andropkg_bind_host_bridge(JNIEnv* env, jclass c);    // host_bridge.mm
 void andropkg_bind_camera(JNIEnv* env, jclass c);  // camera.mm
+void andropkg_bind_device(JNIEnv* env, jclass c);  // device.mm
 void andropkg_bind_legacy_camera(JNIEnv* env, jclass c);  // legacy_camera.cc
 
 namespace {
@@ -766,6 +767,10 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
   if (jclass p = LoadServicesClass(env, "dev.andropkg.system.HostPermissions")) {
     andropkg_bind_permissions(env, p);  // (host_permissions.mm)
     env->DeleteLocalRef(p);
+  }
+  if (jclass d = LoadServicesClass(env, "dev.andropkg.system.Device")) {
+    andropkg_bind_device(env, d);  // (device.mm)
+    env->DeleteLocalRef(d);
   }
   if (jclass h = LoadServicesClass(env, "dev.andropkg.system.CameraHal")) {
     andropkg_bind_camera(env, h);  // (camera.mm)

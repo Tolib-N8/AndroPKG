@@ -6,13 +6,14 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Android's runtime permissions. Every one is granted, but the camera and the microphone are iOS's
- * to give (natives: host_permissions.mm): apps ask for them as they do on Android, and iOS asks the
+ * Android's runtime permissions. Every one is granted, but the camera, the microphone and the location
+ * are iOS's to give (natives: host_permissions.mm): apps ask for them as they do on Android, and iOS asks the
  * user, once; later answers are the same.
  */
 final class HostPermissions {
-    static final String CAMERA = "android.permission.CAMERA", MICROPHONE = "android.permission.RECORD_AUDIO";
-    private static final String[] KINDS = {CAMERA, MICROPHONE};  // andropkg_permissions::Kind
+    static final String CAMERA = "android.permission.CAMERA", MICROPHONE = "android.permission.RECORD_AUDIO",
+            LOCATION = "android.permission.ACCESS_COARSE_LOCATION", PRECISE_LOCATION = "android.permission.ACCESS_FINE_LOCATION";
+    private static final String[] KINDS = {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION};  // andropkg_permissions::Kind
 
     private static final List<List<Runnable>> waiting = new ArrayList<>();
     static {
@@ -21,6 +22,7 @@ final class HostPermissions {
 
     private static int kindOf(String name) {
         for (int i = 0; i < KINDS.length; i++) if (KINDS[i].equals(name)) return i;
+        if ("android.permission.ACCESS_BACKGROUND_LOCATION".equals(name)) return 2;
         return -1;
     }
 

@@ -33,7 +33,7 @@ final class WindowManagerImpl {
     public int getBaseDisplayDensity(int displayId) { return display.dpi; }
     public boolean hasNavigationBar(int displayId) { return false; }
     public boolean isKeyguardLocked() { return false; }
-    public boolean isKeyguardSecure(int userId) { return false; }
+    public boolean isKeyguardSecure(int userId) { return BiometricImpl.status(true) == 0; }
     public int getDefaultDisplayRotation() { return 0; }
 
     /** The display as an app window's Configuration sees it (bounds, size in dp, density). */
@@ -88,6 +88,7 @@ final class WindowManagerImpl {
             final android.view.WindowManager.LayoutParams attrs = new android.view.WindowManager.LayoutParams();
             int requestedVisibleTypes = android.view.WindowInsets.Type.systemBars();
             SurfaceControl sc;
+            boolean visible;
             final Rect frame = new Rect();
 
             Win(int id, IBinder client, Win parent, int z) {
@@ -204,7 +205,8 @@ final class WindowManagerImpl {
             int sw = Math.max(1, w.frame.width() + si.left + si.right);
             int sh = Math.max(1, w.frame.height() + si.top + si.bottom);
             int result = 0;
-            boolean visible = viewVisibility == 0 /* VISIBLE */;
+            boolean visible = w.visible = viewVisibility == 0 /* VISIBLE */;
+            screenChanged();
             if (visible && outSurfaceControl != null) {
                 if (w.sc == null) {
                     w.sc = new SurfaceControl.Builder().setName("andropkg:" + w.attrs.getTitle())
@@ -232,12 +234,24 @@ final class WindowManagerImpl {
         public void remove(Object window) {
             Win w = windows.remove(key(window));
             if (w == null) return;
+            screenChanged();
             if (w.sc != null) nativeRemoveWindow(w.id);
             Log.i(TAG, "window removed: " + w.attrs.getTitle());
             if (DEBUG) Log.i(TAG, "removed from", new Throwable());
         }
 
-        public boolean performHapticFeedback(int effectId, boolean always) { return false; }
+        /** What the windows want of the screen: the top one last. */
+        private void screenChanged() {
+            java.util.List<Win> all = new java.util.ArrayList<>(windows.values());
+            all.removeIf(w -> !w.visible);
+            all.sort((a, b) -> Integer.compare(a.z, b.z));
+            java.util.List<android.view.WindowManager.LayoutParams> attrs = new java.util.ArrayList<>();
+            for (Win w : all) attrs.add(w.attrs);
+            PowerImpl.INSTANCE.windows(attrs);
+        }
+
+        public boolean performHapticFeedback(int constant, boolean always) { return VibratorImpl.INSTANCE.feedback(constant); }
+        public void performHapticFeedbackAsync(int constant, boolean always) { VibratorImpl.INSTANCE.feedback(constant); }
     }
 
     // Native (runtime/graphics/window_jni.cc): the host-side window table — composition, input

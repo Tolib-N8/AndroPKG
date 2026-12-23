@@ -217,7 +217,7 @@ target_include_directories(libinput PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen/inpu
 add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/notifications.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/host_bridge.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/camera.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_input.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/host_permissions.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/host_permissions.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/device.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
@@ -257,7 +257,8 @@ andropkg_jni_dylib(libandroid_runtime andropkg_audio andropkg_webview andropkg_s
     libsqlite libsqlite3_android)
 # Skia's Apple ports (CoreText fonts, CG/ImageIO codecs) are part of the build.
 if(ANDROPKG_PLATFORM STREQUAL "ios")
-  set(_uti_fw "-framework MobileCoreServices")
+  set(_uti_fw "-framework MobileCoreServices" "-framework UIKit" "-framework CoreHaptics" "-framework CoreLocation"
+              "-framework LocalAuthentication" "-framework MapKit")
 else()
   set(_uti_fw "-framework CoreServices")
 endif()

@@ -43,6 +43,10 @@ public final class AndroPkgSystem {
     static IInterface activityClientController;
     static final ActivityStack stack = new ActivityStack();
     static final MediaSessionImpl mediaSessions = new MediaSessionImpl();
+    static final ClipboardImpl clipboard = new ClipboardImpl();
+    private static Broadcasts broadcasts;
+
+    static Broadcasts broadcasts() { return broadcasts; }
 
     /**
      * The APK's signing certificates (v3/v2 signature block, else v1 JAR signature), as the
@@ -386,6 +390,19 @@ public final class AndroPkgSystem {
         services.put("media_router", LocalService.create("android.media.IMediaRouterService", new MediaRouterImpl()));
         services.put("graphicsstats", LocalService.create("android.view.IGraphicsStats", new GraphicsStatsImpl()));
         services.put("media_metrics", LocalService.create("android.media.metrics.IMediaMetricsManager", new MediaMetricsImpl()));
+        services.put("clipboard", LocalService.create("android.content.IClipboard", clipboard));
+        services.put("alarm", LocalService.create("android.app.IAlarmManager", AlarmManagerImpl.INSTANCE));
+        services.put("power", LocalService.create("android.os.IPowerManager", PowerImpl.INSTANCE));
+        services.put("vibrator_manager", LocalService.create("android.os.IVibratorManagerService", VibratorImpl.INSTANCE));
+        services.put("batteryproperties", LocalService.create("android.os.IBatteryPropertiesRegistrar", new PowerImpl.Properties()));
+        services.put("batterystats", LocalService.create("com.android.internal.app.IBatteryStats", new PowerImpl.Stats()));
+        services.put("deviceidle", LocalService.create("android.os.IDeviceIdleController", new PowerImpl.Idle()));
+        services.put("thermalservice", LocalService.create("android.os.IThermalService", new PowerImpl.Thermal()));
+        services.put("location", LocalService.create("android.location.ILocationManager", LocationManagerImpl.INSTANCE));
+        services.put("auth", LocalService.create("android.hardware.biometrics.IAuthService", BiometricImpl.INSTANCE));
+        services.put("fingerprint", LocalService.create("android.hardware.fingerprint.IFingerprintService",
+                new BiometricImpl.Fingerprint()));
+        services.put("trust", LocalService.create("android.app.trust.ITrustManager", new BiometricImpl.Trust()));
         services.put("account", LocalService.create("android.accounts.IAccountManager", new AccountManagerImpl()));
         services.put("input_method", LocalService.create("com.android.internal.view.IInputMethodManager",
                 new InputMethodManagerImpl()));
@@ -465,6 +482,8 @@ public final class AndroPkgSystem {
             // WebView.setDataDirectorySuffix() in attachBaseContext, before WebView may initialize.
             new android.os.Handler(android.os.Looper.getMainLooper())
                     .post(dev.andropkg.system.webview.TextWebView::install);
+            PowerImpl.INSTANCE.startBattery(broadcasts);
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(AlarmManagerImpl.INSTANCE::start);
             ActivityInfo info = activityInfo(launchActivity);
             Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                     .setComponent(new ComponentName(appInfo.packageName, info.name))
@@ -510,6 +529,10 @@ public final class AndroPkgSystem {
         // ---- broadcasts and pending intents ----
         private final Broadcasts broadcasts = new Broadcasts();
         private final PendingIntents pendingIntents = new PendingIntents(broadcasts, serviceManager);
+        {
+            AndroPkgSystem.broadcasts = broadcasts;
+            AlarmManagerImpl.INSTANCE.init(pendingIntents);
+        }
 
         public Intent registerReceiverWithFeature(Object caller, String callerPackage, String featureId,
                 String receiverId, Object receiver, android.content.IntentFilter filter, String permission, int userId,
@@ -541,6 +564,10 @@ public final class AndroPkgSystem {
 
         public void cancelIntentSender(Object sender) { pendingIntents.cancel(sender); }
         public Intent getIntentForIntentSender(Object sender) { return pendingIntents.intentOf(sender); }
+        public boolean isIntentSenderTargetedToPackage(Object sender) {
+            Intent i = pendingIntents.intentOf(sender);
+            return i != null && (i.getPackage() != null || i.getComponent() != null);
+        }
         public Object getInfoForIntentSender(Object sender) { return pendingIntents.infoOf(sender); }
         public boolean registerIntentSenderCancelListenerEx(Object sender, Object receiver) { return true; }
 

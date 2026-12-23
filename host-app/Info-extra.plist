@@ -10,8 +10,12 @@
 	<!-- Asked when an Android app asks for its CAMERA permission, or opens the camera. -->
 	<key>NSCameraUsageDescription</key>
 	<string>The Android app wants to take pictures.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>The Android app wants to make sure that it is you.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>The Android app wants to know where you are.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>The Android app wants to record video with sound.</string>
+	<string>The Android app wants to record sound.</string>
 	<!-- "Save Image" in the share sheet. -->
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>To save a picture that the Android app shares.</string>

@@ -359,6 +359,20 @@ final class MediaStoreProvider {
         }
     }
 
+    // (ContentResolver asks these ways and waits for the callback.)
+    public void getTypeAsync(Object attribution, Uri uri, Object callback) {
+        Bundle b = new Bundle();
+        b.putString("result", getType(attribution, uri));  // ContentResolver.REMOTE_CALLBACK_RESULT
+        Hidden.call(callback, "sendResult", b);
+    }
+    public void canonicalizeAsync(Object attribution, Uri uri, Object callback) {
+        Bundle b = new Bundle();
+        b.putParcelable("result", uri);
+        Hidden.call(callback, "sendResult", b);
+    }
+    public void uncanonicalizeAsync(Object attribution, Uri uri, Object callback) { canonicalizeAsync(attribution, uri, callback); }
+    public String[] getStreamTypes(Object attribution, Uri uri, String filter) { return null; }  // only its own
+
     public String getType(Object attribution, Uri uri) {
         String[] r = route(uri);
         if (r == null) return null;

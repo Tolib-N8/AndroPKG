@@ -1,4 +1,4 @@
-// andropkg: iOS's permissions for the camera and the microphone, as Android's.
+// andropkg: iOS's permissions for the camera, the microphone and the location, as Android's.
 #include "host_permissions.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -14,9 +14,11 @@ namespace {
 JavaVM* gVm;
 jclass gClass;
 jmethodID gOnAnswer;  // static void onAnswer(int kind)
-std::atomic<bool> gTestAsked[2];
+std::atomic<bool> gTestAsked[kKinds];
 
 const char* TestValue(Kind kind) { return getenv(kind == kCamera ? "ANDROPKG_TEST_CAMERA" : "ANDROPKG_TEST_MIC"); }
+
+bool IsLocation(Kind kind) { return kind == kLocation || kind == kPreciseLocation; }
 
 AVMediaType MediaType(Kind kind) { return kind == kCamera ? AVMediaTypeVideo : AVMediaTypeAudio; }
 
@@ -39,6 +41,10 @@ void Answer(int kind) {
 jboolean p_allowed(JNIEnv*, jclass, jint kind) { return Allowed(static_cast<Kind>(kind)); }
 
 void p_request(JNIEnv*, jclass, jint kind) {
+  if (IsLocation(static_cast<Kind>(kind))) {
+    andropkg_location_ask(static_cast<Kind>(kind));
+    return;
+  }
   if (UseTest(static_cast<Kind>(kind))) {
     gTestAsked[kind] = true;
     Answer(kind);
@@ -49,6 +55,8 @@ void p_request(JNIEnv*, jclass, jint kind) {
 
 }  // namespace
 
+void Answered(Kind kind) { Answer(kind); }
+
 bool UseTest(Kind kind) {
 #if TARGET_OS_IPHONE
   return TestValue(kind) != nullptr;
@@ -58,6 +66,7 @@ bool UseTest(Kind kind) {
 }
 
 bool Allowed(Kind kind) {
+  if (IsLocation(kind)) return andropkg_location_allowed(kind == kPreciseLocation);
   if (UseTest(kind)) {
     const char* v = TestValue(kind);
     return v == nullptr || strcmp(v, "ask") != 0 || gTestAsked[kind];
@@ -67,6 +76,10 @@ bool Allowed(Kind kind) {
 
 bool AllowedOrAsk(Kind kind) {
   if (Allowed(kind)) return true;
+  if (IsLocation(kind)) {
+    andropkg_location_ask(kind);
+    return false;
+  }
   if (!UseTest(kind) &&
       [AVCaptureDevice authorizationStatusForMediaType:MediaType(kind)] == AVAuthorizationStatusNotDetermined) {
     [AVCaptureDevice requestAccessForMediaType:MediaType(kind) completionHandler:^(BOOL) {}];

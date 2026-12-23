@@ -54,6 +54,7 @@ the memory of a native app.
 | **Media** | `MediaCodec`:<br>• AAC, MP3, Opus, Vorbis.<br>• **H.264 and HEVC through VideoToolbox**, zero-copy to the GPU.<br>• Encoders: H.264, HEVC, AAC, Opus.<br><br>`MediaExtractor` for MP4/Ogg, and `MediaPlayer`/`VideoView`.<br><br>**Recording:** `AudioRecord`, `MediaRecorder` and `MediaMuxer` (MP4, 3GP, Ogg).<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** and the old `Camera` API on AVCaptureSession: previews (also as OpenGL textures), YUV analysis, photos. |
 | **Web** | `android.webview.WebView` on WKWebView: JavaScript bridge, cookies, navigation callbacks. |
 | **System apps** | Intents for Android's system apps open iOS's screens: links in Safari, browser sign-in (AppAuth, Custom Tabs), the share sheet, Quick Look, Photos, Camera, and the Storage Access Framework on Files. |
+| **Device** | Clipboard, vibration, Face ID (`BiometricPrompt`), location and geocoder, alarms, wake locks, battery, sensors. |
 | **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets, TLS (Conscrypt/BoringSSL). |
 
 ### Real apps
@@ -65,7 +66,7 @@ the memory of a native app.
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
 
-A corpus of 21 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
+A corpus of 22 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
 media, video, camera, recording, system intents, NDK, GLES, WebView and GPU memory. It runs on every change.
 
 ## How it works
@@ -227,7 +228,7 @@ The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In s
 - 🔜 **Next:**
   - AOT compilation (dex2oat output signed like `.so` files) and a boot image for instant start;
   - wider app compatibility from a corpus of popular APKs;
-  - notifications on iOS, more of the device: location, vibration, Bluetooth.
+  - landscape, notifications on iOS, Bluetooth.
 
 ## Limitations
 

@@ -147,6 +147,12 @@ final class PendingIntents {
         senders.remove(s.key);
     }
 
+    /** {type, requestCode, flags}, for keeping one past the process (AlarmManagerImpl); null if it is canceled. */
+    int[] detailsOf(Object target) {
+        Sender s = find(target);
+        return s == null ? null : new int[] {s.key.type, s.key.requestCode, s.flags};
+    }
+
     Intent intentOf(Object target) {
         Sender s = find(target);
         return s == null ? null : new Intent(s.intents[s.intents.length - 1]);

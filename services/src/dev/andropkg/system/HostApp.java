@@ -16,7 +16,10 @@ final class HostApp {
         if (v == visible) return;
         visible = v;
         Log.i("andropkg", v ? "host: foreground" : "host: background");
+        PowerImpl.INSTANCE.hostVisible(v);
         if (v) {
+            AlarmManagerImpl.INSTANCE.arm();
+            AndroPkgSystem.clipboard.changed();
             AndroPkgSystem.stack.foreground();
         } else {
             AndroPkgSystem.stack.background();
