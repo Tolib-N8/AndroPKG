@@ -20,6 +20,9 @@ final class HostApp {
     /** The user has changed something on the phone. */
     static void phoneChanged(String settings) { HostSettings.changed(settings); }
 
+    /** The keyboard covers another part of the display. */
+    static void keyboardCovers(int height) { HostIme.covers(height); }
+
     /** A game controller has come or gone. */
     static void inputDevice(String description) { InputManagerImpl.INSTANCE.changed(description); }
 

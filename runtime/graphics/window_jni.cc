@@ -32,6 +32,7 @@
 
 #include "android_os_MessageQueue.h"
 #include "gpu_metal.h"
+#include "ime.h"
 #include "surface_consumer.h"
 #include <CoreVideo/CoreVideo.h>
 #include "include/core/SkSurface.h"
@@ -81,7 +82,6 @@ void InjectPointer(int action, int id, float x, float y);
 void InjectText(const char* utf8);
 void InjectDeleteBackward();
 void InjectEnter();
-void SetImeListener(void (*listener)(int visible));
 void InjectKey(int action, int keycode, int device = -1, int source = 0x101 /* SOURCE_KEYBOARD */, int meta = 0,
                int scancode = 0);
 void InjectMouse(int action, float x, float y, int buttons, int meta, float dx, float dy);
@@ -168,10 +168,6 @@ extern "C" __attribute__((visibility("default"))) void andropkg_ime_insert_text(
 }
 extern "C" __attribute__((visibility("default"))) void andropkg_ime_delete_backward() { InjectDeleteBackward(); }
 extern "C" __attribute__((visibility("default"))) void andropkg_ime_enter() { InjectEnter(); }
-/// `listener(1)` when a text editor gains focus (show the keyboard), `listener(0)` to hide it.
-extern "C" __attribute__((visibility("default"))) void andropkg_set_ime_listener(void (*listener)(int visible)) {
-  SetImeListener(listener);
-}
 
 /// Called by the host: a touch at window pixel (x, y). action is MotionEvent's
 /// (0 down, 1 up, 2 move, 3 cancel). Delivered on the focused window's Looper.
@@ -1037,7 +1033,7 @@ extern "C" void andropkg_fix_pointer_dispatch(JNIEnv* env);  // (runtime/art/fra
 
 // Host input for the focused window, delivered on its Looper: a touch, or keyboard text.
 struct TouchEvent {
-  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink, kPhone, kDevice } kind = kTouch;
+  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink, kPhone, kDevice, kEdit, kCovers } kind = kTouch;
   int keycode = 0;
   int device = kTouchscreen, source = kSourceTouchscreen, meta = 0;
   int repeat = 0, scancode = 0, flags = 0;  // keys
@@ -1056,6 +1052,7 @@ struct TouchEvent {
   float ox = 0, oy = 0;  // the target window's origin on the display
   int64_t timeNs = 0;    // when the host saw it (SYSTEM_TIME_MONOTONIC: uptimeMillis' clock)
   std::string text;
+  ImeEdit edit;
   // Multi-touch (pointers > 1): every finger down, by index; `action` carries the index for
   // POINTER_DOWN/POINTER_UP. With one finger, x/y as above.
   static constexpr int kMaxPointers = 10;
@@ -1067,20 +1064,13 @@ struct TouchEvent {
 // dev.andropkg.system.HostIme (services; system class loader): the host keyboard as IME.
 struct {
   jclass clazz;
-  jmethodID onTouchUp, commitText, deleteBackward, enter;
+  jmethodID commitText, deleteBackward, enter, edit, back;
 } gIme;
-using ImeListener = void (*)(int visible);
-std::atomic<ImeListener> gImeListener{nullptr};
-
-void ime_setKeyboardVisible(JNIEnv*, jclass, jboolean visible) {
-  if (ImeListener l = gImeListener.load()) l(visible ? 1 : 0);
-  if (getenv("ANDROPKG_DEBUG_IME")) ALOGI("ime: keyboard %s", visible ? "shown" : "hidden");
-}
 
 // dev.andropkg.system.HostApp: the host app's foreground/background state.
 struct {
   jclass clazz;
-  jmethodID setVisible, deviceTurned, openLink, phoneChanged, inputDevice, fallbackKey;
+  jmethodID setVisible, deviceTurned, openLink, phoneChanged, inputDevice, fallbackKey, keyboardCovers;
 } gHostApp;
 
 jclass LoadServicesClass(JNIEnv* env, const char* name) {
@@ -1106,6 +1096,7 @@ bool InitHostApp(JNIEnv* env) {
   gHostApp.phoneChanged = env->GetStaticMethodID(c, "phoneChanged", "(Ljava/lang/String;)V");
   gHostApp.openLink = env->GetStaticMethodID(c, "openLink", "()V");
   gHostApp.inputDevice = env->GetStaticMethodID(c, "inputDevice", "(Ljava/lang/String;)V");
+  gHostApp.keyboardCovers = env->GetStaticMethodID(c, "keyboardCovers", "(I)V");
   gHostApp.fallbackKey = env->GetStaticMethodID(c, "fallbackKey", "(III)J");
   gHostApp.clazz = static_cast<jclass>(env->NewGlobalRef(c));
   return true;
@@ -1113,22 +1104,14 @@ bool InitHostApp(JNIEnv* env) {
 
 bool InitIme(JNIEnv* env) {
   if (gIme.clazz) return true;
-  jclass loaderClass = env->FindClass("java/lang/ClassLoader");
-  jmethodID getSystem = env->GetStaticMethodID(loaderClass, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
-  jmethodID loadClass = env->GetMethodID(loaderClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-  jobject loader = env->CallStaticObjectMethod(loaderClass, getSystem);
-  jstring name = env->NewStringUTF("dev.andropkg.system.HostIme");
-  jclass c = static_cast<jclass>(env->CallObjectMethod(loader, loadClass, name));
-  if (env->ExceptionCheck() || c == nullptr) {
-    env->ExceptionClear();
-    return false;  // not running under andropkg's services
-  }
-  JNINativeMethod m = {"nativeSetKeyboardVisible", "(Z)V", reinterpret_cast<void*>(ime_setKeyboardVisible)};
-  env->RegisterNatives(c, &m, 1);
-  gIme.onTouchUp = env->GetStaticMethodID(c, "onTouchUp", "()V");
+  jclass c = LoadServicesClass(env, "dev.andropkg.system.HostIme");
+  if (c == nullptr) return false;  // not running under andropkg's services
+  RegisterIme(env, c);
   gIme.commitText = env->GetStaticMethodID(c, "commitText", "(Ljava/lang/String;)V");
   gIme.deleteBackward = env->GetStaticMethodID(c, "deleteBackward", "()V");
   gIme.enter = env->GetStaticMethodID(c, "enter", "()V");
+  gIme.edit = env->GetStaticMethodID(c, "edit", "(IIILjava/lang/String;IIIIII)V");
+  gIme.back = env->GetStaticMethodID(c, "back", "(I)Z");
   gIme.clazz = static_cast<jclass>(env->NewGlobalRef(c));
   return true;
 }
@@ -1169,6 +1152,11 @@ class InputReceiver : public android::MessageHandler {
         queue_->raiseAndClearException(env, "HostApp.setVisible");
         continue;
       }
+      if (e.kind == TouchEvent::kCovers) {
+        if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.keyboardCovers, e.action);
+        queue_->raiseAndClearException(env, "HostApp.keyboardCovers");
+        continue;
+      }
       if (e.kind == TouchEvent::kLink) {
         if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.openLink);
         queue_->raiseAndClearException(env, "HostApp.openLink");
@@ -1205,7 +1193,13 @@ class InputReceiver : public android::MessageHandler {
       }
       if (e.kind != TouchEvent::kTouch) {
         if (InitIme(env)) {
-          if (e.kind == TouchEvent::kText) {
+          if (e.kind == TouchEvent::kEdit) {
+            const ImeEdit& d = e.edit;
+            jstring now = env->NewString(reinterpret_cast<const jchar*>(d.text.data()), static_cast<jsize>(d.text.size()));
+            env->CallStaticVoidMethod(gIme.clazz, gIme.edit, d.version, d.start, d.end, now, d.was, d.wasTo, d.sel, d.selTo,
+                                      d.mark, d.markTo);
+            env->DeleteLocalRef(now);
+          } else if (e.kind == TouchEvent::kText) {
             jstring s = env->NewStringUTF(e.text.c_str());
             env->CallStaticVoidMethod(gIme.clazz, gIme.commitText, s);
             env->DeleteLocalRef(s);
@@ -1222,15 +1216,7 @@ class InputReceiver : public android::MessageHandler {
       jlong when = (e.timeNs ? e.timeNs : systemTime(SYSTEM_TIME_MONOTONIC)) / 1000000;  // uptimeMillis
       if (e.action == 0 /* ACTION_DOWN */) down_time_ = when;
       DispatchPointers(env, e, when);
-      if (e.action == 1 /* ACTION_UP */) TouchOver(env);
     }
-  }
-
-  // After the view tree handled the tap (focus may have moved to a text editor).
-  void TouchOver(JNIEnv* env) {
-    if (!InitIme(env)) return;
-    env->CallStaticVoidMethod(gIme.clazz, gIme.onTouchUp);
-    queue_->raiseAndClearException(env, "HostIme.onTouchUp");
   }
 
   // Keys as InputDispatcher sends them: one held down repeats; a window that loses the focus
@@ -1257,7 +1243,6 @@ class InputReceiver : public android::MessageHandler {
       held_ = e;
       queue_->getLooper()->sendMessageDelayed(500 * 1000000LL, this, android::Message(kRepeat));
     }
-    if (e.device == kKeyboard && e.action == 1) TouchOver(env);  // (Tab may have gone to a text field)
   }
 
   void CancelKeys(JNIEnv* env) {
@@ -1271,6 +1256,11 @@ class InputReceiver : public android::MessageHandler {
   }
 
   void DispatchKey(JNIEnv* env, const TouchEvent& e) {
+    if (e.keycode == 4 /* BACK */ && InitIme(env)) {  // it puts the keyboard away first
+      bool away = env->CallStaticBooleanMethod(gIme.clazz, gIme.back, e.action);
+      queue_->raiseAndClearException(env, "HostIme.back");
+      if (away) return;
+    }
     jlong now = systemTime(SYSTEM_TIME_MONOTONIC) / 1000000;
     int flags = e.flags | kKeyFromSystem | (e.device == kVirtualKeyboard ? kKeyVirtual : 0) |
                 (e.action == 0 && e.repeat == 1 ? kKeyLongPress : 0);
@@ -1797,6 +1787,7 @@ extern "C" void andropkg_register_webview(JNIEnv* env, jclass cls);  // runtime/
 void EnsureWmNatives(JNIEnv* env) {
   if (gWmNativesRegistered.load()) return;
   andropkg_media_bind_services(env);  // MediaSession -> host Now Playing
+  InitIme(env);
   jclass c = LoadServicesClass(env, "dev.andropkg.system.WindowManagerImpl");
   if (c == nullptr) return;  // not running under andropkg's services
   static const JNINativeMethod kMethods[] = {
@@ -2155,7 +2146,24 @@ void SetDeviceRotation(int rotation) {
 void InjectText(const char* utf8) { InjectKeyboard(TouchEvent::kText, utf8); }
 void InjectDeleteBackward() { InjectKeyboard(TouchEvent::kDeleteBackward, nullptr); }
 void InjectEnter() { InjectKeyboard(TouchEvent::kEnter, nullptr); }
-void SetImeListener(void (*listener)(int visible)) { gImeListener = listener; }
+
+}  // namespace
+
+void PostImeEdit(const ImeEdit& edit) {
+  TouchEvent e;
+  e.kind = TouchEvent::kEdit;
+  e.edit = edit;
+  PostToFocused(e);
+}
+
+void PostImeCovers(int height) {
+  TouchEvent e;
+  e.kind = TouchEvent::kCovers;
+  e.action = height;
+  PostHostEvent(e);
+}
+
+namespace {
 
 // ---- tests ------------------------------------------------------------------------------
 //
@@ -2164,6 +2172,8 @@ void SetImeListener(void (*listener)(int visible)) { gImeListener = listener; }
 //   ANDROPKG_TEST_BACK=1, ANDROPKG_TEST_BACKGROUND=1 — one action each;
 //   ANDROPKG_TEST_SCRIPT="cmd; cmd; ..." — a scenario, with commands
 //     wait MS | tap X,Y | swipe X1,Y1,X2,Y2 | type TEXT | del | enter | key CODE | back |
+//     ime type TEXT|enter|back N|correct N,TEXT|mark TEXT|unmark|select A,B|away (what the user does with
+//     iOS's keyboard; the display is covered by it with ANDROPKG_TEST_KEYBOARD=<height>) |
 //     accel X,Y,Z | shake (accelerometer samples) | mediacmd play|pause|toggle|next|previous|seek MS |
 //     pinch CX,CY,D0,D1 (two fingers from D0 to D1 pixels apart) |
 //     hwkey CODE[,META[,MS]] (a keyboard's key, held for MS) | mouse ACTION,X,Y[,BUTTONS[,DX,DY]] |
@@ -2246,6 +2256,8 @@ void RunTestScript(std::string script) {
       Pinch(x, y, x2, y2);
     } else if (op == "type") {
       InjectKeyboard(TouchEvent::kText, arg.c_str());
+    } else if (op == "ime") {
+      TestIme(arg);
     } else if (op == "del") {
       InjectKeyboard(TouchEvent::kDeleteBackward, nullptr);
     } else if (op == "enter") {

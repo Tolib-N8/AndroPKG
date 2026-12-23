@@ -22,7 +22,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   # POSIX sh: "VAR=x run ..." assignments outlive the function call; reset them per test.
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
-        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE \
+        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD \
         ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_LINK
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
@@ -387,6 +387,26 @@ for want in "devices \[-1, 2\]" "added device 3 \"Keyboard\" sources=101 keyboar
 done
 grep -q "\[input\].*WRONG" "$log/input.log" && fail "input" input
 echo "ok   input checks"
+# The iOS keyboard as the input method (a pretend text view that edits as iOS's does): typing, a
+# correction as one replacement, emoji, marked text, selections, the app's own changes, the kinds of
+# fields and their actions, showing and hiding (InputMethodManager, insets controller, back, the
+# user, a dialog), and the window that makes room for it.
+rm -rf build/android-root/data/app/keyboard
+ANDROPKG_TEST_DEVICE=1 ANDROPKG_DEBUG_IME=1 ANDROPKG_TEST_KEYBOARD=900 ANDROPKG_TEST_SCRIPT="wait 600; phone kbd=1; wait 300; hwkey 131; wait 700; hwkey 139; ime type teh; ime type  ; wait 200; ime correct 4,the ; ime type 😀x; ime back 1; ime back 2; wait 300; hwkey 139; ime mark n; ime mark ni; ime mark 你; wait 200; hwkey 139; ime unmark; ime select 0,3; ime type A; wait 300; hwkey 139; hwkey 135; wait 300; hwkey 136; wait 300; ime type !; wait 200; hwkey 139; ime enter; wait 400; ime type 12; wait 200; ime type .5; ime enter; wait 500; hwkey 139; hwkey 131; wait 500; hwkey 131; wait 500; ime type secret; ime enter; wait 300; hwkey 131; wait 300; ime type a@b.c; wait 200; hwkey 131; wait 300; ime type 2; ime type 0; ime type 2; ime type 5; ime type 5; ime type 5; wait 300; ime type 0; wait 300; hwkey 139; hwkey 131; wait 300; ime type 1234567; wait 300; ime type 8; wait 300; hwkey 139; hwkey 131; wait 300; ime type ab; ime back 1; ime back 1; ime enter; wait 300; hwkey 131; wait 500; ime type Hi; ime enter; wait 300; ime type more; wait 300; hwkey 139; hwkey 131; wait 400; ime type Hello; ime enter; wait 300; ime type again; wait 300; hwkey 139; hwkey 138; wait 300; hwkey 132; wait 700; hwkey 139; hwkey 133; wait 700; hwkey 139; back; wait 700; hwkey 139; hwkey 133; wait 700; hwkey 134; wait 700; hwkey 139; hwkey 133; wait 700; ime away; wait 700; hwkey 139; hwkey 137; wait 800; ime type Bob; wait 200; ime enter; wait 700; hwkey 139; hwkey 133; wait 700; hwkey 137; wait 800; ime type Ann; wait 200; ime enter; wait 700; hwkey 139; hwkey 132; wait 500; back; wait 500; exit" \
+  run keyboard "test: script done" $(apk keyboard)
+for want in "shown: kind=text corrects=1 caps=sentences action=next label=Next" "window 1437 message bottom 1500 ime=true" \
+    "text \"the \" at 1: 3 -> 3" "text \"the 😀x\" at 4: 0 -> 3" "text \"the \" at 4: 2 -> 0" "text \"the 你\" 5-5 composing 4-5" \
+    "text \"A 你\" 1-1 composing -1--1" "text 2 \"from the app\" 0-0" "text 3 \"from the app\" 4-4" "text \"from! the app\" 5-5" \
+    "text action 5" "shown: kind=decimal caps=none action=done label=Done" "decimal \"12.5\" at 2: 0 -> 2" "decimal action 6" \
+    "window 2337 message bottom 2400 ime=false" "shown: kind=ascii secret=1 .* action=go content=passwordAuto label=Go" "password action 2$" \
+    "shown: kind=email .* content=username" "shown: kind=phone .* action=search" "phone \"202-5550\" 8-8" "text 13 \"12345\" 5-5" \
+    "keys \"ab\"" "keys KEYCODE_DEL" "keys KEYCODE_ENTER" "shown: kind=text corrects=1 caps=none action=newline" "sent \"Hello\"" \
+    "hide true" "insets ime false 0" "animation from 0 to 900" "animation over at 900, steps: many" "message back before the keyboard, 1" \
+    "dialog bottom 1027" "named \"Bob\"" "named \"Ann\"" "hide false" "\[keyboard\] back$"; do
+  grep -qE -- "$want" "$log/keyboard.log" || fail "keyboard: $want" keyboard
+done
+[ "$(grep -c "\[keyboard\] back$" "$log/keyboard.log")" = 1 ] || fail "keyboard: back went to the app" keyboard
+echo "ok   keyboard checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.

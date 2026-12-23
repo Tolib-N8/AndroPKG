@@ -129,6 +129,7 @@ final class WindowManagerImpl {
         Hidden.call(insetsState, "setDisplayFrame", new Rect(0, 0, w, h));
         addBar(insetsState, 0, WindowInsets.Type.statusBars(), new Rect(0, 0, w, display.insetTop));
         addBar(insetsState, 1, WindowInsets.Type.navigationBars(), new Rect(0, h - display.insetBottom, w, h));
+        addBar(insetsState, 0, WindowInsets.Type.ime(), new Rect(0, h - Math.min(imeHeight, h * 2 / 3), w, h));
         DisplayCutout cutout = display.cutout;
         if (cutout != null) {
             Hidden.call(insetsState, "setDisplayCutout", cutout);
@@ -148,11 +149,20 @@ final class WindowManagerImpl {
         }
         Object source = Hidden.call(insetsState, "getOrCreateSource", id, type);
         Hidden.call(source, "setFrame", frame);
-        Hidden.call(source, "setVisible", (type & WindowInsets.Type.systemBars() & ~shownBars) == 0);
+        Hidden.call(source, "setVisible", type == WindowInsets.Type.ime() ? imeShown
+                : (type & WindowInsets.Type.systemBars() & ~shownBars) == 0);
     }
 
     /** The system bars shown now (WindowInsets.Type): the app in front may hide them. */
     static int shownBars = WindowInsets.Type.systemBars();
+
+    /** The keyboard: how much of the display it covers from below (hidden, it keeps its size). */
+    static int imeHeight;
+    static boolean imeShown;
+    private static IBinder imeTarget;  // the window it types into: that one shows and hides it, animated
+
+    static void imeCovers(int height) { session.imeCovers(height); }
+    static void setImeTarget(IBinder window, boolean show, boolean hide) { session.setImeTarget(window, show, hide); }
 
     /** The process's configuration: the phone's settings, on this display. */
     static Configuration displayConfiguration() {
@@ -242,6 +252,7 @@ final class WindowManagerImpl {
             if (outInputChannel != null) Hidden.setField(outInputChannel, "mPtr", (long) w.id);
             Log.i(TAG, "window added: " + lp.getTitle() + (DEBUG ? " type=" + lp.type + " z=" + w.z : ""));
             fillInsets(outInsetsState);
+            if (outActiveControls != null) Hidden.call(outActiveControls, "set", controls(w, false));
             if (outAttachedFrame != null) {
                 if (parent != null) outAttachedFrame.set(parent.frame); else outAttachedFrame.setEmpty();
             }
@@ -292,6 +303,7 @@ final class WindowManagerImpl {
             if (visible && isShown(w)) fillConfiguration(w.configuration);
             if (outMergedConfiguration != null) Hidden.call(outMergedConfiguration, "setTo", w.configuration);
             if (outInsetsState != null) fillInsets(outInsetsState);
+            if (outActiveControls != null) Hidden.call(outActiveControls, "set", controls(w, showsIme(w)));
 
             // The surface: the frame plus surface insets (room for the window's own shadow).
             Rect si = (Rect) Hidden.getField(w.attrs, "surfaceInsets");
@@ -364,6 +376,59 @@ final class WindowManagerImpl {
                     Log.w(TAG, "window " + w.attrs.getTitle() + " is not resized", e);
                 }
             }
+        }
+
+        private SurfaceControl imeLeash;  // what the framework animates; iOS moves the keyboard itself
+
+        private static boolean showsIme(Win w) { return (w.requestedVisibleTypes & WindowInsets.Type.ime()) != 0; }
+
+        /**
+         * InsetsSourceControl[]: what the window may move of the screen. (Copies: it releases them.)
+         * If the keyboard is there and the window has not asked for it, or the other way round, it
+         * shows or hides it.
+         */
+        private Object controls(Win w, boolean there) {
+            Class<?> c = Hidden.cls("android.view.InsetsSourceControl");
+            Object all = java.lang.reflect.Array.newInstance(c, w.client == imeTarget ? 1 : 0);
+            if (w.client != imeTarget) return all;
+            if (imeLeash == null) imeLeash = new SurfaceControl.Builder().setName("andropkg:ime").setBufferSize(1, 1).build();
+            int id = (int) Hidden.getField(Hidden.cls("android.view.InsetsSource"), "ID_IME");
+            java.lang.reflect.Array.set(all, 0, Hidden.newInstance(c, id, WindowInsets.Type.ime(),
+                    Hidden.newInstance(SurfaceControl.class, imeLeash, "ime"), there,
+                    new android.graphics.Point(0, display.height - imeHeight), android.graphics.Insets.of(0, 0, 0, imeHeight)));
+            return all;
+        }
+
+        private void controlChanged(Win w, boolean there) {
+            Object state = Hidden.newInstance(Hidden.cls("android.view.InsetsState"));
+            fillInsets(state);
+            Hidden.call(w.window, "insetsControlChanged", state, controls(w, there));
+        }
+
+        /** The window with the focus gets the keyboard: to show it, to hide it, or as it is. */
+        void setImeTarget(IBinder window, boolean show, boolean hide) {
+            if (window == imeTarget) return;
+            Win old = windows.get(imeTarget), now = windows.get(window);
+            imeTarget = window;
+            if (old != null) controlChanged(old, false);
+            if (now == null) return;
+            controlChanged(now, show || hide ? showsIme(now) : imeShown);
+            if (imeShown && show) Hidden.call(now.window, "showInsets", WindowInsets.Type.ime(), true, null);
+        }
+
+        void imeCovers(int height) {
+            boolean show = height > 0;
+            if (show == imeShown && (!show || height == imeHeight)) return;
+            imeShown = show;
+            Win target = windows.get(imeTarget);
+            if (show && height != imeHeight) {
+                imeHeight = height;
+                if (target != null) controlChanged(target, showsIme(target));
+            }
+            Log.i(TAG, show ? "keyboard: " + height : "keyboard: hidden");
+            if (!show && target != null) Hidden.call(target.window, "hideInsets", WindowInsets.Type.ime(), true, null);
+            resizeAll(false);
+            if (show && target != null) Hidden.call(target.window, "showInsets", WindowInsets.Type.ime(), true, null);
         }
 
         /** The top window that fills the display says which system bars show, as in WMS's DisplayPolicy. */

@@ -110,6 +110,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   (pressure, tilt), and game controllers (buttons, sticks, triggers, rumble, battery), all as
   Android `InputDevice`s that come and go. Checked on the iPhone with iOS's virtual controller;
   not yet with real devices.
+- ✅ The iOS keyboard as a real input method: a hidden iOS text view holds the text around the
+  cursor, so autocorrection, dictation, marked text (Chinese, Japanese) and codes from messages
+  work; the kind of field picks the keyboard (numbers, email, passwords on iOS's own secure one),
+  its action is on the return key; windows resize or get the insets, with their animation; back
+  closes it first.
 - ✅ Notifications as iOS notifications: the text of each style (messages, inbox, long text),
   pictures, buttons, an answer typed into one (`RemoteInput`), groups, the badge, channels'
   importance, iOS's permission behind `POST_NOTIFICATIONS`. What the user does with one reaches

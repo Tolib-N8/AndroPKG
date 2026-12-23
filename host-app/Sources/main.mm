@@ -3,6 +3,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import "Launcher.h"
 #import "InputDevices.h"
+#import "Keyboard.h"
 #import "PhoneNetwork.h"
 #import <CoreMotion/CoreMotion.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -44,14 +45,11 @@ static bool GpuRendering() {
 }
 static void (*g_inject_touch)(int action, float x, float y);
 static void (*g_inject_pointer)(int action, int id, float x, float y);  // multi-touch
-static void (*g_ime_insert_text)(const char* utf8);
-static void (*g_ime_delete_backward)();
-static void (*g_ime_enter)();
 static void (*g_inject_key)(int action, int keycode);
 
 // Touches on the Android window, in window pixels (MotionEvent actions; first finger only
 // until multi-touch lands).
-@interface AndroidWindowView : UIImageView <UIKeyInput>
+@interface AndroidWindowView : UIImageView
 @end
 
 // A view backed by a CAMetalLayer (GPU rendering).
@@ -92,32 +90,12 @@ static void (*g_inject_key)(int action, int keycode);
   }
   if (action == 1 || action == 3) [_fingers removeObjectForKey:t];
 }
-// The iOS keyboard types into the focused Android text editor (andropkg's host IME).
-- (BOOL)canBecomeFirstResponder {
-  return YES;
-}
-- (BOOL)hasText {
-  return YES;
-}
-- (void)insertText:(NSString*)text {
-  if ([text isEqualToString:@"\n"]) {
-    if (g_ime_enter) g_ime_enter();
-  } else if (g_ime_insert_text) {
-    g_ime_insert_text(text.UTF8String);
-  }
-}
-- (void)deleteBackward {
-  if (g_ime_delete_backward) g_ime_delete_backward();
-}
 // The iOS back gesture (swipe from the left edge) is Android's BACK key.
 - (void)edgeSwipe:(UIScreenEdgePanGestureRecognizer*)g {
   if (g.state == UIGestureRecognizerStateEnded && g_inject_key) {
     g_inject_key(0, 4 /* KEYCODE_BACK */);
     g_inject_key(1, 4);
   }
-}
-- (UITextAutocorrectionType)autocorrectionType {
-  return UITextAutocorrectionTypeNo;  // no marked/replaced text yet: plain key input
 }
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
   for (UITouch* t in touches) [self send:0 touch:t event:e];
@@ -130,19 +108,6 @@ static void (*g_inject_key)(int action, int keycode);
 }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
   for (UITouch* t in touches) [self send:3 touch:t event:e];
-}
-// A hardware keyboard, while an Android text field has the focus: iOS makes text of the keys that write.
-- (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
-  presses = AndropkgSendPresses(presses, YES, YES);
-  if (presses.count) [super pressesBegan:presses withEvent:e];
-}
-- (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
-  presses = AndropkgSendPresses(presses, NO, YES);
-  if (presses.count) [super pressesEnded:presses withEvent:e];
-}
-- (void)pressesCancelled:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
-  presses = AndropkgSendPresses(presses, NO, YES);
-  if (presses.count) [super pressesCancelled:presses withEvent:e];
 }
 @end
 
@@ -207,7 +172,7 @@ static void ScreenTurned() {
 }
 - (void)viewDidAppear:(BOOL)animated {
   [super viewDidAppear:animated];
-  if (!g_frame_view.isFirstResponder) [self becomeFirstResponder];
+  [self becomeFirstResponder];
 }
 - (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
   if (self.isFirstResponder) presses = AndropkgSendPresses(presses, YES, NO);
@@ -537,22 +502,7 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
   }
   g_inject_touch = reinterpret_cast<void (*)(int, float, float)>(dlsym(RTLD_DEFAULT, "andropkg_inject_touch"));
   g_inject_pointer = reinterpret_cast<void (*)(int, int, float, float)>(dlsym(RTLD_DEFAULT, "andropkg_inject_pointer"));
-  g_ime_insert_text = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "andropkg_ime_insert_text"));
-  g_ime_delete_backward = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_ime_delete_backward"));
-  g_ime_enter = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_ime_enter"));
   g_inject_key = reinterpret_cast<void (*)(int, int)>(dlsym(RTLD_DEFAULT, "andropkg_inject_key"));
-  if (auto set_ime = reinterpret_cast<void (*)(void (*)(int))>(dlsym(RTLD_DEFAULT, "andropkg_set_ime_listener"))) {
-    set_ime([](int visible) {
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (visible) {
-          [g_frame_view becomeFirstResponder];
-        } else {
-          [g_android_controller becomeFirstResponder];
-        }
-        Log(visible ? @"keyboard shown" : @"keyboard hidden");
-      });
-    });
-  }
 
   InstallSensors();
   InstallRotation();
@@ -720,6 +670,7 @@ static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
       [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:g_frame_view action:@selector(edgeSwipe:)];
   back.edges = UIRectEdgeLeft;
   [g_frame_view addGestureRecognizer:back];
+  AndropkgSetUpKeyboard(g_frame_view, ^(CGFloat height) { return height * g_screen_h / g_frame_view.bounds.size.height; }, vc);
   AndropkgFollowPointer(g_frame_view, ^(CGPoint p) { return [static_cast<AndroidWindowView*>(g_frame_view) pixels:p]; });
   g_frame_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   g_frame_view.contentMode = UIViewContentModeScaleToFill;
