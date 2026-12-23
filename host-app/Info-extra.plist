@@ -12,6 +12,49 @@
 	<string>The Android app wants to take pictures.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>The Android app wants to record video with sound.</string>
+	<!-- "Save Image" in the share sheet. -->
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>To save a picture that the Android app shares.</string>
+	<!-- Links to other apps (tg:, whatsapp:, ...): Android apps look whether one opens them, and
+	     iOS answers only for the schemes listed (at most 50). -->
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>tg</string>
+		<string>whatsapp</string>
+		<string>viber</string>
+		<string>vk</string>
+		<string>vkvideo</string>
+		<string>instagram</string>
+		<string>twitter</string>
+		<string>fb</string>
+		<string>fb-messenger</string>
+		<string>threema</string>
+		<string>sgnl</string>
+		<string>discord</string>
+		<string>slack</string>
+		<string>skype</string>
+		<string>zoomus</string>
+		<string>msteams</string>
+		<string>spotify</string>
+		<string>youtube</string>
+		<string>youtubemusic</string>
+		<string>tiktok</string>
+		<string>snssdk1233</string>
+		<string>twitch</string>
+		<string>reddit</string>
+		<string>pinterest</string>
+		<string>linkedin</string>
+		<string>comgooglemaps</string>
+		<string>yandexmaps</string>
+		<string>yandexnavi</string>
+		<string>yandextaxi</string>
+		<string>yandexmusic</string>
+		<string>dgis</string>
+		<string>googlegmail</string>
+		<string>ms-outlook</string>
+		<string>github</string>
+		<string>steam</string>
+	</array>
 	<!-- Android music apps keep playing from a service while the app is in the background. -->
 	<key>UIBackgroundModes</key>
 	<array>

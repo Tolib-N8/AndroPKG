@@ -380,6 +380,7 @@ public final class AndroPkgSystem {
         services.put("mount", LocalService.create("android.os.storage.IStorageManager", new StorageManagerImpl()));
         services.put("connectivity", LocalService.create("android.net.IConnectivityManager", new ConnectivityManagerImpl()));
         services.put("audio", LocalService.create("android.media.IAudioService", new AudioServiceImpl()));
+        services.put("uri_grants", LocalService.create("android.app.IUriGrantsManager", new DocumentsImpl.UriGrants()));
         services.put("media.camera", LocalService.create("android.hardware.ICameraService", new CameraServiceImpl()));
         services.put("media_session", LocalService.create("android.media.session.ISessionManager", mediaSessions));
         services.put("media_router", LocalService.create("android.media.IMediaRouterService", new MediaRouterImpl()));
@@ -439,6 +440,7 @@ public final class AndroPkgSystem {
                 if (mediaStoreHolder == null) mediaStoreHolder = mediaStore.holder();
                 return mediaStoreHolder;
             }
+            if (DocumentsImpl.AUTHORITY.equals(name)) return DocumentsImpl.holder();
             Log.w(TAG, "content provider \"" + name + "\" not provided");
             return null;
         }
@@ -557,6 +559,53 @@ public final class AndroPkgSystem {
         Hidden.call(appThread, "scheduleTransaction", tx);
     }
 
+    /** Starts the app's activity for `intent`, or what stands for a system app's; an ActivityManager.START_* code. */
+    static int startActivity(Intent intent, String type, IBinder resultTo, String resultWho, int requestCode) {
+        boolean chooser = Intent.ACTION_CHOOSER.equals(intent.getAction());
+        intent = SystemIntents.unwrapChooser(intent);
+        if (chooser) type = intent.getType();  // (`type` was the chooser's own: none)
+        ActivityInfo info = SystemIntents.isShare(intent) ? null : ActivityStack.resolve(intent);
+        if (info != null) return stack.start(info, intent, resultTo, resultWho, requestCode);
+        if (PhotoPicker.isPickIntent(intent)) {
+            // Choose a photo/video from the gallery -> the iOS photo picker.
+            return stack.startPicker(intent, resultTo, resultWho, requestCode) ? 0 : -92;
+        }
+        if (PhotoPicker.isCaptureIntent(intent)) {
+            return stack.startCapture(intent, resultTo, resultWho, requestCode) ? 0 : -92;
+        }
+        if ("android.content.pm.action.REQUEST_PERMISSIONS".equals(intent.getAction())) {
+            return stack.requestPermissions(intent, resultTo, resultWho, requestCode) ? 0 : -92;
+        }
+        // Links, sharing, documents -> Safari, the share sheet, Files.
+        if (SystemIntents.start(intent, type, resultTo, resultWho, requestCode)) return 0;
+        // Another installed app (an app store's "Open", getLaunchIntentForPackage): the
+        // host switches to it.
+        String pkg = intent.getPackage() != null ? intent.getPackage()
+                : intent.getComponent() != null ? intent.getComponent().getPackageName() : null;
+        java.io.File apk = pkg != null && !pkg.equals(appInfo.packageName) ? PackageInstallerImpl.apkOf(pkg) : null;
+        if (apk != null) {
+            java.io.File target = apk.getName().equals("base.apk") ? apk.getParentFile() : apk;
+            Log.i(TAG, "open " + pkg + " (" + target + ")");
+            if (HostBridge.openApp(target.getPath())) return 0;  // START_SUCCESS
+        }
+        String action = intent.getAction();
+        if (android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS.equals(action)
+                || android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS.equals(action)) {
+            stack.startOutside(SystemIntents.appSettings(), resultTo, resultWho, requestCode);
+            return 0;
+        }
+        // Another system settings screen (android.settings.*): Android always has the Settings
+        // app, so apps open them without checking; there is none here. Started, as far as
+        // the app can tell (an ActivityNotFoundException would end most of them).
+        if (action != null && action.startsWith("android.settings.")) {
+            Log.w(TAG, "no settings screen for " + intent + " (ignored)");
+            return 0;  // START_SUCCESS
+        }
+        Log.w(TAG, "no activity for " + intent);
+        // (A chooser with nothing to choose says so itself: it does not fail.)
+        return chooser ? 0 : -92;  // ActivityManager.START_CLASS_NOT_FOUND -> ActivityNotFoundException
+    }
+
     /** IActivityTaskManager. */
     static final class ActivityTaskManagerImpl {
         /** ActivityManager.getDeviceConfigurationInfo (IActivityTaskManager on 14): a touch screen, no keyboard, GLES 3.0 (EAGL). */
@@ -577,41 +626,7 @@ public final class AndroPkgSystem {
         public int startActivity(Object caller, String callingPackage, String callingFeatureId, Intent intent,
                 String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flags,
                 Object profilerInfo, Bundle options) {
-            intent = PhotoPicker.unwrapChooser(intent);
-            ActivityInfo info = ActivityStack.resolve(intent);
-            if (info == null && PhotoPicker.isPickIntent(intent)) {
-                // Choose a photo/video from the gallery -> the iOS photo picker.
-                return stack.startPicker(intent, resultTo, resultWho, requestCode) ? 0 : -92;
-            }
-            if (info == null && PhotoPicker.isCaptureIntent(intent)) {
-                return stack.startCapture(intent, resultTo, resultWho, requestCode) ? 0 : -92;
-            }
-            if (info == null && "android.content.pm.action.REQUEST_PERMISSIONS".equals(intent.getAction())) {
-                return stack.requestPermissions(intent, resultTo, resultWho, requestCode) ? 0 : -92;
-            }
-            if (info == null) {
-                // A system settings screen (android.settings.*): Android always has the Settings
-                // app, so apps open them without checking; there is none here. Started, as far as
-                // the app can tell (an ActivityNotFoundException would end most of them).
-                // Another installed app (an app store's "Open", getLaunchIntentForPackage): the
-                // host switches to it.
-                String pkg = intent.getPackage() != null ? intent.getPackage()
-                        : intent.getComponent() != null ? intent.getComponent().getPackageName() : null;
-                java.io.File apk = pkg != null && !pkg.equals(appInfo.packageName) ? PackageInstallerImpl.apkOf(pkg) : null;
-                if (apk != null) {
-                    java.io.File target = apk.getName().equals("base.apk") ? apk.getParentFile() : apk;
-                    Log.i(TAG, "open " + pkg + " (" + target + ")");
-                    if (HostBridge.openApp(target.getPath())) return 0;  // START_SUCCESS
-                }
-                String action = intent.getAction();
-                if (action != null && action.startsWith("android.settings.")) {
-                    Log.w(TAG, "no settings screen for " + intent + " (ignored)");
-                    return 0;  // START_SUCCESS
-                }
-                Log.w(TAG, "no activity for " + intent);
-                return -92;  // ActivityManager.START_CLASS_NOT_FOUND -> ActivityNotFoundException
-            }
-            return stack.start(info, intent, resultTo, resultWho, requestCode);
+            return AndroPkgSystem.startActivity(intent, resolvedType, resultTo, resultWho, requestCode);
         }
 
         // startActivities(IApplicationThread caller, String callingPackage, String callingFeatureId,
@@ -620,12 +635,9 @@ public final class AndroPkgSystem {
         public int startActivities(Object caller, String callingPackage, String callingFeatureId, Intent[] intents,
                 String[] resolvedTypes, IBinder resultTo, Bundle options, int userId) {
             for (Intent intent : intents) {
-                if (ActivityStack.resolve(intent) == null) {
-                    Log.w(TAG, "no activity for " + intent);
-                    return -92;
-                }
+                int result = AndroPkgSystem.startActivity(intent, intent.getType(), resultTo, null, -1);
+                if (result < 0) return result;
             }
-            for (Intent intent : intents) stack.start(ActivityStack.resolve(intent), intent, resultTo, null, -1);
             return 0;
         }
     }
@@ -684,6 +696,8 @@ public final class AndroPkgSystem {
             if (dev.andropkg.system.webview.TextWebView.PACKAGE.equals(pkg)) {
                 return dev.andropkg.system.webview.TextWebView.packageInfo();  // the WebView "package"
             }
+            PackageInfo system = SystemIntents.packageInfo(pkg);  // (AppAuth looks at the browser's)
+            if (system != null) return system;
             PackageInfo other = PackageInstallerImpl.packageInfo(pkg, flags);  // an app the launcher has
             if (System.getenv("ANDROPKG_LOG_PM") != null && other != null) {
                 Log.i(TAG, "getPackageInfo(" + pkg + ", 0x" + Long.toHexString(flags) + "): signing="
@@ -694,7 +708,8 @@ public final class AndroPkgSystem {
 
         public ApplicationInfo getApplicationInfo(String pkg, long flags, int userId) {
             if (appInfo.packageName.equals(pkg)) return appInfo;
-            PackageInfo pi = PackageInstallerImpl.packageInfo(pkg, flags);
+            PackageInfo pi = SystemIntents.packageInfo(pkg);
+            if (pi == null) pi = PackageInstallerImpl.packageInfo(pkg, flags);
             return pi != null ? pi.applicationInfo : null;
         }
 
@@ -741,14 +756,14 @@ public final class AndroPkgSystem {
             for (android.content.pm.ProviderInfo p : AndroPkgSystem.<android.content.pm.ProviderInfo>infos("providers")) {
                 if (p.authority != null && java.util.Arrays.asList(p.authority.split(";")).contains(authority)) return p;
             }
+            if (DocumentsImpl.AUTHORITY.equals(authority)) return DocumentsImpl.info();
             return null;
         }
 
         public android.content.pm.ResolveInfo resolveIntent(Intent intent, String type, long flags, int userId) {
-            ActivityInfo ai = ActivityStack.resolve(intent);
+            ActivityInfo ai = SystemIntents.isShare(intent) ? null : ActivityStack.resolve(intent);
             if (ai == null) ai = otherAppLauncher(intent);
-            if (ai == null) ai = PhotoPicker.systemApp(intent);
-            if (ai == null) return null;
+            if (ai == null) return SystemIntents.resolve(intent, type);
             android.content.pm.ResolveInfo ri = new android.content.pm.ResolveInfo();
             ri.activityInfo = ai;
             return ri;
@@ -766,6 +781,10 @@ public final class AndroPkgSystem {
             List<android.content.pm.ResolveInfo> list = new java.util.ArrayList<>();
             android.content.pm.ResolveInfo ri = resolveIntent(intent, type, flags, userId);
             if (ri != null) list.add(ri);
+            // (The app has links of its own on the web: a browser takes them too.)
+            if (ri != null && ri.activityInfo.packageName.equals(appInfo.packageName) && SystemIntents.isBrowserLink(intent)) {
+                list.add(SystemIntents.resolve(intent, type));
+            }
             // All launchable apps (no package named): the ones the launcher has too.
             if (intent.getPackage() == null && intent.getComponent() == null && PackageInstallerImpl.isLauncherQuery(intent)) {
                 for (PackageInfo pi : PackageInstallerImpl.installed(0)) {
@@ -778,6 +797,21 @@ public final class AndroPkgSystem {
                 }
             }
             if (System.getenv("ANDROPKG_LOG_PM") != null) Log.i(TAG, "queryIntentActivities(" + intent + "): " + list.size());
+            return Hidden.newInstance(Hidden.cls("android.content.pm.ParceledListSlice"), list);
+        }
+
+        /** Only documents providers are looked for (DocumentsContract.isDocumentUri): Files' and the app's own. */
+        public Object queryIntentContentProviders(Intent intent, String type, long flags, int userId) {
+            List<android.content.pm.ResolveInfo> list = new java.util.ArrayList<>();
+            if (android.provider.DocumentsContract.PROVIDER_INTERFACE.equals(intent.getAction())) {
+                list.add(DocumentsImpl.resolveInfo());
+                for (android.content.pm.ProviderInfo p : AndroPkgSystem.<android.content.pm.ProviderInfo>infos("providers")) {
+                    if (!"android.permission.MANAGE_DOCUMENTS".equals(p.readPermission)) continue;
+                    android.content.pm.ResolveInfo ri = new android.content.pm.ResolveInfo();
+                    ri.providerInfo = p;
+                    list.add(ri);
+                }
+            }
             return Hidden.newInstance(Hidden.cls("android.content.pm.ParceledListSlice"), list);
         }
 

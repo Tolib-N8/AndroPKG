@@ -31,18 +31,23 @@ final class PhotoPicker {
 
     static final String ACTION_PICK_IMAGES = "android.provider.action.PICK_IMAGES";
 
-    /** Whether the intent asks to choose an image or video from the gallery. */
+    /** Whether the intent asks to choose an image or video from the gallery (any file: Files, SystemIntents). */
     static boolean isPickIntent(Intent intent) {
         String a = intent.getAction();
         if (a == null) return false;
         if (a.equals(ACTION_PICK_IMAGES)) return true;  // ActivityResultContracts.PickVisualMedia
-        if (a.equals(Intent.ACTION_GET_CONTENT) || a.equals(Intent.ACTION_PICK)) {
-            String t = intent.getType();
-            if (t != null && (t.startsWith("image/") || t.startsWith("video/") || t.equals("*/*"))) return true;
-            String d = intent.getData() != null ? intent.getData().toString() : null;  // ACTION_PICK on a media uri
-            return d != null && (d.contains("images") || d.contains("video"));
+        if (a.equals(Intent.ACTION_PICK) && intent.getData() != null) {  // on a media uri
+            String d = intent.getData().toString();
+            return d.contains("images") || d.contains("video");
         }
-        return false;
+        if (!a.equals(Intent.ACTION_GET_CONTENT) && !a.equals(Intent.ACTION_OPEN_DOCUMENT) && !a.equals(Intent.ACTION_PICK)) {
+            return false;
+        }
+        java.util.List<String> types = SystemIntents.mimeTypes(intent);
+        for (String t : types) {
+            if (!t.startsWith("image/") && !t.startsWith("video/")) return false;
+        }
+        return !types.isEmpty();
     }
 
     /** Whether the intent asks the camera app for a photo or a video. */
@@ -56,46 +61,23 @@ final class PhotoPicker {
         return "android.media.action.VIDEO_CAPTURE".equals(intent.getAction());
     }
 
-    /**
-     * A chooser around one of these intents (Intent.createChooser): there is nothing to choose
-     * between, so the intent itself. Otherwise the intent unchanged.
-     */
-    static Intent unwrapChooser(Intent intent) {
-        if (!Intent.ACTION_CHOOSER.equals(intent.getAction())) return intent;
-        Object target = intent.getParcelableExtra(Intent.EXTRA_INTENT);
-        if (!(target instanceof Intent)) return intent;
-        Intent t = (Intent) target;
-        return isPickIntent(t) || isCaptureIntent(t) ? t : intent;
-    }
-
-    /**
-     * The system app that would handle the intent on Android, for apps that look first
-     * (Intent.resolveActivity); null for other intents.
-     */
-    static android.content.pm.ActivityInfo systemApp(Intent intent) {
-        boolean capture = isCaptureIntent(intent);
-        if (!capture && !isPickIntent(intent)) return null;
+    /** The app that has these on Android, as SystemIntents describes one; null for other intents. */
+    static String[] appFor(Intent intent) {
+        String[] app = isCaptureIntent(intent)
+                ? new String[] {"com.android.camera2", "com.android.camera.CaptureActivity", "Camera"}
+                : isPickIntent(intent) ? new String[] {"com.android.providers.media.module",
+                        "com.android.providers.media.photopicker.PhotoPickerActivity", "Photos"} : null;
         // (An app may name the activity it found before; not one of another package.)
-        String pkg = capture ? "com.android.camera2" : "com.android.providers.media.module";
         String named = intent.getComponent() != null ? intent.getComponent().getPackageName() : intent.getPackage();
-        if (named != null && !named.equals(pkg)) return null;
-        android.content.pm.ActivityInfo ai = new android.content.pm.ActivityInfo();
-        ai.packageName = pkg;
-        ai.name = capture ? "com.android.camera.CaptureActivity" : "com.android.providers.media.photopicker.PhotoPickerActivity";
-        ai.nonLocalizedLabel = capture ? "Camera" : "Photos";
-        ai.exported = true;
-        ai.applicationInfo = new android.content.pm.ApplicationInfo();
-        ai.applicationInfo.packageName = pkg;
-        ai.applicationInfo.processName = ai.processName = pkg;
-        ai.applicationInfo.nonLocalizedLabel = ai.nonLocalizedLabel;
-        ai.applicationInfo.flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM;
-        return ai;
+        return app != null && (named == null || named.equals(app[0])) ? app : null;
     }
 
     static boolean imagesOnly(Intent intent) {
-        String t = intent.getType();
-        if (ACTION_PICK_IMAGES.equals(intent.getAction())) return t == null || t.startsWith("image/");
-        return t != null && t.startsWith("image/");
+        java.util.List<String> types = SystemIntents.mimeTypes(intent);
+        for (String t : types) {
+            if (!t.startsWith("image/")) return false;
+        }
+        return !types.isEmpty();  // (PICK_IMAGES without a type: videos too)
     }
 
     static boolean allowsMultiple(Intent intent) {

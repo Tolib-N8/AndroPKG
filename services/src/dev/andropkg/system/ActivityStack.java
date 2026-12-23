@@ -36,7 +36,9 @@ final class ActivityStack {
         final List<Object> pendingResults = new ArrayList<>();  // ResultInfo, delivered on resume
         boolean finishing;
         boolean translucent;  // windowIsTranslucent / windowIsFloating: what's under it shows
+        boolean paused;       // sent PauseActivityItem, not resumed since
         boolean stopped;      // sent StopActivityItem (no longer visible)
+        boolean waiting;      // for something the host shows over it (pauseForResult)
 
         Record(ActivityInfo info, Intent intent, Record resultTo, String resultWho, int requestCode) {
             this.token = new ActivityToken(info.name);
@@ -50,6 +52,7 @@ final class ActivityStack {
 
     private final List<Record> stack = new ArrayList<>();  // bottom .. top
     private final java.util.Set<IBinder> alive = new java.util.HashSet<>();  // not yet destroyed
+    private boolean hidden;  // the iOS app is in the background
 
     synchronized Record find(IBinder token) {
         for (Record r : stack) {
@@ -58,28 +61,45 @@ final class ActivityStack {
         return null;
     }
 
-    /** True once every activity ever started has been destroyed. */
+    private static void pause(Record r) {
+        if (r.paused) return;
+        r.paused = true;
+        AndroPkgSystem.schedule(r.token, null, pauseItem(false));
+    }
+
+    private static void stop(Record r) {
+        if (r.stopped) return;
+        r.stopped = true;
+        AndroPkgSystem.schedule(r.token, null, stopItem());
+    }
+
+    /** Resumes `r` with the results waiting for it; not while the host shows something over it. */
+    private static void resume(Record r) {
+        if (r.waiting) return;
+        r.paused = r.stopped = false;
+        AndroPkgSystem.schedule(r.token, takeResults(r), resumeItem(false));
+    }
+
     /** The task went behind (iOS app backgrounded): pause and stop the top activity. */
     synchronized void background() {
+        hidden = true;
         Record top = top();
         if (top == null) return;
-        AndroPkgSystem.schedule(top.token, null, pauseItem(false));
-        top.stopped = true;
-        AndroPkgSystem.schedule(top.token, null, stopItem());
+        pause(top);
+        stop(top);
     }
 
     /** Back to front: the top activity restarts and resumes. */
     synchronized void foreground() {
-        Record top = top();
-        if (top == null) return;
-        top.stopped = false;
-        AndroPkgSystem.schedule(top.token, takeResults(top), resumeItem(false));
+        hidden = false;
+        if (top() != null) resume(top());
     }
 
     synchronized boolean isRoot(IBinder token) {
         return !stack.isEmpty() && stack.get(0).token == token;
     }
 
+    /** True once every activity ever started has been destroyed. */
     synchronized boolean isEmpty() {
         return stack.isEmpty() && alive.isEmpty();
     }
@@ -91,6 +111,9 @@ final class ActivityStack {
     /** ActivityInfo of the app's activity that handles `intent`, or null. */
     static ActivityInfo resolve(Intent intent) {
         ComponentName c = intent.getComponent();
+        if (c == null && intent.getPackage() != null && !AndroPkgSystem.appInfo.packageName.equals(intent.getPackage())) {
+            return null;  // another app's
+        }
         if (c != null) {
             if (!AndroPkgSystem.appInfo.packageName.equals(c.getPackageName())) return null;
             for (ActivityInfo ai : AndroPkgSystem.activityInfos()) {
@@ -169,7 +192,8 @@ final class ActivityStack {
         alive.add(r.token);
         Log.i(TAG, "start " + info.name + (prev != null ? " over " + prev.info.name : "")
                 + (doomed.isEmpty() ? "" : " (clearing " + doomed.size() + ")"));
-        if (prev != null) AndroPkgSystem.schedule(prev.token, null, pauseItem(doomed.contains(prev)));
+        if (prev != null && doomed.contains(prev)) AndroPkgSystem.schedule(prev.token, null, pauseItem(true));
+        else if (prev != null) pause(prev);
         Configuration config = WindowManagerImpl.displayConfiguration(Resources.getSystem().getConfiguration());
         Object launch = Hidden.callStatic(Hidden.cls("android.app.servertransaction.LaunchActivityItem"),
                 "obtain", intent, System.identityHashCode(r), info, config, new Configuration(), 0 /* deviceId */,
@@ -183,10 +207,7 @@ final class ActivityStack {
         r.translucent = isTranslucentOrFloating(info);
         if (!r.translucent) {
             for (Record below : stack) {
-                if (below != r && !below.stopped && !doomed.contains(below)) {
-                    below.stopped = true;
-                    AndroPkgSystem.schedule(below.token, null, stopItem());
-                }
+                if (below != r && !doomed.contains(below)) stop(below);
             }
         }
         for (Record d : doomed) destroy(d);
@@ -200,8 +221,7 @@ final class ActivityStack {
         stack.removeAll(doomed);
         Log.i(TAG, "clear " + doomed.size() + " above " + newTop.info.name);
         AndroPkgSystem.schedule(prev.token, null, pauseItem(true));
-        newTop.stopped = false;
-        AndroPkgSystem.schedule(newTop.token, takeResults(newTop), resumeItem(false));
+        resume(newTop);
         for (int i = doomed.size() - 1; i >= 0; i--) destroy(doomed.get(i));
     }
 
@@ -218,7 +238,7 @@ final class ActivityStack {
                 intent, AndroPkgSystem.appInfo.packageName);
         Object item = Hidden.callStatic(Hidden.cls("android.app.servertransaction.NewIntentItem"), "obtain",
                 Collections.singletonList(referrer), true);
-        r.stopped = false;
+        r.paused = r.stopped = r.waiting = false;  // (a sign-in page's answer comes this way)
         AndroPkgSystem.schedule(r.token, item, resumeItem(false));
     }
 
@@ -240,10 +260,7 @@ final class ActivityStack {
             r.resultTo.pendingResults.add(Hidden.newInstance(Hidden.cls("android.app.ResultInfo"), r.resultWho,
                     r.requestCode, resultCode, data));
         }
-        if (wasTop && next != null) {
-            next.stopped = false;
-            AndroPkgSystem.schedule(next.token, takeResults(next), resumeItem(false));
-        }
+        if (wasTop && next != null) resume(next);
         AndroPkgSystem.schedule(r.token, null,
                 Hidden.callStatic(Hidden.cls("android.app.servertransaction.DestroyActivityItem"), "obtain", true, 0));
         return true;
@@ -346,20 +363,36 @@ final class ActivityStack {
     /** The activity that asks for something shown outside the app, paused meanwhile (null: none asks). */
     private Record pauseForResult(IBinder resultTo) {  // (locked)
         Record caller = resultTo != null ? find(resultTo) : null;
-        if (caller != null) AndroPkgSystem.schedule(caller.token, null, pauseItem(false));
+        if (caller != null) {
+            pause(caller);
+            caller.waiting = true;
+        }
         return caller;
     }
 
     /** ... and resumed with the answer. */
     private void deliverResult(Record caller, String resultWho, int requestCode, int resultCode, Intent data) {  // (locked)
         if (caller == null || !stack.contains(caller)) return;
+        caller.waiting = false;
         if (requestCode >= 0) {
             caller.pendingResults.add(Hidden.newInstance(Hidden.cls("android.app.ResultInfo"),
                     resultWho, requestCode, resultCode, data));
         }
-        if (caller != top()) return;  // another activity was started meanwhile: delivered on return
-        caller.stopped = false;
-        AndroPkgSystem.schedule(caller.token, takeResults(caller), resumeItem(false));
+        // (Another activity was started meanwhile, or the user is in another iOS app: on return.)
+        if (caller == top() && !hidden) resume(caller);
+    }
+
+    /** What a system app would show (SystemIntents): the asking activity waits for it, paused, and gets its result. */
+    synchronized void startOutside(SystemIntents.Request request, IBinder resultTo, String resultWho, int requestCode) {
+        final Record caller = pauseForResult(resultTo);
+        Log.i(TAG, "outside: " + request.kind);
+        SystemIntents.show(request, answer -> {
+            Intent data = request.answer.result(answer);
+            Log.i(TAG, "outside: " + request.kind + " done" + (data != null ? ", OK" : ""));
+            synchronized (this) {
+                deliverResult(caller, resultWho, requestCode, data != null ? -1 : 0, data);
+            }
+        });
     }
 
     /**

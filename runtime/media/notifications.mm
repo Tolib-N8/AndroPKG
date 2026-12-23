@@ -6,7 +6,6 @@
 // (andropkg_notification_opened), and the app's contentIntent is sent from Java.
 // Media and ongoing notifications are not posted: the lock screen's Now Playing stands for a
 // player's notification (audio_track.mm).
-#include <dlfcn.h>
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
 
@@ -21,8 +20,6 @@ namespace {
 JavaVM* gVm;
 jclass gNotifications;   // dev.andropkg.system.NotificationManagerImpl (global)
 jmethodID gOpened;       // static void hostOpened(String key)
-jclass gBridge;          // dev.andropkg.system.HostBridge (global)
-jmethodID gMediaPicked;  // static void onMediaPicked(int, String[])
 std::mutex gLock;
 std::vector<std::string> gPendingOpens;  // taps before the runtime was bound
 
@@ -129,85 +126,4 @@ extern "C" __attribute__((visibility("default"))) void andropkg_notification_ope
     }
   }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ DeliverOpen(k); });
-}
-
-// dev.andropkg.system.HostBridge.nativeOpenApp(path): another installed app is to be opened (an
-// app store's "Open"). One ART per process: the host (host-app main.mm) asks, then relaunches
-// into it. A host without that function (the Mac's dalvikvm) logs it.
-static void hb_open_app(JNIEnv* env, jclass, jstring jpath) {
-  std::string path = Utf(env, jpath);
-  auto open = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "andropkg_host_open_app"));
-  if (open == nullptr) {
-    NSLog(@"andropkg: open app %s: not supported by this host", path.c_str());
-    return;
-  }
-  open(path.c_str());
-}
-
-// dev.andropkg.system.HostBridge.nativePickMedia: show the iOS photo picker. The host answers
-// later through andropkg_media_picked. False where the host has no picker (the Mac's dalvikvm).
-static jboolean hb_pick_media(JNIEnv*, jclass, jint request_id, jboolean multiple, jboolean images_only) {
-  auto pick = reinterpret_cast<void (*)(int, bool, bool)>(dlsym(RTLD_DEFAULT, "andropkg_host_pick_media"));
-  if (pick == nullptr) return JNI_FALSE;
-  pick(static_cast<int>(request_id), multiple == JNI_TRUE, images_only == JNI_TRUE);
-  return JNI_TRUE;
-}
-
-extern "C" void andropkg_media_picked(int request_id, const char* const* paths, int count);
-
-// nativeCaptureMedia: the iOS camera screen, for a photo or a video; answered in the same way.
-// ANDROPKG_TEST_CAPTURE=<file>: a copy of that file is what was taken (tests).
-static jboolean hb_capture_media(JNIEnv*, jclass, jint request_id, jboolean video) {
-  if (const char* taken = getenv("ANDROPKG_TEST_CAPTURE")) {
-    NSString* file = [NSTemporaryDirectory()
-        stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@(taken).pathExtension]];
-    [NSFileManager.defaultManager copyItemAtPath:@(taken) toPath:file error:nil];
-    const char* path = file.fileSystemRepresentation;
-    andropkg_media_picked(request_id, &path, 1);
-    return JNI_TRUE;
-  }
-  auto capture = reinterpret_cast<void (*)(int, bool)>(dlsym(RTLD_DEFAULT, "andropkg_host_capture_media"));
-  if (capture == nullptr) return JNI_FALSE;
-  capture(static_cast<int>(request_id), video == JNI_TRUE);
-  return JNI_TRUE;
-}
-
-void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
-  static const JNINativeMethod kMethods[] = {
-      {const_cast<char*>("nativeOpenApp"), const_cast<char*>("(Ljava/lang/String;)V"), reinterpret_cast<void*>(hb_open_app)},
-      {const_cast<char*>("nativePickMedia"), const_cast<char*>("(IZZ)Z"), reinterpret_cast<void*>(hb_pick_media)},
-      {const_cast<char*>("nativeCaptureMedia"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(hb_capture_media)},
-  };
-  if (env->RegisterNatives(c, kMethods, 3) != JNI_OK) {
-    env->ExceptionClear();
-    return;
-  }
-  env->GetJavaVM(&gVm);
-  std::lock_guard<std::mutex> g(gLock);
-  gBridge = static_cast<jclass>(env->NewGlobalRef(c));
-  gMediaPicked = env->GetStaticMethodID(c, "onMediaPicked", "(I[Ljava/lang/String;)V");
-}
-
-// The host: the photo picker finished. `paths` are the chosen files (NULL/empty = cancelled),
-// already copied into shared storage.
-extern "C" __attribute__((visibility("default"))) void andropkg_media_picked(int request_id,
-                                                                             const char* const* paths, int count) {
-  JNIEnv* env = nullptr;
-  jclass bridge;
-  jmethodID method;
-  {
-    std::lock_guard<std::mutex> g(gLock);
-    bridge = gBridge;
-    method = gMediaPicked;
-  }
-  if (gVm == nullptr || bridge == nullptr || gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
-  jobjectArray arr = env->NewObjectArray(count < 0 ? 0 : count, env->FindClass("java/lang/String"), nullptr);
-  for (int i = 0; i < count; i++) {
-    jstring s = env->NewStringUTF(paths[i] ? paths[i] : "");
-    env->SetObjectArrayElement(arr, i, s);
-    env->DeleteLocalRef(s);
-  }
-  env->CallStaticVoidMethod(bridge, method, request_id, arr);
-  if (env->ExceptionCheck()) env->ExceptionClear();
-  env->DeleteLocalRef(arr);
 }

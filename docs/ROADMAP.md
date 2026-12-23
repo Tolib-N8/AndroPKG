@@ -110,6 +110,12 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   and in Control Center (MediaSession → Now Playing).
 - ✅ Camera: Camera2 on AVCaptureSession (previews, YUV analysis, photos, focus, zoom, torch),
   "take a photo" intents on the iOS camera screen, saving to the gallery, and the photo picker.
+- ✅ Intents for Android's system apps, on iOS's own screens: links (Safari, or the iOS app they
+  belong to), sign-in pages that return through the app's URL scheme (AppAuth, Custom Tabs),
+  sharing, viewing files, mail, phone, maps, and the Storage Access Framework on Files: open,
+  create, folders, access kept between launches.
+- ⏳ Sign-in pages that return through an `https` App Link; links from other iOS apps into a
+  converted app; installing an APK that an app downloaded (`ACTION_VIEW`).
 - ⏳ The old `android.hardware.Camera` API, camera and video frames for OpenGL (`SurfaceTexture`),
   and recording video (needs the encoders below).
 - ⏳ `NsdManager` / service discovery, and Bluetooth basics.

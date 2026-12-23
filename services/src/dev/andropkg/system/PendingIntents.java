@@ -1,7 +1,6 @@
 package dev.andropkg.system;
 
 import android.content.Intent;
-import android.content.pm.ActivityInfo;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Process;
@@ -125,8 +124,7 @@ final class PendingIntents {
             case TYPE_ACTIVITY:
                 for (int i = 0; i < s.intents.length; i++) {
                     Intent a = i == s.intents.length - 1 ? intent : s.intents[i];
-                    ActivityInfo info = ActivityStack.resolve(a);
-                    if (info != null) AndroPkgSystem.stack.start(info, new Intent(a), null, null, -1);
+                    AndroPkgSystem.startActivity(new Intent(a), a.getType(), null, null, -1);
                 }
                 break;
             case TYPE_SERVICE:

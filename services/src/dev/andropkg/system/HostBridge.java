@@ -3,8 +3,8 @@ package dev.andropkg.system;
 import android.util.Log;
 
 /**
- * Calls into the iOS host (runtime/media/notifications.mm registers the natives; the host
- * implements them in host-app main.mm).
+ * Calls into the iOS host (runtime/media/host_bridge.mm registers the natives; the host
+ * implements them in host-app main.mm and SystemApps.mm).
  */
 final class HostBridge {
     private static final String TAG = "andropkg";
@@ -16,6 +16,12 @@ final class HostBridge {
     private static native boolean nativePickMedia(int requestId, boolean multiple, boolean imagesOnly);
 
     private static native boolean nativeCaptureMedia(int requestId, boolean video);
+
+    private static native boolean nativeRequest(int requestId, String kind, String[] args);
+
+    private static native boolean nativeCanOpen(String url);
+
+    private static native String nativeOpenBookmark(String bookmark);
 
     /**
      * Opens another installed app (its APK, or a split install's directory): one ART per
@@ -49,9 +55,36 @@ final class HostBridge {
         }
     }
 
+    /** Shows one of iOS's screens (SystemIntents.Request), which answers as the picker does. */
+    static boolean request(int requestId, String kind, String[] args) {
+        try {
+            return nativeRequest(requestId, kind, args);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
+
+    /** Whether an iOS app opens links like this one. */
+    static boolean canOpen(String url) {
+        try {
+            return nativeCanOpen(url);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
+
+    /** Gets access to the file of a security-scoped bookmark again: its path now, or null. */
+    static String openBookmark(String bookmark) {
+        try {
+            return nativeOpenBookmark(bookmark);
+        } catch (UnsatisfiedLinkError e) {
+            return null;
+        }
+    }
+
     private static android.os.Handler main;
 
-    /** The host calls this when the picker (or camera) finishes (paths null/empty = cancelled). On the main thread. */
+    /** The host calls this when the picker (or another of its screens) finishes (null/empty = cancelled). */
     static void onMediaPicked(int requestId, String[] paths) {
         if (main == null) main = new android.os.Handler(android.os.Looper.getMainLooper());
         main.post(() -> {

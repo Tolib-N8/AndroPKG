@@ -53,6 +53,7 @@ the memory of a native app.
 | **Native code** | Unmodified NDK `.so` files: ELF in Mach-O, bionic ABI on Darwin, TLS, syscall trampolines, libraries built for 4 KB pages relaid out for 16 KB pages. |
 | **Media** | `MediaCodec`:<br>• AAC, MP3, Opus, Vorbis.<br>• **H.264 and HEVC through VideoToolbox**, zero-copy to the GPU.<br><br>`MediaExtractor` for MP4/Ogg, and `MediaPlayer`/`VideoView`.<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** on AVCaptureSession: previews, YUV analysis, photos. |
 | **Web** | `android.webview.WebView` on WKWebView: JavaScript bridge, cookies, navigation callbacks. |
+| **System apps** | Intents for Android's system apps open iOS's screens: links in Safari, browser sign-in (AppAuth, Custom Tabs), the share sheet, Quick Look, Photos, Camera, and the Storage Access Framework on Files. |
 | **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets, TLS (Conscrypt/BoringSSL). |
 
 ### Real apps
@@ -64,8 +65,8 @@ the memory of a native app.
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
 
-A corpus of 17 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
-media, video, NDK, GLES, WebView and GPU memory. It runs on every change.
+A corpus of 19 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
+media, video, camera, system intents, NDK, GLES, WebView and GPU memory. It runs on every change.
 
 ## How it works
 

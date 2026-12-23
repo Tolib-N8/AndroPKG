@@ -22,7 +22,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   # POSIX sh: "VAR=x run ..." assignments outlive the function call; reset them per test.
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
-        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_CAPTURE
+        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
 }
@@ -178,6 +178,34 @@ for want in 135,480=ffffff 405,480=ff0000 405,840=00ff00 135,840=0000ff \
   grep -qF "test: pixel ${want%=*} = ${want#*=}" "$log/camera.log" || fail "camera: pixel $want" camera
 done
 echo "ok   camera checks"
+# Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
+# page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
+# viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.
+docs="$log/docs"; mkdir -p "$docs/folder"; echo "chosen text" >"$docs/chosen.txt"; : >"$docs/notes.txt"; echo x >"$docs/folder/a.txt"
+rm -rf "$root/build/android-root/data/app/intents"
+host="can-open=tg;auth@1500=dev.andropkg.test.intents:/callback?code=42;open-documents=$docs/chosen.txt;create-document=$docs/notes.txt;open-tree=$docs/folder"
+ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_SCRIPT="wait 200; bg; wait 400; fg; wait 4500; exit" \
+  run intents "test: script done" $(apk intents)
+for want in "[intents] browser full=true signatures=1 label=Safari icon=true" \
+            "[intents] resolves mail=true dial=true share=true document=true tg=true market=false whatsapp=false" \
+            "[intents] no store: ActivityNotFoundException" "request browse url=https://example.com/page?a=1" \
+            "request browse tab=1 url=https://example.com/page?a=1" "request auth scheme=dev.andropkg.test.intents url=" \
+            "[intents] redirect android.intent.action.VIEW code=42" "[intents] signin result=0" \
+            "request share text=Hello, мир 👋 subject=Тема" "/andropkg-shared/1/Отчёт 2.txt" \
+            "[intents] provider read, on main=false" "/andropkg-shared/0/Отчёт 3.txt" \
+            "request open url=mailto:a@example.com?subject=Hi%20%26%20bye&body=100%25" \
+            "request open url=https://maps.apple.com/?q=Red%20Square" "request open-documents type=text/*" \
+            "[intents] opened chosen.txt 12 text/plain document=true \"chosen text\"" \
+            "request create-document name=notes.txt" "[intents] created notes.txt 7 text/plain \"written\"" \
+            "[intents] tree is=true children=[a.txt]" \
+            "[intents] tree file two.txt 11 text/plain \"in the tree\" children=[a.txt, sub/]" \
+            "[intents] tree delete=true children=[a.txt]" "[intents] done"; do
+  grep -qF "$want" "$log/intents.log" || fail "intents: $want" intents
+done
+grep -qE "\[intents\] (WRONG|FAILED)" "$log/intents.log" && fail "intents: see WRONG/FAILED" intents
+ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_SCRIPT="wait 500; exit" run intents-again \
+  "\[intents\] persisted document read=true write=true \"chosen text\"" $(apk intents)
+echo "ok   intents checks"
 # Multi-touch: a two-finger pinch (POINTER_DOWN/UP, moves with both fingers, ScaleGestureDetector).
 ANDROPKG_TEST_SCRIPT="wait 1500; pinch 540,1200,200,700; wait 500; exit" run touch \
   "TouchTest.*pointers=2 pointerDown=1 pointerUp=1 twoFingerMoves=true zoomed=true" $(apk touch)
