@@ -101,7 +101,11 @@ final class ActivityStack {
     /** Turns the display if the activity in front or the way the device is held asks for it. */
     synchronized void updateOrientation() {
         if (stack.isEmpty() || hidden || !DisplayRotation.apply(orientation())) return;
-        // The process, then every activity shown (the others when they are), then the windows.
+        configurationChanged();
+    }
+
+    /** The process, then every activity shown (the others when they are), then the windows. */
+    synchronized void configurationChanged() {
         AndroPkgSystem.schedule(null, Hidden.callStatic(
                 Hidden.cls("android.app.servertransaction.ConfigurationChangeItem"), "obtain",
                 WindowManagerImpl.displayConfiguration(), 0), null);

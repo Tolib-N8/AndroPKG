@@ -134,6 +134,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ The phone itself, instead of empty answers: the clipboard (iOS's pasteboard, text, HTML,
   pictures), vibration and haptic feedback (Core Haptics), wake locks, "keep the screen on" and a
   window's brightness, the battery, power saving and thermal state.
+- ✅ The phone's settings as Android's: languages and region, time zone, 12/24 hours, dark mode,
+  text size, bold text. A change reaches running apps as on Android (activities are created again
+  or told, broadcasts). Per-app language (`LocaleManager`) and night mode (`UiModeManager`).
+- ✅ Content observers (`ContentResolver.notifyChange`, `Cursor.setNotificationUri`), which lists
+  backed by an app's own provider need to update; `ACTION_TIME_TICK`; an `ANDROID_ID` for each app.
 - ✅ `AlarmManager`: alarms go off while the app runs, and those due while iOS had it suspended or
   closed go off when it is back (they are kept between launches).
 - ✅ Face ID, Touch ID and the passcode as `BiometricPrompt`, `FingerprintManager` and the

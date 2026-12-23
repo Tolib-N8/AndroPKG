@@ -2,22 +2,13 @@ package dev.andropkg.system;
 
 import android.os.LocaleList;
 
-/**
- * android.app.ILocaleManager (LocaleManager, AppCompatDelegate.getApplicationLocales): the
- * per-app language. Nothing is set until the app sets it; then it is kept for this process.
- */
+/** android.app.ILocaleManager: the phone's languages and the app's own (AppCompat's per-app language). */
 final class LocaleManagerImpl {
-    private LocaleList appLocales = LocaleList.getEmptyLocaleList();
-
-    public synchronized void setApplicationLocales(String pkg, int userId, LocaleList locales, boolean fromDelegate) {
-        appLocales = locales != null ? locales : LocaleList.getEmptyLocaleList();
+    public void setApplicationLocales(String pkg, int userId, LocaleList locales, boolean fromDelegate) {
+        HostSettings.setAppLocales(locales);
     }
 
-    public synchronized LocaleList getApplicationLocales(String pkg, int userId) {
-        return appLocales;
-    }
+    public LocaleList getApplicationLocales(String pkg, int userId) { return HostSettings.appLocales(); }
 
-    public LocaleList getSystemLocales() {
-        return LocaleList.getDefault();
-    }
+    public LocaleList getSystemLocales() { return HostSettings.phoneLocales(); }
 }

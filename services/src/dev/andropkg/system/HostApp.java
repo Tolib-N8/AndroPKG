@@ -17,6 +17,9 @@ final class HostApp {
 
     private HostApp() {}
 
+    /** The user has changed something on the phone. */
+    static void phoneChanged(String settings) { HostSettings.changed(settings); }
+
     /** The device is held another way (WindowManagerImpl.nativeDeviceRotation). */
     static void deviceTurned() { AndroPkgSystem.stack.updateOrientation(); }
 
@@ -53,6 +56,7 @@ final class HostApp {
         Log.i("andropkg", v ? "host: foreground" : "host: background");
         PowerImpl.INSTANCE.hostVisible(v);
         AlarmManagerImpl.INSTANCE.hostVisible(v);
+        HostSettings.ticking(v);
         if (v) {
             AlarmManagerImpl.INSTANCE.arm();
             AndroPkgSystem.clipboard.changed();

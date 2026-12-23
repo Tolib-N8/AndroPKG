@@ -55,6 +55,7 @@ the memory of a native app.
 | **Web** | `android.webview.WebView` on WKWebView: JavaScript bridge, cookies, navigation callbacks. |
 | **System apps** | Intents for Android's system apps open iOS's screens: links in Safari, browser sign-in (AppAuth, Custom Tabs), the share sheet, Quick Look, Photos, Camera, and the Storage Access Framework on Files. Other iOS apps open a converted app by its links. |
 | **Notifications** | Android's notifications as iOS's: buttons, an answer typed into one, pictures, groups, the badge; they reach the app also after iOS has ended it. |
+| **Settings** | The iPhone's languages, region, time zone, 12/24 hours, dark mode, text size and bold text, also when they change; an app's own language and night mode. |
 | **Device** | Clipboard, vibration, Face ID (`BiometricPrompt`), location and geocoder, alarms, wake locks, battery, sensors. |
 | **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets, TLS (Conscrypt/BoringSSL). |
 
@@ -67,8 +68,8 @@ the memory of a native app.
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
 
-A corpus of 24 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
-media, video, camera, recording, system intents, notifications, NDK, GLES, WebView and GPU memory. It runs on every change.
+A corpus of 25 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
+media, video, camera, recording, system intents, notifications, settings, NDK, GLES, WebView and GPU memory. It runs on every change.
 
 ## How it works
 

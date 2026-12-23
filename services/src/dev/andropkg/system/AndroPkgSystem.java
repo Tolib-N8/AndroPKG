@@ -87,6 +87,7 @@ public final class AndroPkgSystem {
         dataDir = args[1];
         launchActivity = args.length > 2 ? args[2] : null;
         startWatchdog(Thread.currentThread());
+        HostSettings.init();
         // As RuntimeInit.commonInit: uncaught exceptions are logged before the app's own
         // handler (crash reporters often exit without saying why).
         Hidden.callStatic(Thread.class, "setUncaughtExceptionPreHandler",
@@ -117,6 +118,11 @@ public final class AndroPkgSystem {
         Class<?> factory = Hidden.cls("android.content.type.DefaultMimeMapFactory");
         Hidden.callStatic(Hidden.cls("libcore.content.type.MimeMap"), "setDefaultSupplier",
                 (java.util.function.Supplier<Object>) () -> Hidden.callStatic(factory, "create"));
+        // Likewise: java.util.logging goes to logcat, HttpURLConnection says who it is.
+        java.util.logging.LogManager.getLogManager().reset();
+        Hidden.newInstance(Hidden.cls("com.android.internal.logging.AndroidConfig"));
+        System.setProperty("http.agent", (String) Hidden.callStatic(
+                Hidden.cls("com.android.internal.os.RuntimeInit"), "getDefaultUserAgent"));
         // Software rendering: windows draw through Surface.lockCanvas() into CPU buffers until
         // hwui's GPU pipeline (RenderThread over Metal) is ported.
         Hidden.setStaticField(Hidden.cls("android.view.ThreadedRenderer"), "sRendererEnabled", false);
@@ -381,6 +387,8 @@ public final class AndroPkgSystem {
         services.put("window", LocalService.create("android.view.IWindowManager", new WindowManagerImpl(display)));
         services.put("input", LocalService.create("android.hardware.input.IInputManager", new InputManagerImpl()));
         services.put("user", LocalService.create("android.os.IUserManager", new UserManagerImpl()));
+        services.put("uimode", LocalService.create("android.app.IUiModeManager", new HostSettings.UiMode()));
+        services.put("content", LocalService.create("android.content.IContentService", ContentServiceImpl.INSTANCE));
         services.put("locale", LocalService.create("android.app.ILocaleManager", new LocaleManagerImpl()));
         services.put("jobscheduler", LocalService.create("android.app.job.IJobScheduler", new JobSchedulerImpl()));
         services.put("notification", LocalService.create("android.app.INotificationManager", new NotificationManagerImpl()));
@@ -468,6 +476,7 @@ public final class AndroPkgSystem {
 
         public void attachApplication(Object thread, long startSeq) {
             appThread = thread;
+            HostSettings.load();
             Configuration config = WindowManagerImpl.displayConfiguration();
             Object compat = Hidden.getField(Hidden.cls("android.content.res.CompatibilityInfo"),
                     "DEFAULT_COMPATIBILITY_INFO");
@@ -477,7 +486,7 @@ public final class AndroPkgSystem {
                     Hidden.callStatic(Hidden.cls("android.content.pm.ProviderInfoList"), "fromList",
                             infos("providers")) /* providers */, null /* testName */, null /* profiler */, null, null, null,
                     0 /* debugMode */, false, false, false, false /* persistent */,
-                    config, compat, null /* services */, new Bundle() /* coreSettings */,
+                    config, compat, null /* services */, HostSettings.core(),
                     "unknown" /* buildSerial */, null, null, new long[0], null,
                     0L, 0L);
             // WebView without a WebView package: local content as styled text (WKWebView bridge

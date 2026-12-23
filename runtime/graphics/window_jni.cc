@@ -87,6 +87,7 @@ void SetHostVisible(bool visible);
 void SetDeviceRotation(int rotation);
 void HostTurned();
 void LinkOpened();
+void PhoneChanged(const char* settings);
 }  // namespace
 
 // The display's rotation (Surface.ROTATION_*): the runtime decides, the host turns its screen.
@@ -114,6 +115,13 @@ extern "C" __attribute__((visibility("default"))) void andropkg_app_visibility(i
 /// Another iOS app opened a link of this one's: the URL is in the environment, ANDROPKG_LINK,
 /// where an app that is only now starting finds it, too (dev.andropkg.system.HostApp).
 extern "C" __attribute__((visibility("default"))) void andropkg_link_opened() { LinkOpened(); }
+
+/// The user has changed one of these on the phone: "locales=ru-RU,en-US zone=Asia/Tashkent
+/// hour24=1 night=0 font=1.15 bold=0" (dev.andropkg.system.HostSettings; at the start they are
+/// given as -Dandropkg.phone).
+extern "C" __attribute__((visibility("default"))) void andropkg_phone_changed(const char* settings) {
+  PhoneChanged(settings);
+}
 
 /// A key event for the focused window: action 0 down / 1 up, Android keycode (4 = BACK).
 extern "C" __attribute__((visibility("default"))) void andropkg_inject_key(int action, int keycode) {
@@ -989,7 +997,7 @@ struct {
 
 // Host input for the focused window, delivered on its Looper: a touch, or keyboard text.
 struct TouchEvent {
-  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink } kind = kTouch;
+  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink, kPhone } kind = kTouch;
   int keycode = 0;
   int action = 0;
   float x = 0, y = 0;    // display coordinates
@@ -1020,7 +1028,7 @@ void ime_setKeyboardVisible(JNIEnv*, jclass, jboolean visible) {
 // dev.andropkg.system.HostApp: the host app's foreground/background state.
 struct {
   jclass clazz;
-  jmethodID setVisible, deviceTurned, openLink;
+  jmethodID setVisible, deviceTurned, openLink, phoneChanged;
 } gHostApp;
 
 jclass LoadServicesClass(JNIEnv* env, const char* name) {
@@ -1043,6 +1051,7 @@ bool InitHostApp(JNIEnv* env) {
   if (c == nullptr) return false;
   gHostApp.setVisible = env->GetStaticMethodID(c, "setVisible", "(Z)V");
   gHostApp.deviceTurned = env->GetStaticMethodID(c, "deviceTurned", "()V");
+  gHostApp.phoneChanged = env->GetStaticMethodID(c, "phoneChanged", "(Ljava/lang/String;)V");
   gHostApp.openLink = env->GetStaticMethodID(c, "openLink", "()V");
   gHostApp.clazz = static_cast<jclass>(env->NewGlobalRef(c));
   return true;
@@ -1103,6 +1112,13 @@ class InputReceiver : public android::MessageHandler {
       if (e.kind == TouchEvent::kLink) {
         if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.openLink);
         queue_->raiseAndClearException(env, "HostApp.openLink");
+        continue;
+      }
+      if (e.kind == TouchEvent::kPhone) {
+        jstring settings = env->NewStringUTF(e.text.c_str());
+        if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.phoneChanged, settings);
+        queue_->raiseAndClearException(env, "HostApp.phoneChanged");
+        env->DeleteLocalRef(settings);
         continue;
       }
       if (e.kind == TouchEvent::kTurned) {
@@ -1854,6 +1870,13 @@ void LinkOpened() {
   PostHostEvent(e);
 }
 
+void PhoneChanged(const char* settings) {
+  TouchEvent e;
+  e.kind = TouchEvent::kPhone;
+  e.text = settings;
+  PostHostEvent(e);
+}
+
 void SetDeviceRotation(int rotation) {
   if (gDeviceRotation.exchange(rotation) == rotation) return;
   TouchEvent e;
@@ -1876,7 +1899,7 @@ void SetImeListener(void (*listener)(int visible)) { gImeListener = listener; }
 //     accel X,Y,Z | shake (accelerometer samples) | mediacmd play|pause|toggle|next|previous|seek MS |
 //     pinch CX,CY,D0,D1 (two fingers from D0 to D1 pixels apart) |
 //     notify KEY|last open|dismiss|N [answer] (what the user does with a notification) |
-//     link URL (another iOS app opens it) |
+//     link URL (another iOS app opens it) | phone NAME=VALUE ... (andropkg_phone_changed) |
 //     bg | fg | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
 //     shot PATH (the screen as shown now, as PNG) | log TEXT
 
@@ -1972,6 +1995,8 @@ void RunTestScript(std::string script) {
     } else if (op == "link") {
       setenv("ANDROPKG_LINK", arg.c_str(), 1);
       LinkOpened();
+    } else if (op == "phone") {
+      PhoneChanged(arg.c_str());
     } else if (op == "shake") {
       PushAccel(0, 0, 9.81f, 800, true);
     } else if (op == "turn") {  // the device is held another way: 0, 90, 180 or 270 degrees

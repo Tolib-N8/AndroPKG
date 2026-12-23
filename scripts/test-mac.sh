@@ -313,6 +313,30 @@ for want in "size=1080x2156 window=1080x2400 metrics=1080 dp=411x821" "main draw
   grep -qF -- "$want" "$log/rotation-cutout.log" || fail "rotation: $want" rotation-cutout
 done
 echo "ok   rotation checks"
+# The phone's settings (languages, time zone, 12/24 hours, dark mode, text size, bold text) at the
+# start and changed later: activities created again or told, broadcasts, the app's own language and
+# night mode, kept for the next run; content observers; an android_id of its own.
+rm -rf build/android-root/data/app/settings build/android-root/data/app/settings_android_id
+phone="-Dandropkg.phone=locales=ru-RU,en-US zone=Asia/Tashkent hour24=1 night=0 font=1.00 bold=0"
+ANDROPKG_TEST_SCRIPT="wait 800; phone night=1; wait 700; phone locales=ar-EG,en-US zone=Asia/Tokyo hour24=0; wait 800; phone font=1.30 bold=1; wait 700; tap 500,300; wait 800; phone locales=en-GB night=0 font=1.00 bold=0; wait 700; bg; wait 300; phone night=1; wait 200; fg; wait 500; tap 500,1200; wait 900; tap 500,1200; wait 900; phone night=0; wait 700; tap 500,2100; wait 900; exit" \
+  run settings "test: script done" "$phone" $(apk settings)
+for want in "main 0 Привет ru-RU,en-US default=ru-RU ltr light ffffffff mode=1 font=1.0 16sp=16.0dp bold=0 Asia/Tashkent 24h=true 03:13 / 03:13" \
+    "id ok" "agent Dalvik/2.1.0 (Linux; U; Android 14; arm64 Build/UE1A" "build UE1A.230829.036.A1 Apple/andropkg/andropkg:14/UE1A" \
+    "observer list: [content://dev.andropkg.test.settings.notes/notes] flags=8" "observer tree: [content://dev.andropkg.test.settings.notes/notes/0] flags=1" \
+    "observer row 0: [content://dev.andropkg.test.settings.notes/notes] flags=8" "cursor changed: 1 note(s)" \
+    "main 1 Привет ru-RU,en-US default=ru-RU ltr dark ff101010 mode=2" "main 2 مرحبا ar-EG,en-US default=ar-EG rtl dark" \
+    "told TIMEZONE_CHANGED Asia/Tokyo" "told TIME_SET" "told LOCALE_CHANGED" "font=1.3 16sp=20.2dp bold=300" "kept created" \
+    "kept told Hello en-GB default=en-GB ltr light ffffffff mode=1 font=1.0" "view told en-GB font=1.0" \
+    "kept told Hello en-GB default=en-GB ltr dark" "main 4 Hello en-GB default=en-GB ltr dark" "7:13 am / 7:13 am" \
+    "own language fr-CA of the phone's en-GB" "main 5 Bonjour fr-CA,en-GB default=fr-CA" "main 6 Bonjour fr-CA,en-GB default=fr-CA ltr light" \
+    "main 7 Bonjour fr-CA,en-GB default=fr-CA ltr dark ff101010 mode=1"; do
+  grep -qF -- "$want" "$log/settings.log" || fail "settings: $want" settings
+done
+grep -qE "observer other|observer list: .*notes/0|main 8|WRONG" "$log/settings.log" && fail "settings: told too much" settings
+ANDROPKG_TEST_SCRIPT="wait 500; exit" run settings-again "test: script done" "$phone" $(apk settings)
+grep -qF "main 0 Bonjour fr-CA,ru-RU,en-US default=fr-CA ltr dark" "$log/settings-again.log" || fail "settings: the app's own are lost" settings-again
+[ "$(grep -o "id ok .*" "$log/settings.log")" = "$(grep -o "id ok .*" "$log/settings-again.log")" ] || fail "settings: another android_id" settings-again
+echo "ok   settings checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.

@@ -253,6 +253,55 @@ extern "C" __attribute__((visibility("default"), used)) void andropkg_host_syste
   });
 }
 
+// ---- The phone's settings: Android's own (dev.andropkg.system.HostSettings) ------------------
+static NSString* g_phone;  // as the runtime knows them
+
+// (main thread)
+static NSString* PhoneSettings() {
+  NSMutableArray<NSString*>* locales = [NSMutableArray array];
+  NSString* region = NSLocale.currentLocale.countryCode;
+  for (NSString* tag in NSLocale.preferredLanguages) {  // (BCP 47; with the region, as a rule)
+    BOOL whole = [NSLocale localeWithLocaleIdentifier:tag].countryCode != nil || region == nil;
+    [locales addObject:whole ? tag : [NSString stringWithFormat:@"%@-%@", tag, region]];
+  }
+  [NSTimeZone resetSystemTimeZone];
+  NSString* hours = [NSDateFormatter dateFormatFromTemplate:@"j" options:0 locale:NSLocale.currentLocale];
+  UITraitCollection* t = UIScreen.mainScreen.traitCollection;
+  // Text sizes as Android's: 1 is iOS's default, up to 2 with the accessibility sizes.
+  CGFloat body = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledValueForValue:100
+                                                              compatibleWithTraitCollection:t] / 100;
+  return [NSString stringWithFormat:@"locales=%@ zone=%@ hour24=%d night=%d font=%.2f bold=%d",
+                                    [locales componentsJoinedByString:@","], NSTimeZone.systemTimeZone.name,
+                                    [hours rangeOfString:@"a"].location == NSNotFound,
+                                    t.userInterfaceStyle == UIUserInterfaceStyleDark, MIN(MAX(body, 0.85), 2.0),
+                                    t.legibilityWeight == UILegibilityWeightBold];
+}
+
+static void PhoneChanged() {
+  auto tell = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "andropkg_phone_changed"));
+  if (!tell || !g_phone || getenv("ANDROPKG_TEST_PHONE")) return;
+  NSString* now = PhoneSettings();
+  if ([now isEqualToString:g_phone]) return;
+  g_phone = now;
+  Log([@"phone settings: " stringByAppendingString:now]);
+  tell(now.UTF8String);
+}
+
+static void WatchPhone(UIViewController* vc) {
+  // (In the background iOS takes pictures of the app both light and dark: that is no change.)
+  void (^changed)(void) = ^{
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) PhoneChanged();
+  };
+  for (NSNotificationName n in @[ NSCurrentLocaleDidChangeNotification, NSSystemTimeZoneDidChangeNotification,
+                                  UIApplicationDidBecomeActiveNotification ]) {
+    [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification*) { changed(); }];
+  }
+  [vc registerForTraitChanges:@[ UITraitUserInterfaceStyle.class, UITraitPreferredContentSizeCategory.class,
+                                 UITraitLegibilityWeight.class ]
+                  withHandler:^(id<UITraitEnvironment>, UITraitCollection*) { changed(); }];
+}
+
 static void DeviceTurned() {  // (main thread; again when the runtime is there)
   static int rotation = 0;
   switch (UIDevice.currentDevice.orientation) {
@@ -391,6 +440,7 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
       "-Dandropkg.display.landscapeInsetBottom=" + std::to_string(g_landscape_bottom),
       "-Dandropkg.display.cutout=" + std::to_string(g_cutout),
   };
+  if (g_phone) opts.push_back(std::string("-Dandropkg.phone=") + g_phone.UTF8String);
   if (getenv("ANDROPKG_AUTOFINISH")) opts.push_back("-Dandropkg.test.autofinish=1");
   for (const auto& o : g_extra_vm_options) opts.push_back(o);
   std::vector<JavaVMOption> vm_opts;
@@ -470,6 +520,7 @@ static void StartVM() {
   static bool started;
   if (started) return;
   started = true;
+  if (!g_phone) g_phone = @(getenv("ANDROPKG_TEST_PHONE") ?: PhoneSettings().UTF8String);
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setstacksize(&attr, 8 << 20);  // ART expects a large main-thread stack
@@ -562,6 +613,7 @@ static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
   g_status_label = label;
   AndroidViewController* vc = [AndroidViewController new];
   g_android_controller = vc;
+  WatchPhone(vc);
   UIView* root = [UIView new];
   root.backgroundColor = UIColor.blackColor;  // what shows through translucent windows
   label.frame = root.bounds;

@@ -147,9 +147,10 @@ final class WindowManagerImpl {
     /** The system bars shown now (WindowInsets.Type): the app in front may hide them. */
     static int shownBars = WindowInsets.Type.systemBars();
 
-    /** The process's configuration: the system's on this display. */
+    /** The process's configuration: the phone's settings, on this display. */
     static Configuration displayConfiguration() {
         Configuration c = new Configuration(android.content.res.Resources.getSystem().getConfiguration());
+        HostSettings.apply(c);
         applyDisplay(c);
         return c;
     }
