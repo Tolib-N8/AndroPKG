@@ -106,8 +106,12 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ JobScheduler: apps' background work (WorkManager) runs, as Yandex Music's library sync.
 - ✅ Video decoders hold back input when their output piles up (no runaway memory).
 - ⏳ Hardware keyboards and mouse/trackpad pointers.
-- 🔄 Notifications delivered as iOS notifications, and playback controls on the lock screen
-  and in Control Center (MediaSession → Now Playing).
+- ✅ Notifications as iOS notifications: the text of each style (messages, inbox, long text),
+  pictures, buttons, an answer typed into one (`RemoteInput`), groups, the badge, channels'
+  importance, iOS's permission behind `POST_NOTIFICATIONS`. What the user does with one reaches
+  the app also when iOS has ended it meanwhile. An alarm clock's time is shown by iOS while the
+  app is suspended.
+- ✅ Playback controls on the lock screen and in Control Center (MediaSession → Now Playing).
 - ✅ Camera: Camera2 on AVCaptureSession (previews, YUV analysis, photos, focus, zoom, torch),
   "take a photo" intents on the iOS camera screen, saving to the gallery, and the photo picker.
 - ✅ The old `android.hardware.Camera` API (previews, NV21/YV12 callbacks, autofocus, photos).
@@ -117,8 +121,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   belong to), sign-in pages that return through the app's URL scheme (AppAuth, Custom Tabs),
   sharing, viewing files, mail, phone, maps, and the Storage Access Framework on Files: open,
   create, folders, access kept between launches.
-- ⏳ Sign-in pages that return through an `https` App Link; links from other iOS apps into a
-  converted app; installing an APK that an app downloaded (`ACTION_VIEW`).
+- ✅ Links from other iOS apps into a converted app: `scripts/convert-ipa.sh` puts the schemes of
+  its intent filters into Info.plist. (`https` App Links need the website's owner: iOS opens
+  them only in apps that the site names.)
+- ⏳ Sign-in pages that return through an `https` App Link; installing an APK that an app
+  downloaded (`ACTION_VIEW`).
 - ✅ Recording: the microphone (`AudioRecord`, AAudio and OpenSL ES input) behind iOS's own
   permission, `MediaRecorder` with sound, a Surface or the camera (pause, limits, next files),
   and `MediaMuxer`: MP4, 3GP, Ogg, ADTS. (Voice "as AMR" is AAC: iOS has no AMR encoder.)

@@ -83,6 +83,17 @@ scripts/prepare-native-libs.sh "$root/$dst" "$root/build/ios-stage/android-root/
 plist="$work/Info.plist"
 cp host-app/Info-extra.plist "$plist"
 /usr/libexec/PlistBuddy -c "Add :AndroPkgAPK string $apk_rel" "$plist"
+# Links that open the app (its intent filters' own schemes), from other iOS apps too.
+schemes=$(LC_ALL=C sed -n 's/.*link scheme \([a-z][a-z0-9+.-]*\)$/\1/p' "$work/icon.log" | grep -vxE 'mailto|tel|sms|smsto|mms|mmsto|geo|market|intent' | sort -u)
+if [ -n "$schemes" ]; then
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" -c "Add :CFBundleURLTypes:0 dict" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLName string $pkg" -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$plist"
+  i=0
+  for s in $schemes; do
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:$i string $s" "$plist"; i=$((i + 1))
+  done
+  log "links: $(echo $schemes)"
+fi
 
 # 6. Build and sign.
 log "building"

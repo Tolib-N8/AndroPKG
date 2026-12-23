@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "attached_env.h"
+
 extern "C" void andropkg_media_picked(int request_id, const char* const* answer, int count);
 
 namespace {
@@ -202,7 +204,6 @@ void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
 // files; for others, what SystemIntents expects.
 extern "C" __attribute__((visibility("default"))) void andropkg_media_picked(int request_id, const char* const* answer,
                                                                              int count) {
-  JNIEnv* env = nullptr;
   jclass bridge;
   jmethodID method;
   {
@@ -210,16 +211,17 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_picked(int
     bridge = gBridge;
     method = gMediaPicked;
   }
-  if (gVm == nullptr || bridge == nullptr || gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+  if (bridge == nullptr) return;
+  AttachedEnv env(gVm);
+  if (!env) return;
   jclass string = env->FindClass("java/lang/String");
   jobjectArray arr = env->NewObjectArray(count < 0 ? 0 : count, string, nullptr);
   env->DeleteLocalRef(string);
   for (int i = 0; i < count; i++) {
-    jstring s = JavaString(env, @(answer[i] ?: "") ?: @"");
+    jstring s = JavaString(env.get(), @(answer[i] ?: "") ?: @"");
     env->SetObjectArrayElement(arr, i, s);
     env->DeleteLocalRef(s);
   }
   env->CallStaticVoidMethod(bridge, method, request_id, arr);
-  if (env->ExceptionCheck()) env->ExceptionClear();
   env->DeleteLocalRef(arr);
 }

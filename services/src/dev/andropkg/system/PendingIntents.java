@@ -1,8 +1,10 @@
 package dev.andropkg.system;
 
+import android.app.PendingIntent;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.Parcel;
 import android.os.Process;
 import android.util.Log;
 import java.util.HashMap;
@@ -147,10 +149,49 @@ final class PendingIntents {
         senders.remove(s.key);
     }
 
-    /** {type, requestCode, flags}, for keeping one past the process (AlarmManagerImpl); null if it is canceled. */
-    int[] detailsOf(Object target) {
-        Sender s = find(target);
-        return s == null ? null : new int[] {s.key.type, s.key.requestCode, s.flags};
+    /** TYPE_*, or -1 if it is canceled. */
+    int typeOf(PendingIntent p) {
+        Sender s = p == null ? null : find(Hidden.call(p, "getTarget"));
+        return s == null ? -1 : s.key.type;
+    }
+
+    /** One as bytes, for alarms and notifications that outlive the process; null if there is none or it cannot be kept. */
+    byte[] keep(PendingIntent pending) {
+        Sender s = pending == null ? null : find(Hidden.call(pending, "getTarget"));
+        if (s == null) return null;
+        Parcel p = Parcel.obtain();
+        try {
+            p.writeInt(s.key.type);
+            p.writeInt(s.key.requestCode);
+            p.writeInt(s.flags);
+            p.writeTypedArray(s.intents, 0);
+            return p.marshall();
+        } catch (RuntimeException e) {  // (a binder or a file among the extras)
+            Log.w(TAG, "pending intent not kept: " + s.intents[s.intents.length - 1] + ": " + e);
+            return null;
+        } finally {
+            p.recycle();
+        }
+    }
+
+    /** ... and back: the same one if it is still there. */
+    PendingIntent restore(byte[] kept) {
+        if (kept == null) return null;
+        Parcel p = Parcel.obtain();
+        try {
+            p.unmarshall(kept, 0, kept.length);
+            p.setDataPosition(0);
+            int type = p.readInt(), request = p.readInt(), flags = p.readInt();
+            Intent[] intents = p.createTypedArray(Intent.CREATOR);
+            for (Intent i : intents) i.setExtrasClassLoader(SystemIntents.app().getClassLoader());
+            flags &= ~(FLAG_NO_CREATE | FLAG_CANCEL_CURRENT | FLAG_UPDATE_CURRENT);
+            return (PendingIntent) Hidden.newInstance(PendingIntent.class, get(type, intents, request, flags));
+        } catch (RuntimeException e) {
+            Log.w(TAG, "kept pending intent unreadable", e);
+            return null;
+        } finally {
+            p.recycle();
+        }
     }
 
     Intent intentOf(Object target) {

@@ -61,6 +61,8 @@ namespace android {
 void andropkg_bind_skcanvas(JNIEnv* env, jobject canvas, SkCanvas* sk);
 }
 
+void andropkg_notifications_refresh();  // notifications.mm
+
 // ---- host frame sink ------------------------------------------------------------------
 
 using FrameSink = void (*)(const void* rgba, int width, int height, int stride_bytes, void* ctx);
@@ -84,6 +86,7 @@ void InjectKey(int action, int keycode);
 void SetHostVisible(bool visible);
 void SetDeviceRotation(int rotation);
 void HostTurned();
+void LinkOpened();
 }  // namespace
 
 // The display's rotation (Surface.ROTATION_*): the runtime decides, the host turns its screen.
@@ -104,8 +107,13 @@ extern "C" __attribute__((visibility("default"))) void andropkg_device_turned(in
 
 /// The host app moved to the background (0) or foreground (1).
 extern "C" __attribute__((visibility("default"))) void andropkg_app_visibility(int visible) {
+  if (visible) andropkg_notifications_refresh();
   SetHostVisible(visible != 0);
 }
+
+/// Another iOS app opened a link of this one's: the URL is in the environment, ANDROPKG_LINK,
+/// where an app that is only now starting finds it, too (dev.andropkg.system.HostApp).
+extern "C" __attribute__((visibility("default"))) void andropkg_link_opened() { LinkOpened(); }
 
 /// A key event for the focused window: action 0 down / 1 up, Android keycode (4 = BACK).
 extern "C" __attribute__((visibility("default"))) void andropkg_inject_key(int action, int keycode) {
@@ -981,7 +989,7 @@ struct {
 
 // Host input for the focused window, delivered on its Looper: a touch, or keyboard text.
 struct TouchEvent {
-  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned } kind = kTouch;
+  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink } kind = kTouch;
   int keycode = 0;
   int action = 0;
   float x = 0, y = 0;    // display coordinates
@@ -1012,7 +1020,7 @@ void ime_setKeyboardVisible(JNIEnv*, jclass, jboolean visible) {
 // dev.andropkg.system.HostApp: the host app's foreground/background state.
 struct {
   jclass clazz;
-  jmethodID setVisible, deviceTurned;
+  jmethodID setVisible, deviceTurned, openLink;
 } gHostApp;
 
 jclass LoadServicesClass(JNIEnv* env, const char* name) {
@@ -1035,6 +1043,7 @@ bool InitHostApp(JNIEnv* env) {
   if (c == nullptr) return false;
   gHostApp.setVisible = env->GetStaticMethodID(c, "setVisible", "(Z)V");
   gHostApp.deviceTurned = env->GetStaticMethodID(c, "deviceTurned", "()V");
+  gHostApp.openLink = env->GetStaticMethodID(c, "openLink", "()V");
   gHostApp.clazz = static_cast<jclass>(env->NewGlobalRef(c));
   return true;
 }
@@ -1089,6 +1098,11 @@ class InputReceiver : public android::MessageHandler {
           env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.setVisible, static_cast<jboolean>(e.action != 0));
         }
         queue_->raiseAndClearException(env, "HostApp.setVisible");
+        continue;
+      }
+      if (e.kind == TouchEvent::kLink) {
+        if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.openLink);
+        queue_->raiseAndClearException(env, "HostApp.openLink");
         continue;
       }
       if (e.kind == TouchEvent::kTurned) {
@@ -1834,6 +1848,12 @@ void SetHostVisible(bool visible) {
   PostHostEvent(e);
 }
 
+void LinkOpened() {
+  TouchEvent e;
+  e.kind = TouchEvent::kLink;
+  PostHostEvent(e);
+}
+
 void SetDeviceRotation(int rotation) {
   if (gDeviceRotation.exchange(rotation) == rotation) return;
   TouchEvent e;
@@ -1855,6 +1875,8 @@ void SetImeListener(void (*listener)(int visible)) { gImeListener = listener; }
 //     wait MS | tap X,Y | swipe X1,Y1,X2,Y2 | type TEXT | del | enter | key CODE | back |
 //     accel X,Y,Z | shake (accelerometer samples) | mediacmd play|pause|toggle|next|previous|seek MS |
 //     pinch CX,CY,D0,D1 (two fingers from D0 to D1 pixels apart) |
+//     notify KEY|last open|dismiss|N [answer] (what the user does with a notification) |
+//     link URL (another iOS app opens it) |
 //     bg | fg | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
 //     shot PATH (the screen as shown now, as PNG) | log TEXT
 
@@ -1894,6 +1916,7 @@ void Swipe(float x, float y, float x2, float y2) {
 
 extern "C" void andropkg_sensor_push(int type, const float* values, int count);
 extern "C" void andropkg_media_command(const char* cmd, long long arg);
+extern "C" void andropkg_test_notify(const char* arg);
 
 // Accelerometer samples at 50 Hz for `ms`; with `shake`, the x axis swings +-2.5 g.
 void PushAccel(float x, float y, float z, int ms, bool shake) {
@@ -1944,6 +1967,11 @@ void RunTestScript(std::string script) {
       size_t sp2 = arg.find(' ');
       std::string c = arg.substr(0, sp2);
       andropkg_media_command(c.c_str(), sp2 == std::string::npos ? 0 : atoll(arg.c_str() + sp2 + 1));
+    } else if (op == "notify") {
+      andropkg_test_notify(arg.c_str());
+    } else if (op == "link") {
+      setenv("ANDROPKG_LINK", arg.c_str(), 1);
+      LinkOpened();
     } else if (op == "shake") {
       PushAccel(0, 0, 9.81f, 800, true);
     } else if (op == "turn") {  // the device is held another way: 0, 90, 180 or 270 degrees

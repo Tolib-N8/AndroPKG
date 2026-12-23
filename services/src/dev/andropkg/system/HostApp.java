@@ -1,5 +1,10 @@
 package dev.andropkg.system;
 
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.net.Uri;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 
 /**
@@ -15,11 +20,39 @@ final class HostApp {
     /** The device is held another way (WindowManagerImpl.nativeDeviceRotation). */
     static void deviceTurned() { AndroPkgSystem.stack.updateOrientation(); }
 
+    /**
+     * The link another iOS app has opened (a scheme from the APK's intent filters:
+     * scripts/convert-ipa.sh), for the activity that takes it; null if there is none.
+     */
+    static Intent takeLink() {
+        String url = Os.getenv("ANDROPKG_LINK");
+        if (url == null) return null;
+        try {
+            Os.unsetenv("ANDROPKG_LINK");
+        } catch (ErrnoException e) {
+            throw new IllegalStateException(e);
+        }
+        Uri uri = Uri.parse(url).normalizeScheme();
+        Intent intent = new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+                .addCategory(Intent.CATEGORY_DEFAULT).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ActivityInfo info = ActivityStack.resolve(intent);
+        Log.i("andropkg", "link " + uri.getScheme() + ": " + (info == null ? "nothing opens it" : info.name));
+        if (info == null || !info.exported) return null;
+        intent.removeCategory(Intent.CATEGORY_DEFAULT);
+        return intent.setClassName(info.packageName, info.name);
+    }
+
+    static void openLink() {
+        Intent link = takeLink();
+        if (link != null) AndroPkgSystem.startActivity(link, null, null, null, -1);
+    }
+
     static void setVisible(boolean v) {
         if (v == visible) return;
         visible = v;
         Log.i("andropkg", v ? "host: foreground" : "host: background");
         PowerImpl.INSTANCE.hostVisible(v);
+        AlarmManagerImpl.INSTANCE.hostVisible(v);
         if (v) {
             AlarmManagerImpl.INSTANCE.arm();
             AndroPkgSystem.clipboard.changed();

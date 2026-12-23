@@ -22,7 +22,8 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   # POSIX sh: "VAR=x run ..." assignments outlive the function call; reset them per test.
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
-        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE
+        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE \
+        ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_LINK
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
 }
@@ -256,6 +257,37 @@ for l in device0 device device2 device3; do
   grep -qF "[device] WRONG" "$log/$l.log" && fail "device: $(grep -F "[device] WRONG" "$log/$l.log" | head -1)" $l
 done
 echo "ok   device checks"
+# Notifications as the host gets them (ANDROPKG_TEST_NOTIFICATIONS: allowed once asked), what the
+# user does with them, links from other iOS apps, an alarm clock's time while the app is in the
+# back. Then the app started by a link, and answers to what its last run had shown.
+n=dev.andropkg.test.notify; rm -rf build/android-root/data/app/notify
+ANDROPKG_TEST_NOTIFICATIONS=ask ANDROPKG_TEST_SCRIPT="wait 2300; notify last 0 See you at 5; wait 500; notify last 2; wait 700; notify $n::2 open; wait 700; link ANDROPKG-notify://page/7?x=1; wait 600; link andropkg-inner://a; wait 300; link nobody:1; wait 300; bg; wait 300; fg; wait 300; link andropkg-notify://page/8; wait 500; exit" \
+  run notify "test: script done" $(apk notify)
+for want in "created allowed=false enabled=false" "asked 7 [0] enabled=true" \
+    '{"actions":[],"badge":1,"body":"of the day","key":"dev.andropkg.test.notify::2","passive":true,"picture":"320x200","sound":false,"subtitle":"News","thread":"news","title":"Picture"}' \
+    '"body":"a much longer text"' '"badge":2,"body":"one\ntwo\nthree"' '"passive":false,"sound":true,"subtitle":"","thread":"unseen","title":"Mail"' \
+    '"actions":[{"answer":"Your answer","deletes":false,"locked":false,"opens":false,"title":"Reply"},' '"opens":true,"title":"Open"}]' \
+    '"badge":3,"body":"Hello?"' '"picture":"48x48","sound":true,"subtitle":"","thread":"ann","title":"Ann"' \
+    "active now: null/2 null/3 null/4 null/5 null/6 chat/1" "active later: null/2 null/3 null/5 null/6 chat/1" \
+    "answer reply text=See you at 5" '"body":"me: See you at 5"' '"sound":false,"subtitle":"","thread":"ann"' \
+    "page created from button root=false" "notification $n::2 gone, badge 2" "page told from news" \
+    "page told andropkg-notify://page/7?x=1 android.intent.action.VIEW {android.intent.category.BROWSABLE}" \
+    "link nobody: nothing opens it" "scheduled notification alarm: " "page told andropkg-notify://page/8"; do
+  grep -qF -- "$want" "$log/notify.log" || fail "notify: $want" notify
+done
+ANDROPKG_LINK="https://notify.example/start" ANDROPKG_TEST_SCRIPT="wait 500; notify $n:chat:1 0 Late; wait 600; notify $n:chat:1 dismiss; wait 500; exit" \
+  run notify-again "test: script done" $(apk notify)
+for want in "page created https://notify.example/start android.intent.action.VIEW {android.intent.category.BROWSABLE} root=true" \
+    "answer reply text=Late" "answer swiped text=none"; do
+  grep -qF -- "$want" "$log/notify-again.log" || fail "notify: $want" notify-again
+done
+grep -qF "[notify] created" "$log/notify-again.log" && fail "notify: a link opened the launcher activity, too" notify-again
+ANDROPKG_TEST_NOTIFICATIONS=denied ANDROPKG_TEST_SCRIPT="wait 500; exit" run notify-denied "asked 7 \[-1\] enabled=false" $(apk notify)
+grep -q "\[notify\] active now:$" "$log/notify-denied.log" || fail "notify: shown though denied" notify-denied
+for l in notify notify-again notify-denied; do
+  grep -qF "[notify] WRONG" "$log/$l.log" && fail "notify: $(grep -F "[notify] WRONG" "$log/$l.log" | head -1)" $l
+done
+echo "ok   notify checks"
 # The display turned: by the device, by what activities ask for; created again or told, with state,
 # results, a SurfaceView, the whole screen and a dialog; then with an iPhone's cutout.
 ANDROPKG_TEST_SCRIPT="wait 800; turn 90; wait 1200; pixel 50,1030; pixel 2350,1030; tap 2300,1000; wait 1200; pixel 1200,600; turn 270; wait 700; turn 0; wait 1000; pixel 540,1200; tap 100,1200; wait 1200; pixel 50,50; pixel 1200,600; tap 100,500; wait 1200; tap 1800,620; wait 800; tap 100,500; wait 1500; tap 500,1200; wait 1200; tap 1200,500; wait 1200; turn 90; wait 1200; tap 1200,500; wait 1200; turn 0; wait 600; turn 90; wait 600; tap 500,1200; wait 1200; tap 1200,500" \

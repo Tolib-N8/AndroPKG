@@ -1,4 +1,4 @@
-// andropkg: the permissions that are iOS's to give: the camera, the microphone, the location
+// andropkg: the permissions that are iOS's to give: camera, microphone, location, notifications
 // (host_permissions.mm; Java: dev.andropkg.system.HostPermissions).
 #pragma once
 #include <jni.h>
@@ -8,7 +8,7 @@ extern "C" void andropkg_media_bind_services(JNIEnv* env);
 
 namespace andropkg_permissions {
 
-enum Kind { kCamera = 0, kMicrophone = 1, kLocation = 2, kPreciseLocation = 3, kKinds = 4 };
+enum Kind { kCamera = 0, kMicrophone = 1, kLocation = 2, kPreciseLocation = 3, kNotifications = 4, kKinds = 5 };
 
 /// The Mac, or ANDROPKG_TEST_CAMERA / ANDROPKG_TEST_MIC: a test device instead of the real one.
 bool UseTest(Kind kind);
@@ -26,3 +26,7 @@ void andropkg_bind_permissions(JNIEnv* env, jclass c);
 // device.mm; asking ends in Answered.
 bool andropkg_location_allowed(bool precise);
 void andropkg_location_ask(andropkg_permissions::Kind kind);
+// notifications.mm, likewise.
+bool andropkg_notifications_allowed();
+bool andropkg_notifications_denied();
+void andropkg_notifications_ask();

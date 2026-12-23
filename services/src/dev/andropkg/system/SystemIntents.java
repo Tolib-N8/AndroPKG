@@ -398,7 +398,7 @@ final class SystemIntents {
     }
 
     /** The schemes of links that browsers may open in the app (not the web's). */
-    private static Set<String> ownSchemes() {
+    static Set<String> ownSchemes() {
         Set<String> schemes = new LinkedHashSet<>();
         for (Object a : AndroPkgSystem.components("activities")) {
             @SuppressWarnings("unchecked")

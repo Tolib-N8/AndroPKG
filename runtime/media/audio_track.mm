@@ -756,7 +756,7 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
   }
   gSessionClass = static_cast<jclass>(env->NewGlobalRef(c));
   gHostCommand = env->GetStaticMethodID(c, "hostCommand", "(Ljava/lang/String;J)V");
-  if (jclass n = LoadServicesClass(env, "dev.andropkg.system.NotificationManagerImpl")) {
+  if (jclass n = LoadServicesClass(env, "dev.andropkg.system.HostNotifications")) {
     andropkg_bind_notifications(env, n);  // (notifications.mm)
     env->DeleteLocalRef(n);
   }

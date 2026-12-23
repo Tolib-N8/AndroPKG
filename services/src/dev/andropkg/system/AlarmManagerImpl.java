@@ -2,13 +2,11 @@ package dev.andropkg.system;
 
 import android.app.AlarmManager;
 import android.app.PendingIntent;
-import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Looper;
-import android.os.Parcel;
 import android.os.SystemClock;
 import android.util.AtomicFile;
 import android.util.Log;
@@ -29,7 +27,7 @@ final class AlarmManagerImpl {
 
     private static final String TAG = "andropkg-alarm";
     private static final long MIN_INTERVAL = 60_000, LONGEST_WAIT = 600_000;  // (the wall clock may be set)
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
 
     private static final class Alarm {
         int type;
@@ -134,6 +132,25 @@ final class AlarmManagerImpl {
         arm();
     }
 
+    /**
+     * The app goes to the back or comes to the front. While iOS has it suspended nothing in it can
+     * ring: an alarm clock's time is then shown by iOS (as a notification that opens the app).
+     */
+    void hostVisible(boolean visible) {
+        AlarmManager.AlarmClockInfo next = getNextAlarmClock(0);
+        try {
+            if (visible) HostNotifications.nativeSchedule("alarm", "", "", 0);
+            else if (next != null && next.getTriggerTime() > System.currentTimeMillis()) {
+                String time = android.text.format.DateFormat.getTimeFormat(SystemIntents.app()).format(next.getTriggerTime());
+                HostNotifications.nativeSchedule("alarm", "\u23f0 " + time,
+                        SystemIntents.app().getApplicationInfo().loadLabel(SystemIntents.app().getPackageManager()).toString(),
+                        next.getTriggerTime());
+            }
+        } catch (UnsatisfiedLinkError e) {
+            // no host
+        }
+    }
+
     /** The app is in front again: the time went on meanwhile, the handler's clock may not have. */
     void arm() {
         synchronized (this) {
@@ -202,14 +219,12 @@ final class AlarmManagerImpl {
             DataOutputStream d = new DataOutputStream(new java.io.BufferedOutputStream(out));
             d.writeInt(VERSION);
             for (Alarm a : alarms) {
-                int[] details = a.operation == null ? null : senders.detailsOf(target(a.operation));
-                if (details == null) continue;
-                byte[] intent = bytes(senders.intentOf(target(a.operation)), a.clock);
+                byte[] intent = senders.keep(a.operation);
                 if (intent == null) continue;
                 d.writeInt(a.wall() ? a.type : a.type - AlarmManager.ELAPSED_REALTIME_WAKEUP);  // as wall time
                 d.writeLong(System.currentTimeMillis() + a.wait_());
                 d.writeLong(a.interval);
-                for (int i = 0; i < 3; i++) d.writeInt(details[i]);
+                d.writeLong(a.clock == null ? 0 : a.clock.getTriggerTime());
                 d.writeInt(intent.length);
                 d.write(intent);
             }
@@ -222,26 +237,9 @@ final class AlarmManagerImpl {
         }
     }
 
-    private static Object target(PendingIntent p) { return Hidden.call(p, "getTarget"); }
-
-    private static byte[] bytes(Intent intent, AlarmManager.AlarmClockInfo clock) {
-        Parcel p = Parcel.obtain();
-        try {
-            intent.writeToParcel(p, 0);
-            p.writeLong(clock == null ? 0 : clock.getTriggerTime());
-            return p.marshall();
-        } catch (RuntimeException e) {  // (a binder or a file among the extras)
-            Log.w(TAG, "alarm not kept: " + intent + ": " + e);
-            return null;
-        } finally {
-            p.recycle();
-        }
-    }
-
     private void load() {  // (locked)
         File f = store().getBaseFile();
         if (!f.exists()) return;
-        Context app = SystemIntents.app();
         try (DataInputStream d = new DataInputStream(new java.io.BufferedInputStream(store().openRead()))) {
             if (d.readInt() != VERSION) return;
             for (int type; (type = d.readInt()) != -1; ) {
@@ -249,19 +247,11 @@ final class AlarmManagerImpl {
                 a.type = type;
                 a.when = d.readLong();
                 a.interval = d.readLong();
-                int kind = d.readInt(), request = d.readInt(), flags = d.readInt();
-                byte[] b = new byte[d.readInt()];
-                d.readFully(b);
-                Parcel p = Parcel.obtain();
-                p.unmarshall(b, 0, b.length);
-                p.setDataPosition(0);
-                Intent intent = Intent.CREATOR.createFromParcel(p);
-                intent.setExtrasClassLoader(app.getClassLoader());
-                long clock = p.readLong();
-                p.recycle();
-                flags &= ~(PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_CANCEL_CURRENT | PendingIntent.FLAG_UPDATE_CURRENT);
-                Object sender = senders.get(kind, new Intent[] {intent}, request, flags);
-                a.operation = (PendingIntent) Hidden.newInstance(PendingIntent.class, sender);
+                long clock = d.readLong();
+                byte[] intent = new byte[d.readInt()];
+                d.readFully(intent);
+                a.operation = senders.restore(intent);
+                if (a.operation == null) continue;
                 if (clock != 0) a.clock = new AlarmManager.AlarmClockInfo(clock, null);
                 // (Set again already while the app started: that one counts.)
                 boolean known = false;

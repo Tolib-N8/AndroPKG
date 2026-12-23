@@ -463,6 +463,7 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
 }
 
 static NSString* g_chosen_apk;   // the launcher's choice
+static NSString* g_running_apk;  // what the VM runs
 static bool g_launcher;           // no APK given: AndroPkg opens on its list of apps
 static void* VMThread(void*);
 static void StartVM() {
@@ -497,6 +498,7 @@ static void* VMThread(void*) {
     dex_rel = "system/framework/andropkg-services.dex";
     main_class = "dev/andropkg/system/AndroPkgSystem";
     NSString* name = [@(apk).lastPathComponent stringByDeletingPathExtension];
+    g_running_apk = @(apk);
     // App-private data (/data/user/0/<pkg>): Library/Application Support, not user-visible.
     NSString* support =
         NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
@@ -531,6 +533,22 @@ static void SetAppVisible(int visible) {
   auto set = reinterpret_cast<void (*)(int)>(dlsym(RTLD_DEFAULT, "andropkg_app_visibility"));  // after ART is up
   if (set) set(visible);
 }
+
+// Calls `use` with a function of the runtime's: at once, or when ART has loaded its libraries.
+static void WithRuntime(const char* name, void (^use)(void* function)) {
+  if (void* f = dlsym(RTLD_DEFAULT, name)) return use(f);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(),
+                 ^{ WithRuntime(name, use); });
+}
+
+// A link of the Android app's (its schemes are in the converted app's Info.plist).
+static void OpenLink(NSURL* url) {
+  setenv("ANDROPKG_LINK", url.absoluteString.UTF8String, 1);
+  WithRuntime("andropkg_link_opened", ^(void* f) { reinterpret_cast<void (*)()>(f)(); });
+}
+
+// The running (or, in the launcher, the chosen) app's file name.
+static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
 
 @interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic, strong) UIWindow* window;
@@ -588,15 +606,20 @@ static void SetAppVisible(int visible) {
     self.window.rootViewController = vc;
   }
   [self.window makeKeyAndVisible];
-  [self importApks:o.URLContexts];
+  if (o.URLContexts.count) [self importApks:o.URLContexts];
 }
 // An APK opened in AndroPkg (Files, the share sheet): installed for the launcher.
 - (void)scene:(UIScene*)scene openURLContexts:(NSSet<UIOpenURLContext*>*)contexts {
   [self importApks:contexts];
 }
 - (void)importApks:(NSSet<UIOpenURLContext*>*)contexts {
+  BOOL files = NO;
   for (UIOpenURLContext* c in contexts) {
-    if (!c.URL.isFileURL) continue;
+    if (!c.URL.isFileURL) {
+      OpenLink(c.URL);
+      continue;
+    }
+    files = YES;
     if ([c.URL.pathExtension.lowercaseString isEqualToString:@"p12"] ||
         [c.URL.pathExtension.lowercaseString isEqualToString:@"pfx"]) {
       AndropkgCertificateOpened(c.URL);  // the launcher asks for its password
@@ -609,7 +632,7 @@ static void SetAppVisible(int visible) {
       Log([NSString stringWithFormat:@"could not install %@: %@", c.URL.lastPathComponent, err]);
     }
   }
-  if (contexts.count) [NSNotificationCenter.defaultCenter postNotificationName:AndropkgAppsChanged object:nil];
+  if (files) [NSNotificationCenter.defaultCenter postNotificationName:AndropkgAppsChanged object:nil];
 }
 @end
 
@@ -632,7 +655,7 @@ static UIEdgeInsets SafeArea(CGSize screen) {
 @end
 @implementation AppDelegate
 // Android notifications (runtime/media/notifications.mm): shown while the app is open too, as
-// Android shows them; a tap goes to the app's contentIntent.
+// Android shows them; what the user does with one goes to the app, which may have to be started.
 - (void)userNotificationCenter:(UNUserNotificationCenter*)center
        willPresentNotification:(UNNotification*)notification
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
@@ -642,10 +665,27 @@ static UIEdgeInsets SafeArea(CGSize screen) {
 - (void)userNotificationCenter:(UNUserNotificationCenter*)center
     didReceiveNotificationResponse:(UNNotificationResponse*)response
              withCompletionHandler:(void (^)(void))done {
-  NSString* key = response.notification.request.content.userInfo[@"andropkg.key"];
-  auto opened = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "andropkg_notification_opened"));
-  if (key && opened) opened(key.UTF8String);
-  done();
+  NSDictionary* info = response.notification.request.content.userInfo;
+  NSString *key = info[@"andropkg.key"], *app = info[@"andropkg.app"], *action = response.actionIdentifier;
+  if (!key) return done();
+  int what = [action isEqualToString:UNNotificationDefaultActionIdentifier]   ? -1
+             : [action isEqualToString:UNNotificationDismissActionIdentifier] ? -2
+                                                                              : action.intValue;
+  NSString* text = [response isKindOfClass:UNTextInputNotificationResponse.class]
+                       ? ((UNTextInputNotificationResponse*)response).userText : nil;
+  if (app.length && RunningApp() && ![RunningApp() isEqualToString:app.lastPathComponent]) {
+    if (what == -1) andropkg_host_open_app(app.fileSystemRepresentation);  // another app's (asks)
+    return done();
+  }
+  if (g_launcher && !RunningApp()) {
+    if (what == -2) return done();
+    [NSNotificationCenter.defaultCenter postNotificationName:AndropkgOpenApp object:app];
+  }
+  WithRuntime("andropkg_notification_answered", ^(void* f) {
+    reinterpret_cast<void (*)(const char*, int, const char*)>(f)(key.UTF8String, what, text.UTF8String);
+    // (An answer sent from the lock screen: iOS suspends the app again after this.)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), done);
+  });
 }
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts {
   UNUserNotificationCenter.currentNotificationCenter.delegate = self;

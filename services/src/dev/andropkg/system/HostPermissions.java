@@ -6,14 +6,15 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Android's runtime permissions. Every one is granted, but the camera, the microphone and the location
- * are iOS's to give (natives: host_permissions.mm): apps ask for them as they do on Android, and iOS asks the
+ * Android's runtime permissions. Every one is granted, but the camera, the microphone, the location and
+ * notifications are iOS's to give (natives: host_permissions.mm): apps ask for them as they do on Android, and iOS asks the
  * user, once; later answers are the same.
  */
 final class HostPermissions {
     static final String CAMERA = "android.permission.CAMERA", MICROPHONE = "android.permission.RECORD_AUDIO",
-            LOCATION = "android.permission.ACCESS_COARSE_LOCATION", PRECISE_LOCATION = "android.permission.ACCESS_FINE_LOCATION";
-    private static final String[] KINDS = {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION};  // andropkg_permissions::Kind
+            LOCATION = "android.permission.ACCESS_COARSE_LOCATION", PRECISE_LOCATION = "android.permission.ACCESS_FINE_LOCATION",
+            NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
+    private static final String[] KINDS = {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION, NOTIFICATIONS};  // andropkg_permissions::Kind
 
     private static final List<List<Runnable>> waiting = new ArrayList<>();
     static {
@@ -32,7 +33,10 @@ final class HostPermissions {
         // (Before Android 6, permissions came with the installation; such an app never asks, and
         // iOS does when it opens the camera or the microphone.)
         if (kind < 0 || AndroPkgSystem.appInfo.targetSdkVersion < 23) return 0;
+        // (Before Android 13 an app may show notifications unless the user has said no.)
+        boolean unasked = kind == 4 && AndroPkgSystem.appInfo.targetSdkVersion < 33;
         try {
+            if (unasked) return nativeDenied(kind) ? -1 : 0;
             return nativeAllowed(kind) ? 0 : -1;
         } catch (UnsatisfiedLinkError e) {
             return 0;  // no host
@@ -74,5 +78,6 @@ final class HostPermissions {
     }
 
     private static native boolean nativeAllowed(int kind);
+    private static native boolean nativeDenied(int kind);  // by the user: iOS does not ask again
     private static native void nativeRequest(int kind);
 }

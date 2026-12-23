@@ -158,6 +158,7 @@ BOOL AndropkgImportApk(NSURL* url, NSString** error) {
   self.navigationItem.rightBarButtonItem =
       [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(add)];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reload) name:AndropkgAppsChanged object:nil];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(openNotification:) name:AndropkgOpenApp object:nil];
   [self reload];
 }
 - (void)reload {
@@ -203,12 +204,20 @@ BOOL AndropkgImportApk(NSURL* url, NSString** error) {
   NSString* next = [NSUserDefaults.standardUserDefaults stringForKey:AndropkgOpenNextKey];
   if (!next) return;
   [NSUserDefaults.standardUserDefaults removeObjectForKey:AndropkgOpenNextKey];
+  [self openPath:next];
+}
+- (void)openPath:(NSString*)path {
+  // (By name: the containers' paths change with each installation of AndroPkg.)
   for (AndropkgApp* a in self.apps) {
-    if ([a.path isEqualToString:next]) {
+    if ([a.path.lastPathComponent isEqualToString:path.lastPathComponent]) {
       [self openApp:a];
       return;
     }
   }
+}
+- (void)openNotification:(NSNotification*)n {
+  if (self.viewIfLoaded.window) [self openPath:n.object];
+  else [NSUserDefaults.standardUserDefaults setObject:n.object forKey:AndropkgOpenNextKey];  // (viewDidAppear)
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip {
   [t deselectRowAtIndexPath:ip animated:YES];
@@ -456,6 +465,7 @@ void AndropkgSuspendAndExit(void) {
 }
 
 NSString* const AndropkgOpenNextKey = @"andropkg.openNext";
+NSString* const AndropkgOpenApp = @"andropkg.openApp";
 
 NSString* const AndropkgScreenTurned = @"andropkg.screenTurned";
 

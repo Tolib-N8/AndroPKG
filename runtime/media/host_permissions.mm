@@ -1,5 +1,6 @@
-// andropkg: iOS's permissions for the camera, the microphone and the location, as Android's.
+// andropkg: iOS's permissions for camera, microphone, location and notifications, as Android's.
 #include "host_permissions.h"
+#include "attached_env.h"
 
 #import <AVFoundation/AVFoundation.h>
 #include <TargetConditionals.h>
@@ -23,24 +24,16 @@ bool IsLocation(Kind kind) { return kind == kLocation || kind == kPreciseLocatio
 AVMediaType MediaType(Kind kind) { return kind == kCamera ? AVMediaTypeVideo : AVMediaTypeAudio; }
 
 void Answer(int kind) {
-  JNIEnv* env = nullptr;
-  bool attached = false;
-  if (!gVm) return;
-  if (gVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-    if (gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
-    attached = true;
-  }
-  env->CallStaticVoidMethod(gClass, gOnAnswer, kind);
-  if (env->ExceptionCheck()) {
-    env->ExceptionDescribe();
-    env->ExceptionClear();
-  }
-  if (attached) gVm->DetachCurrentThread();
+  AttachedEnv env(gVm);
+  if (env) env->CallStaticVoidMethod(gClass, gOnAnswer, kind);
 }
 
 jboolean p_allowed(JNIEnv*, jclass, jint kind) { return Allowed(static_cast<Kind>(kind)); }
+// (asked only for notifications: HostPermissions.check)
+jboolean p_denied(JNIEnv*, jclass, jint kind) { return kind == kNotifications && andropkg_notifications_denied(); }
 
 void p_request(JNIEnv*, jclass, jint kind) {
+  if (kind == kNotifications) return andropkg_notifications_ask();
   if (IsLocation(static_cast<Kind>(kind))) {
     andropkg_location_ask(static_cast<Kind>(kind));
     return;
@@ -66,6 +59,7 @@ bool UseTest(Kind kind) {
 }
 
 bool Allowed(Kind kind) {
+  if (kind == kNotifications) return andropkg_notifications_allowed();
   if (IsLocation(kind)) return andropkg_location_allowed(kind == kPreciseLocation);
   if (UseTest(kind)) {
     const char* v = TestValue(kind);
@@ -76,6 +70,7 @@ bool Allowed(Kind kind) {
 
 bool AllowedOrAsk(Kind kind) {
   if (Allowed(kind)) return true;
+  if (kind == kNotifications) return false;  // (asked for with the first one)
   if (IsLocation(kind)) {
     andropkg_location_ask(kind);
     return false;
@@ -94,9 +89,10 @@ void andropkg_bind_permissions(JNIEnv* env, jclass c) {
   env->GetJavaVM(&gVm);
   static const JNINativeMethod kMethods[] = {
       {const_cast<char*>("nativeAllowed"), const_cast<char*>("(I)Z"), reinterpret_cast<void*>(p_allowed)},
+      {const_cast<char*>("nativeDenied"), const_cast<char*>("(I)Z"), reinterpret_cast<void*>(p_denied)},
       {const_cast<char*>("nativeRequest"), const_cast<char*>("(I)V"), reinterpret_cast<void*>(p_request)},
   };
-  if (env->RegisterNatives(c, kMethods, 2) != JNI_OK) {
+  if (env->RegisterNatives(c, kMethods, 3) != JNI_OK) {
     env->ExceptionClear();
     return;
   }

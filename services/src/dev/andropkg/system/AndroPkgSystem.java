@@ -32,6 +32,7 @@ public final class AndroPkgSystem {
     static final String TAG = "andropkg";
 
     static String apkPath;
+    static PendingIntents senders;
     static String dataDir;
     static String hostDataDir;  // the app's data directory on the host (dataDir is its Android path)
     static volatile Throwable lastFatal;
@@ -131,6 +132,8 @@ public final class AndroPkgSystem {
         }
         String iconOut = System.getenv("ANDROPKG_RENDER_ICON");
         if (iconOut != null) {
+            // (scripts/convert-ipa.sh: the links that the iOS app opens)
+            for (String scheme : SystemIntents.ownSchemes()) Log.i(TAG, "link scheme " + scheme);
             if (!renderIcon(iconOut, 1024)) System.exit(1);
             System.exit(0);
         }
@@ -484,10 +487,13 @@ public final class AndroPkgSystem {
                     .post(dev.andropkg.system.webview.TextWebView::install);
             PowerImpl.INSTANCE.startBattery(broadcasts);
             new android.os.Handler(android.os.Looper.getMainLooper()).post(AlarmManagerImpl.INSTANCE::start);
-            ActivityInfo info = activityInfo(launchActivity);
-            Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                    .setComponent(new ComponentName(appInfo.packageName, info.name))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            Intent intent = HostApp.takeLink();  // (opened by a link of another iOS app)
+            if (intent == null) {
+                intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                        .setComponent(new ComponentName(appInfo.packageName, launchActivity))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            ActivityInfo info = activityInfo(intent.getComponent().getClassName());
             stack.start(info, intent, null, null, -1);
         }
 
@@ -531,6 +537,7 @@ public final class AndroPkgSystem {
         private final PendingIntents pendingIntents = new PendingIntents(broadcasts, serviceManager);
         {
             AndroPkgSystem.broadcasts = broadcasts;
+            senders = pendingIntents;
             AlarmManagerImpl.INSTANCE.init(pendingIntents);
         }
 

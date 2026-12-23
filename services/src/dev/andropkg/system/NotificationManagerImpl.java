@@ -23,10 +23,8 @@ import java.util.Map;
  * SystemUI; here the same view (ToastPresenter's text toast) is shown in a TYPE_TOAST window
  * of the app's process. Custom-view toasts are shown by the app itself (Toast.TN) when told.
  * Notification channels and groups are kept (in memory) so apps can read them back.
- * Notifications become the host's notifications (runtime/media/notifications.mm): title and
- * text, a sound unless the channel is quiet; tapping one sends its contentIntent. Ongoing,
- * media and group-summary notifications are not shown (a player's is the lock screen's Now
- * Playing).
+ * Notifications become the host's notifications (HostNotifications). Ongoing, media and
+ * group-summary ones are not shown (a player's is the lock screen's Now Playing).
  */
 final class NotificationManagerImpl {
     private static final String TAG = "andropkg";
@@ -38,13 +36,19 @@ final class NotificationManagerImpl {
         return mainHandler;
     }
 
-    // ---- notifications (host: runtime/media/notifications.mm) ----
+    // ---- notifications (shown by the host: HostNotifications) ----
 
-    static native void nativePost(String key, String title, String text, boolean silent);
-    static native void nativeCancel(String key);
     static NotificationManagerImpl instance;
-    private final Map<String, android.app.PendingIntent> contentIntents = new HashMap<>();
-    private final Map<String, Notification> active = new LinkedHashMap<>();
+
+    private static final class Shown {
+        String tag;
+        int id;
+        long time;
+        Notification notification;
+        boolean onHost;
+        Runnable timeout;
+    }
+    private final Map<String, Shown> active = new LinkedHashMap<>();
 
     NotificationManagerImpl() {
         instance = this;
@@ -54,86 +58,89 @@ final class NotificationManagerImpl {
         return pkg + ":" + (tag == null ? "" : tag) + ":" + id;
     }
 
-    // enqueueNotificationWithTag(String pkg, String opPkg, String tag, int id, Notification n, int userId)
-    public void enqueueNotificationWithTag(String pkg, String opPkg, String tag, int id, Notification n, int userId) {
-        String key = key(pkg, tag, id);
-        synchronized (this) {
-            active.put(key, n);
-            if (n.contentIntent != null) contentIntents.put(key, n.contentIntent);
+    /** The number on the app's icon: notifications whose channel shows it. */
+    private int badge() {  // (locked)
+        int n = 0;
+        for (Shown s : active.values()) {
+            NotificationChannel c = channel(s.notification.getChannelId());
+            if (s.onHost && (c == null || c.canShowBadge())) n += Math.max(1, s.notification.number);
         }
-        android.os.Bundle x = n.extras;
-        String template = x != null ? x.getString(Notification.EXTRA_TEMPLATE) : null;
-        boolean media = template != null && template.contains("MediaStyle");
-        boolean ongoing = (n.flags & (Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE)) != 0;
-        boolean summary = (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0;
-        if (media || ongoing || summary) return;
-        CharSequence title = x != null ? x.getCharSequence(Notification.EXTRA_TITLE) : null;
-        CharSequence text = x != null ? x.getCharSequence(Notification.EXTRA_BIG_TEXT) : null;
-        if (text == null && x != null) text = x.getCharSequence(Notification.EXTRA_TEXT);
-        if (title == null && text == null) return;
-        Log.i(TAG, "notification " + id + " [" + n.getChannelId() + "]: " + title);
-        NotificationChannel channel = n.getChannelId() != null ? channels.get(n.getChannelId()) : null;
-        boolean silent = (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0 && isUpdate(key)
-                || channel != null && channel.getImportance() < 3 /* IMPORTANCE_DEFAULT */;
-        try {
-            nativePost(key, title != null ? title.toString() : "", text != null ? text.toString() : "", silent);
-        } catch (UnsatisfiedLinkError e) {
-            Log.i(TAG, "notification (no host yet): " + title + ": " + text);
+        return n;
+    }
+
+    private NotificationChannel channel(String id) {
+        synchronized (channels) {
+            return id == null ? null : channels.get(id);
         }
     }
 
-    private final java.util.Set<String> posted = new java.util.HashSet<>();
-
-    private synchronized boolean isUpdate(String key) {
-        return !posted.add(key);
+    // enqueueNotificationWithTag(String pkg, String opPkg, String tag, int id, Notification n, int userId)
+    public void enqueueNotificationWithTag(String pkg, String opPkg, String tag, int id, Notification n, int userId) {
+        String key = key(pkg, tag, id);
+        NotificationChannel channel = channel(n.getChannelId());
+        if (channel == null && n.getChannelId() != null && AndroPkgSystem.appInfo.targetSdkVersion >= 26) {
+            Log.e(TAG, "No Channel found for pkg=" + pkg + ", channelId=" + n.getChannelId() + ", id=" + id);
+            return;  // as on Android
+        }
+        // (Not allowed, or the channel is off; before Android 13 the first notification has iOS ask.)
+        if (!areNotificationsEnabled(pkg) || channel != null && channel.getImportance() == 0) return;
+        Shown s = new Shown(), old;
+        s.tag = tag;
+        s.id = id;
+        s.time = System.currentTimeMillis();
+        s.notification = n;
+        s.onHost = true;
+        int badge;
+        synchronized (this) {
+            old = active.remove(key);
+            active.put(key, s);
+            badge = badge();
+        }
+        if (old != null && old.timeout != null) main().removeCallbacks(old.timeout);
+        s.onHost = HostNotifications.post(key, n, channel, old != null, badge);
+        if (!s.onHost && old != null && old.onHost) HostNotifications.cancel(key, badge - 1);
+        if (n.getTimeoutAfter() > 0) {
+            s.timeout = () -> cancelNotificationWithTag(pkg, opPkg, tag, id, userId);
+            main().postDelayed(s.timeout, n.getTimeoutAfter());
+        }
     }
 
     // cancelNotificationWithTag(String pkg, String opPkg, String tag, int id, int userId)
     public void cancelNotificationWithTag(String pkg, String opPkg, String tag, int id, int userId) {
-        String key = key(pkg, tag, id);
+        gone(key(pkg, tag, id));
+    }
+
+    /** No longer shown: the app took it back, or the user has seen it. */
+    void gone(String key) {
+        Shown s;
+        int badge;
         synchronized (this) {
-            active.remove(key);
-            contentIntents.remove(key);
-            posted.remove(key);
+            s = active.remove(key);
+            badge = badge();
         }
-        try {
-            nativeCancel(key);
-        } catch (UnsatisfiedLinkError e) {
-            // no host notifications yet
-        }
+        if (s != null && s.timeout != null) main().removeCallbacks(s.timeout);
+        HostNotifications.cancel(key, badge);
     }
 
     public void cancelAllNotifications(String pkg, int userId) {
-        List<String> keys;
+        java.util.Set<String> keys = new java.util.LinkedHashSet<>(HostNotifications.keys());
         synchronized (this) {
-            keys = new ArrayList<>(active.keySet());
+            keys.addAll(active.keySet());
         }
-        for (String k : keys) {
-            String[] p = k.split(":", 3);
-            cancelNotificationWithTag(p[0], p[0], p[1].isEmpty() ? null : p[1], Integer.parseInt(p[2]), userId);
-        }
+        for (String k : keys) gone(k);
     }
 
-    /** The user tapped a notification (host): the app's contentIntent. */
-    static void hostOpened(String key) {
-        NotificationManagerImpl m = instance;
-        if (m == null) return;
-        android.app.PendingIntent pi;
-        Notification n;
-        synchronized (m) {
-            pi = m.contentIntents.get(key);
-            n = m.active.get(key);
+    // getAppActiveNotifications(String callingPkg, int userId): NotificationManager.getActiveNotifications
+    public Object getAppActiveNotifications(String pkg, int userId) {
+        List<Object> out = new ArrayList<>();
+        synchronized (this) {
+            for (Shown s : active.values()) {
+                out.add(new android.service.notification.StatusBarNotification(pkg, pkg, s.id, s.tag,
+                        android.os.Process.myUid(), android.os.Process.myPid(), 0, s.notification,
+                        android.os.Process.myUserHandle(), s.time));
+            }
         }
-        if (pi == null) return;
-        try {
-            pi.send();
-        } catch (android.app.PendingIntent.CanceledException e) {
-            Log.w(TAG, "notification intent cancelled: " + key);
-        }
-        if (n != null && (n.flags & Notification.FLAG_AUTO_CANCEL) != 0) {
-            String[] p = key.split(":", 3);
-            m.cancelNotificationWithTag(p[0], p[0], p[1].isEmpty() ? null : p[1], Integer.parseInt(p[2]), 0);
-        }
+        return slice(out);
     }
 
     private static int durationMs(int duration) {
@@ -193,10 +200,10 @@ final class NotificationManagerImpl {
         }
     }
 
-    public boolean areNotificationsEnabled(String pkg) { return true; }
-    public boolean areNotificationsEnabledForPackage(String pkg, int uid) { return true; }
-    public int getImportance(String pkg) { return 3; /* IMPORTANCE_DEFAULT */ }
-    public int getPackageImportance(String pkg) { return 3; }
+    public boolean areNotificationsEnabled(String pkg) { return HostPermissions.check(HostPermissions.NOTIFICATIONS) == 0; }
+    public boolean areNotificationsEnabledForPackage(String pkg, int uid) { return areNotificationsEnabled(pkg); }
+    public int getPackageImportance(String pkg) { return areNotificationsEnabled(pkg) ? 3 /* IMPORTANCE_DEFAULT */ : 0; }
+    public boolean canUseFullScreenIntent(Object source) { return false; }
 
     // ---- channels ------------------------------------------------------------------------
     private final Map<String, NotificationChannel> channels = new LinkedHashMap<>();
