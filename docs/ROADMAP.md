@@ -171,7 +171,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   for the kinds of services in Info.plist: common ones, and for a converted app those its code
   names. (Apps with an mDNS stack of their own need multicast sockets, which iOS keeps for apps
   with an entitlement.)
-- ⏳ Bluetooth basics.
+- ✅ Bluetooth Low Energy on CoreBluetooth: scanning (filters, batches, results to a `PendingIntent`),
+  discovery, GATT connections with notifications, descriptors and MTU, `autoConnect`. iOS tells no
+  device addresses, so each device gets one that stays the same; pairing is iOS's own.
+- ⏳ Being a Bluetooth device oneself (advertising, a GATT server). Classic Bluetooth is not open to
+  iOS apps.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
 ## ⏳ M6: Performance, phase 2

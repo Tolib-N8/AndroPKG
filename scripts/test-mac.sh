@@ -22,7 +22,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   # POSIX sh: "VAR=x run ..." assignments outlive the function call; reset them per test.
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
-        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD \
+        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH \
         ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_LINK
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
@@ -416,6 +416,25 @@ for want in "resolver resolved .* attributes={empty=, path=/a b, raw=..ф} host=
 done
 grep -qE "\[nearby\] (WRONG|FAILED)" "$log/nearby.log" && fail "nearby: see WRONG/FAILED" nearby
 echo "ok   nearby checks"
+# Bluetooth LE with pretend devices: scans (all, first match, batches, an intent), discovery, a bond,
+# a connection with everything a GATT client does, a device that hangs up; a later launch knows the
+# device and stays with it (autoConnect). Then without the permission, and with the radio off.
+rm -rf "$root/build/android-root/data/app/bluetooth"
+ANDROPKG_TEST_SCRIPT="wait 6000; exit" run bluetooth "\[bluetooth\] done" $(apk bluetooth)
+ANDROPKG_TEST_SCRIPT="wait 3000; exit" run bluetooth-again "\[bluetooth\] done" $(apk bluetooth)
+grep -qE "\[bluetooth\] (WRONG|FAILED)" "$log/bluetooth.log" && fail "bluetooth: see WRONG/FAILED" bluetooth
+grep -qE "\[bluetooth\] (WRONG|FAILED)" "$log/bluetooth-again.log" && fail "bluetooth: see WRONG/FAILED" bluetooth-again
+for want in "device type=2 bond=10 address true" "discovering true" "broadcast FOUND Pulse 7 rssi=-50" "broadcast BOND_STATE_CHANGED Pulse 7 12" \
+    "connected 1 state=2" "service 6e400001-b5a3-f393-e0a9-e50e24dcca9e #[0-9]+ type=0 includes=1" "2a37-0000-1000-8000-00805f9b34fb #[0-9]+ properties=16 2901 2902" \
+    "quiet: gatt wrote descriptor 2902 status=0" "broadcast ACL_DISCONNECTED Pulse 7" "server null"; do
+  grep -qE -- "\[bluetooth\] +(characteristic 0000)?$want" "$log/bluetooth.log" || fail "bluetooth: $want" bluetooth
+done
+for want in "again Pulse 7 bond=12 bonded=true" "again state 0 status=19" "quiet"; do
+  grep -qE -- "\[bluetooth\] $want" "$log/bluetooth-again.log" || fail "bluetooth: $want" bluetooth-again
+done
+ANDROPKG_TEST_BLUETOOTH=denied ANDROPKG_TEST_SCRIPT="wait 1500; exit" run bluetooth-denied "\[bluetooth\] scan failed 2" $(apk bluetooth)
+ANDROPKG_TEST_BLUETOOTH=off ANDROPKG_TEST_SCRIPT="wait 2500; exit" run bluetooth-off "\[bluetooth\] enable -1 enabled=true" $(apk bluetooth)
+echo "ok   bluetooth checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.

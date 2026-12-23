@@ -218,7 +218,8 @@ add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.
             ${CMAKE_CURRENT_SOURCE_DIR}/media/notifications.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/host_bridge.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/camera.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_input.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/host_permissions.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/device.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/service_discovery.cc)
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/service_discovery.cc
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/bluetooth.mm)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/codec_encoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/encoders.mm
@@ -266,7 +267,8 @@ target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework CoreFoundatio
                       "-framework CoreText" "-framework ImageIO" ${_uti_fw}
                       "-framework Foundation" "-framework AudioToolbox" "-framework AVFoundation"
                       "-framework MediaPlayer" "-framework Metal" "-framework QuartzCore" "-framework CoreVideo"
-                      "-framework UserNotifications" "-framework CoreMedia" "-framework VideoToolbox")
+                      "-framework UserNotifications" "-framework CoreMedia" "-framework VideoToolbox"
+                      "-framework CoreBluetooth")
 if(ANDROPKG_PLATFORM STREQUAL "ios")
   target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework UIKit" "-framework WebKit")
 else()

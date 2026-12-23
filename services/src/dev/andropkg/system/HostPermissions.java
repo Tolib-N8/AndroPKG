@@ -6,15 +6,16 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Android's runtime permissions. Every one is granted, but the camera, the microphone, the location and
- * notifications are iOS's to give (natives: host_permissions.mm): apps ask for them as they do on Android, and iOS asks the
- * user, once; later answers are the same.
+ * Android's runtime permissions. Every one is granted, but the camera, the microphone, the location,
+ * notifications and Bluetooth are iOS's to give (natives: host_permissions.mm): apps ask for them as
+ * they do on Android, and iOS asks the user, once; later answers are the same.
  */
 final class HostPermissions {
     static final String CAMERA = "android.permission.CAMERA", MICROPHONE = "android.permission.RECORD_AUDIO",
             LOCATION = "android.permission.ACCESS_COARSE_LOCATION", PRECISE_LOCATION = "android.permission.ACCESS_FINE_LOCATION",
-            NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
-    private static final String[] KINDS = {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION, NOTIFICATIONS};  // andropkg_permissions::Kind
+            NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS", BLUETOOTH = "android.permission.BLUETOOTH_CONNECT";
+    private static final String[] KINDS =  // andropkg_permissions::Kind
+            {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION, NOTIFICATIONS, BLUETOOTH};
 
     private static final List<List<Runnable>> waiting = new ArrayList<>();
     static {
@@ -24,6 +25,7 @@ final class HostPermissions {
     private static int kindOf(String name) {
         for (int i = 0; i < KINDS.length; i++) if (KINDS[i].equals(name)) return i;
         if ("android.permission.ACCESS_BACKGROUND_LOCATION".equals(name)) return 2;
+        if ("android.permission.BLUETOOTH_SCAN".equals(name) || "android.permission.BLUETOOTH_ADVERTISE".equals(name)) return 5;
         return -1;
     }
 
@@ -33,6 +35,8 @@ final class HostPermissions {
         // (Before Android 6, permissions came with the installation; such an app never asks, and
         // iOS does when it opens the camera or the microphone.)
         if (kind < 0 || AndroPkgSystem.appInfo.targetSdkVersion < 23) return 0;
+        // (Before Android 12, Bluetooth came with the installation.)
+        if (kind == 5 && AndroPkgSystem.appInfo.targetSdkVersion < 31) return 0;
         // (Before Android 13 an app may show notifications unless the user has said no.)
         boolean unasked = kind == 4 && AndroPkgSystem.appInfo.targetSdkVersion < 33;
         try {
@@ -42,6 +46,9 @@ final class HostPermissions {
             return 0;  // no host
         }
     }
+
+    /** The user has told iOS that the app may not use Bluetooth. */
+    static boolean bluetoothDenied() { return nativeDenied(5); }
 
     /** Has iOS ask the user for those of `names` it has not yet; `done` runs on the main thread, or at once. */
     static void request(String[] names, Runnable done) {

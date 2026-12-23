@@ -7,7 +7,7 @@ import java.util.List;
 /** PackageManager's features of the device: what an iPhone has and andropkg provides. */
 final class SystemFeatures {
     private static final String[] ALWAYS = {
-        "android.hardware.audio.output", "android.hardware.faketouch", "android.hardware.location",
+        "android.hardware.audio.output", "android.hardware.bluetooth", "android.hardware.bluetooth_le", "android.hardware.faketouch", "android.hardware.location",
         "android.hardware.location.gps", "android.hardware.location.network", "android.hardware.microphone",
         "android.hardware.ram.normal", "android.hardware.screen.landscape", "android.hardware.screen.portrait",
         "android.hardware.touchscreen", "android.hardware.touchscreen.multitouch",

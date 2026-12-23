@@ -85,7 +85,6 @@ final class DefaultServices {
         {"telecom", "com.android.internal.telecom.ITelecomService"},
         {"time_detector", "android.app.timedetector.ITimeDetectorService"},
         {"time_zone_detector", "android.app.timezonedetector.ITimeZoneDetectorService"},
-        {"bluetooth_manager", "android.bluetooth.IBluetoothManager"},
         {"nfc", "android.nfc.INfcAdapter"},
         {"restrictions", "android.content.IRestrictionsManager"},
         {"usb", "android.hardware.usb.IUsbManager"},

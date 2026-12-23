@@ -68,8 +68,8 @@ the memory of a native app.
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
 
-A corpus of 29 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
-media, video, camera, recording, system intents, notifications, settings, the network, downloads, service discovery, NDK, GLES, WebView and GPU memory. It runs on every change.
+A corpus of 30 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
+media, video, camera, recording, system intents, notifications, settings, the network, downloads, service discovery, Bluetooth, NDK, GLES, WebView and GPU memory. It runs on every change.
 
 ## How it works
 
@@ -230,7 +230,7 @@ The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In s
 - 🔜 **Next:**
   - AOT compilation (dex2oat output signed like `.so` files) and a boot image for instant start;
   - wider app compatibility from a corpus of popular APKs;
-  - service discovery on the local network, Bluetooth.
+  - a replacement for common Google Play Services APIs.
 
 ## Limitations
 

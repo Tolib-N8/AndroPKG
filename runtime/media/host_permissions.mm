@@ -1,4 +1,4 @@
-// andropkg: iOS's permissions for camera, microphone, location and notifications, as Android's.
+// andropkg: iOS's permissions for camera, microphone, location, notifications and Bluetooth, as Android's.
 #include "host_permissions.h"
 #include "attached_env.h"
 
@@ -29,11 +29,14 @@ void Answer(int kind) {
 }
 
 jboolean p_allowed(JNIEnv*, jclass, jint kind) { return Allowed(static_cast<Kind>(kind)); }
-// (asked only for notifications: HostPermissions.check)
-jboolean p_denied(JNIEnv*, jclass, jint kind) { return kind == kNotifications && andropkg_notifications_denied(); }
+// (asked only for these two: HostPermissions)
+jboolean p_denied(JNIEnv*, jclass, jint kind) {
+  return (kind == kNotifications && andropkg_notifications_denied()) || (kind == kBluetooth && andropkg_bluetooth_denied());
+}
 
 void p_request(JNIEnv*, jclass, jint kind) {
   if (kind == kNotifications) return andropkg_notifications_ask();
+  if (kind == kBluetooth) return andropkg_bluetooth_ask();
   if (IsLocation(static_cast<Kind>(kind))) {
     andropkg_location_ask(static_cast<Kind>(kind));
     return;
@@ -60,6 +63,7 @@ bool UseTest(Kind kind) {
 
 bool Allowed(Kind kind) {
   if (kind == kNotifications) return andropkg_notifications_allowed();
+  if (kind == kBluetooth) return andropkg_bluetooth_allowed();
   if (IsLocation(kind)) return andropkg_location_allowed(kind == kPreciseLocation);
   if (UseTest(kind)) {
     const char* v = TestValue(kind);
@@ -70,7 +74,7 @@ bool Allowed(Kind kind) {
 
 bool AllowedOrAsk(Kind kind) {
   if (Allowed(kind)) return true;
-  if (kind == kNotifications) return false;  // (asked for with the first one)
+  if (kind == kNotifications || kind == kBluetooth) return false;  // (asked for with the first one, or the first use)
   if (IsLocation(kind)) {
     andropkg_location_ask(kind);
     return false;

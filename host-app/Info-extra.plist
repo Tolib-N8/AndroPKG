@@ -8,6 +8,8 @@
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<!-- Asked when an Android app asks for its CAMERA permission, or opens the camera. -->
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>The Android app wants to use Bluetooth devices around you.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>The Android app wants to take pictures.</string>
 	<key>NSFaceIDUsageDescription</key>
@@ -133,10 +135,12 @@
 		<string>github</string>
 		<string>steam</string>
 	</array>
-	<!-- Android music apps keep playing from a service while the app is in the background. -->
+	<!-- Android music apps keep playing from a service while the app is in the background, and
+	     apps for watches and sensors stay connected to them. -->
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>bluetooth-central</string>
 	</array>
 	<!-- APKs open in AndroPkg (Files, Safari downloads, the share sheet): the launcher installs them. -->
 	<key>CFBundleDocumentTypes</key>
