@@ -1,7 +1,8 @@
 // android.webkit.WebView on WKWebView: natives of dev.andropkg.system.webview.WkWebView.
 //
-// The web content is a real WKWebView in the WebView's rectangle (clipped like the view): WebKit
-// draws it and gets its touches and keyboard directly, as Chromium's own view would on a device.
+// The web content is a real WKWebView in the WebView's rectangle: below the display's picture (see
+// graphics/web_layers.h), or above it, clipped like the view. WebKit draws it and gets its touches
+// and keyboard directly, as Chromium's own view would on a device.
 // (On the Mac, where the tests run, in a window that is never on a screen.) The Java side
 // implements WebViewProvider and reports the view's place; this file drives WebKit and tells Java
 // what happens, in order (onEvent). What WebKit needs an answer to (may the page go there? a
@@ -12,16 +13,22 @@
 // (OnMain), so never the other way around.
 #import "webview_internal.h"
 
+#import <dlfcn.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <string>
+#include <vector>
+
+#include "../graphics/web_layers.h"
 
 using namespace andropkg_web;
 
 #if TARGET_OS_IPHONE
 typedef UIView APView;
+typedef UIImage APImage;
 #else
+typedef NSImage APImage;
 @interface APView : NSView
 @end
 @implementation APView
@@ -180,6 +187,8 @@ enum {
   kJavaScript = 1, kWindowsWithoutGesture = 2, kMultipleWindows = 4, kImages = 8, kPinch = 16, kDark = 32,
   kFileFromFile = 64, kFullscreen = 128, kDownloads = 256,
 };
+// Where a page's view is: not shown; above the display's picture; below it.
+enum Place { kHidden, kAbove, kBelow };
 // Whose navigation it is.
 enum Load { kByPage, kByApp, kErrorPage };
 
@@ -197,12 +206,21 @@ enum Load { kByPage, kByApp, kErrorPage };
   double scale;          // points per display pixel
   NSURLRequest* request;  // the main frame's last
   NSString* title;        // as told
+  bool showsError;        // what is there now is the error page
+  NSMutableArray<dispatch_block_t>* waiting;  // an error page is on its way: what comes after it
   NSURLRequest* after;    // to load once files are assumed to be readable (loadFile)
   bool filesAssumed, retried;
+  int place, placed;      // kHidden...; counted
+  jlong window;           // below: where the window shows it, as told last (@synchronized)
+  andropkg_graphics::WebRect seen;
+  std::vector<andropkg_graphics::WebRect> covers;
   dispatch_block_t finish;  // the page has loaded; told once its title is known
   bool gone;
 }
 @end
+
+// Those there are.
+static NSHashTable<APWebView*>* gAll;
 
 @implementation APWebView
 
@@ -259,6 +277,61 @@ enum Load { kByPage, kByApp, kErrorPage };
 #endif
   [clip addSubview:web];
   [RootView() addSubview:clip];
+  if (!gAll) gAll = [NSHashTable weakObjectsHashTable];
+  [gAll addObject:self];
+}
+
+// The view goes to its place. What the window shows instead of a page comes with the window's
+// next picture: until then the page stays.
+- (void)goTo:(int)to {
+  int ticket = ++placed, was = place;
+  place = to;
+  if (to == kHidden) {
+    APView* view = clip;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      if (self->placed != ticket) return;
+      view.hidden = YES;
+      andropkg_graphics::SetWeb((__bridge void*)view, 0, {}, {});
+      if (self->gone) [view removeFromSuperview];
+    });
+    return;
+  }
+  if (to == kAbove) andropkg_graphics::SetWeb((__bridge void*)clip, 0, {}, {});
+  if (to == kBelow) [self tellWindow];  // (again: it may just have been hidden)
+#if TARGET_OS_IPHONE
+  if (was != to) {
+    using HostPlace = void (*)(void* view, void* web, bool below);
+    static const auto place = reinterpret_cast<HostPlace>(dlsym(RTLD_DEFAULT, "andropkg_host_web_view"));
+    if (place) {
+      place((__bridge void*)clip, (__bridge void*)web, to == kBelow);
+    } else {
+      [clip.superview bringSubviewToFront:clip];
+    }
+  }
+#endif
+  clip.hidden = NO;
+}
+
+- (void)tellWindow {
+  @synchronized(self) {
+    andropkg_graphics::SetWeb((__bridge void*)clip, window, seen, covers);
+  }
+}
+
+// The touches that are down on the page are the app's: the page gets them cancelled.
+- (void)untouch {
+#if TARGET_OS_IPHONE
+  NSMutableArray<UIView*>* views = [NSMutableArray arrayWithObject:web.scrollView];
+  [views addObjectsFromArray:web.scrollView.subviews];
+  for (UIView* view in views) {
+    for (UIGestureRecognizer* g in view.gestureRecognizers) {
+      if (!g.enabled) continue;
+      g.enabled = NO;
+      g.enabled = YES;
+    }
+  }
+#endif
+  if (getenv("ANDROPKG_TEST_SCRIPT")) NSLog(@"andropkg: touches kept from the page");
 }
 
 // iOS shows a page from a file only if WebKit's process may read it, which it can't: the handler
@@ -291,7 +364,7 @@ enum Load { kByPage, kByApp, kErrorPage };
   web.navigationDelegate = nil;
   web.UIDelegate = nil;
   objc_setAssociatedObject(web, kViewKey, nil, OBJC_ASSOCIATION_ASSIGN);
-  [clip removeFromSuperview];
+  [self goTo:kHidden];
   // WebKit insists on an answer to everything it has asked.
   NSDictionary<NSNumber*, APAnswer>* open = questions;
   questions = nil;
@@ -315,7 +388,7 @@ enum Load { kByPage, kByApp, kErrorPage };
 
 - (void)titled {
   NSString* t = web.title;
-  if (now == kErrorPage || t.length == 0 || [t isEqualToString:title]) return;
+  if (now == kErrorPage || showsError || t.length == 0 || [t isEqualToString:title]) return;
   title = t;
   [self send:kTitle n:0 args:@[ t ]];
 }
@@ -404,16 +477,41 @@ enum Load { kByPage, kByApp, kErrorPage };
   decide(WKNavigationResponsePolicyAllow);
 }
 
+// WebKit loses a load that is asked for while an error page is on its way: that comes after it.
+- (void)load:(dispatch_block_t)how {
+  if (waiting) [waiting addObject:how];
+  else how();
+}
+- (void)errorPageComes {
+  if (waiting) return;
+  NSMutableArray* mine = waiting = [NSMutableArray array];
+  __weak APWebView* me = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    APWebView* v = me;
+    if (v && v->waiting == mine) [v errorPageCame];
+  });
+}
+- (void)errorPageCame {
+  NSArray<dispatch_block_t>* then = waiting;
+  waiting = nil;
+  for (dispatch_block_t how in then) if (!gone) how();
+}
+
+// The error page's own events: they can still come after the app has asked for the next page (and
+// `now` is that). An error page (_loadAlternateHTMLString) is the one load without a navigation.
+- (bool)ofErrorPage:(WKNavigation*)n { return now == kErrorPage || !n; }
+
 - (void)webView:(WKWebView*)w didStartProvisionalNavigation:(WKNavigation*)n {
-  if (now != kErrorPage) [self send:kStarted n:0 args:@[ OrNull(w.URL.absoluteString) ]];
+  if (![self ofErrorPage:n]) [self send:kStarted n:0 args:@[ OrNull(w.URL.absoluteString) ]];
 }
 - (void)webView:(WKWebView*)w didCommitNavigation:(WKNavigation*)n {
+  showsError = [self ofErrorPage:n];
   title = nil;
   retried = false;
-  if (now != kErrorPage) [self send:kCommitted n:0 args:@[ OrNull(w.URL.absoluteString) ]];
+  if (!showsError) [self send:kCommitted n:0 args:@[ OrNull(w.URL.absoluteString) ]];
 }
 - (void)webView:(WKWebView*)w didFinishNavigation:(WKNavigation*)n {
-  if (now == kErrorPage) return;
+  if ([self ofErrorPage:n]) return [self errorPageCame];
   NSArray* args = @[ OrNull(w.URL.absoluteString) ];
   [self titled];
   if (title) return [self send:kFinished n:0 args:args];
@@ -597,6 +695,15 @@ void Challenge(WKWebView* web, NSURLAuthenticationChallenge* c,
 
 namespace {
 
+// (The page's view: the one that andropkg_web_at has given.)
+extern "C" void andropkg_web_untouch(void* view) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    for (APWebView* v in gAll) {
+      if ((__bridge void*)v->clip == view) [v untouch];
+    }
+  });
+}
+
 APWebView* Get(jlong h) { return (__bridge APWebView*)reinterpret_cast<void*>(h); }
 void Later(dispatch_block_t b) { dispatch_async(dispatch_get_main_queue(), b); }
 
@@ -647,22 +754,79 @@ void wk_destroy(JNIEnv* env, jclass, jlong h) {
   if (peer) env->DeleteGlobalRef(peer);
 }
 
-// The view's full rectangle and its visible (clipped) part, in display pixels.
-void wk_setFrame(JNIEnv*, jclass, jlong h, jint x, jint y, jint w, jint hgt, jint cx, jint cy, jint cw, jint ch,
-                 jboolean visible, jint displayWidth) {
+// Where the page is (Placement.java): `at` is {the view's rectangle, its visible part, the display's
+// width} in display pixels, `covers` rectangles of views over it.
+void wk_place(JNIEnv* env, jclass, jlong h, jint place, jintArray jat, jfloat alpha, jlong window, jintArray jcovers) {
   APWebView* v = Get(h);
+  jint at[9];
+  env->GetIntArrayRegion(jat, 0, 9, at);
+  CGRect full = CGRectMake(at[0], at[1], at[2] - at[0], at[3] - at[1]), seen = CGRectMake(at[4], at[5], at[6] - at[4], at[7] - at[5]);
+  CGFloat display = at[8];
+  if (place == kBelow) {  // at once: the window is drawn with the hole next
+    std::vector<andropkg_graphics::WebRect> covers(env->GetArrayLength(jcovers) / 4);
+    static_assert(sizeof covers[0] == 4 * sizeof(jint));
+    env->GetIntArrayRegion(jcovers, 0, static_cast<jsize>(covers.size() * 4), reinterpret_cast<jint*>(covers.data()));
+    @synchronized(v) {
+      v->window = window;
+      v->seen = {at[4], at[5], at[6], at[7]};
+      v->covers = std::move(covers);
+    }
+    [v tellWindow];
+  }
   Later(^{
     APView* root = v->clip.superview;
-    if (!root || displayWidth <= 0) return;
-    CGFloat s = v->scale = root.bounds.size.width / displayWidth;
-    v->clip.frame = CGRectMake(cx * s, cy * s, cw * s, ch * s);
-    v->web.frame = CGRectMake((x - cx) * s, (y - cy) * s, w * s, hgt * s);
-    bool show = visible && cw > 0 && ch > 0;
+    if (v->gone || !root || display <= 0) return;
+    if (place != kHidden) {
+      CGFloat s = v->scale = root.bounds.size.width / display;
+      CGAffineTransform t = CGAffineTransformMakeScale(s, s);
+      CGRect clip = place == kBelow ? full : seen;  // (below, the picture shows as much as there is to see)
+      v->clip.frame = CGRectApplyAffineTransform(clip, t);
+      v->web.frame = CGRectApplyAffineTransform(CGRectOffset(full, -clip.origin.x, -clip.origin.y), t);
 #if TARGET_OS_IPHONE
-    if (show && v->clip.hidden) [root bringSubviewToFront:v->clip];
+      v->clip.alpha = alpha;
 #endif
-    v->clip.hidden = !show;
+    }
+    if (place != v->place || v->clip.hidden) [v goTo:place];
   });
+}
+
+// Whether the page itself sees the touch that its WebView is getting now.
+jboolean wk_touched(JNIEnv*, jclass, jlong h) { return andropkg_graphics::WebTouched((__bridge void*)Get(h)->clip); }
+
+void wk_untouch(JNIEnv*, jclass, jlong h) {
+  APWebView* v = Get(h);
+  Later(^{ [v untouch]; });
+}
+
+// What the page looks like now: w x h pixels (Color ints), or null.
+jintArray wk_picture(JNIEnv* env, jclass, jlong h, jint w, jint hgt) {
+  if (NSThread.isMainThread || w <= 0 || hgt <= 0) return nullptr;
+  APWebView* v = Get(h);
+  __block CGImageRef image = nullptr;
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  Later(^{
+    if (v->gone) return (void)dispatch_semaphore_signal(done);
+    [v->web takeSnapshotWithConfiguration:nil completionHandler:^(APImage* i, NSError*) {
+#if TARGET_OS_IPHONE
+      image = CGImageRetain(i.CGImage);
+#else
+      image = CGImageRetain([i CGImageForProposedRect:nullptr context:nil hints:nil]);
+#endif
+      dispatch_semaphore_signal(done);
+    }];
+  });
+  if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) || !image) return nullptr;
+  std::vector<jint> pixels(static_cast<size_t>(w) * hgt);
+  CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef context = CGBitmapContextCreate(pixels.data(), w, hgt, 8, static_cast<size_t>(w) * 4, srgb,
+                                               static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) | kCGBitmapByteOrder32Little);
+  CGContextDrawImage(context, CGRectMake(0, 0, w, hgt), image);
+  CGContextRelease(context);
+  CGColorSpaceRelease(srgb);
+  CGImageRelease(image);
+  jintArray a = env->NewIntArray(static_cast<jsize>(pixels.size()));
+  if (a) env->SetIntArrayRegion(a, 0, static_cast<jsize>(pixels.size()), pixels.data());
+  return a;
 }
 
 // nativeLoad(url, method, headers, body, cache mode)
@@ -680,10 +844,12 @@ void wk_load(JNIEnv* env, jclass, jlong h, jstring jurl, jstring jmethod, jobjec
   NSDictionary<NSString*, NSString*>* headers = Headers(env, jheaders);
   for (NSString* k in headers) [r setValue:headers[k] forHTTPHeaderField:k];
   Later(^{
-    if (url.isFileURL) return [v loadFile:r];
-    v->after = nil;
-    v->next = kByApp;
-    [v->web loadRequest:r];
+    [v load:^{
+      if (url.isFileURL) return [v loadFile:r];
+      v->after = nil;
+      v->next = kByApp;
+      [v->web loadRequest:r];
+    }];
   });
 }
 
@@ -694,18 +860,21 @@ void wk_loadData(JNIEnv* env, jclass, jlong h, jbyteArray jdata, jstring jmime, 
   NSString *mime = NS(env, jmime), *encoding = NS(env, jencoding);
   NSURL* base = [NSURL URLWithString:NS(env, jbase) ?: @"about:blank"] ?: [NSURL URLWithString:@"about:blank"];
   Later(^{
-    v->after = nil;
-    v->next = error ? kErrorPage : kByApp;
-    if (error && [v->web respondsToSelector:@selector(_loadAlternateHTMLString:baseURL:forUnreachableURL:)]) {
-      // (Asks for no permission.) Reloading it tries the address again.
-      v->now = kErrorPage;
-      v->next = kByPage;
-      [(NSObject*)v->web _loadAlternateHTMLString:[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
-                                          baseURL:nil
-                                forUnreachableURL:base];
-      return;
-    }
-    [v->web loadData:data MIMEType:mime characterEncodingName:encoding baseURL:base];
+    [v load:^{
+      v->after = nil;
+      v->next = error ? kErrorPage : kByApp;
+      if (error && [v->web respondsToSelector:@selector(_loadAlternateHTMLString:baseURL:forUnreachableURL:)]) {
+        // (Asks for no permission.) Reloading it tries the address again.
+        v->now = kErrorPage;
+        v->next = kByPage;
+        [v errorPageComes];
+        [(NSObject*)v->web _loadAlternateHTMLString:[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+                                            baseURL:nil
+                                  forUnreachableURL:base];
+        return;
+      }
+      [v->web loadData:data MIMEType:mime characterEncodingName:encoding baseURL:base];
+    }];
   });
 }
 
@@ -749,10 +918,18 @@ void wk_command(JNIEnv*, jclass, jlong h, jint command, jint n) {
   Later(^{
     WKWebView* w = v->web;
     switch (command) {
-      case 0:
-        if (WKBackForwardListItem* item = [w.backForwardList itemAtIndex:n]) [w goToBackForwardListItem:item];
+      case 0: {
+        dispatch_block_t go = ^{
+          if (WKBackForwardListItem* item = [w.backForwardList itemAtIndex:n]) [w goToBackForwardListItem:item];
+        };
+        [v load:go];
         break;
-      case 1: [w reload]; break;
+      }
+      case 1: {
+        dispatch_block_t again = ^{ [w reload]; };
+        [v load:again];
+        break;
+      }
       case 2: [w stopLoading]; break;
 #if TARGET_OS_IPHONE
       case 3: [w becomeFirstResponder]; break;
@@ -918,7 +1095,10 @@ extern "C" void andropkg_register_webview(JNIEnv* env, jclass cls) {
       M("nativeCreate", "(ZZ)J", wk_create),
       M("nativeAdopt", "(J)V", wk_adopt),
       M("nativeDestroy", "(J)V", wk_destroy),
-      M("nativeSetFrame", "(JIIIIIIIIZI)V", wk_setFrame),
+      M("nativePlace", "(JI[IFJ[I)V", wk_place),
+      M("nativeTouched", "(J)Z", wk_touched),
+      M("nativeUntouch", "(J)V", wk_untouch),
+      M("nativePicture", "(JII)[I", wk_picture),
       M("nativeLoad", "(JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BI)V", wk_load),
       M("nativeLoadData", "(J[BLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V", wk_loadData),
       M("nativeEvaluate", "(JLjava/lang/String;I)V", wk_evaluate),

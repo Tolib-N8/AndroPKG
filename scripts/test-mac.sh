@@ -23,7 +23,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
         ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH \
-        ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_LINK
+        ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_TEST_LAYERS ANDROPKG_LINK
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
 }
@@ -497,6 +497,21 @@ for want in "package com.google.android.webview storage=true database=false scri
   grep -qE "\[web\] $want" "$log/web.log" || fail "web: $want" web
 done
 echo "ok   web checks"
+# What the app draws over a page (the page is seen where the picture is "clear"), whose touches are whose.
+ANDROPKG_TEST_LAYERS=1 ANDROPKG_TEST_SCRIPT="wait 4000; pixel 450,900; pixel 650,1350; pixel 250,1350; web 450,300; tap 450,300; \
+wait 700; web 250,1350; tap 250,1350; wait 500; web 450,900; hold 450,900; wait 400; web 650,1350; tap 650,1350; wait 1200; \
+pixel 450,400; pixel 450,1000; web 450,301; tap 450,300; wait 900; pixel 450,901; web off; tap 450,300; wait 1500; pixel 450,902; \
+wait 1500; pixel 450,903; wait 2500; pixel 450,904; web 450,1200; swipe 450,1500,450,600" \
+  run web-layers "\[web\] layers done" $(apk web)
+for want in "450,900 = 000000 clear" "650,1350 = 0000ff$" "250,1350 = 008000 translucent" "450,300 is the page's" \
+    "hit 7 https://layers.test/link" "250,1350 is the page's" "quiet view touched" "long click 0" "650,1350 is the app's" \
+    "dialog shown" "450,400 = 000000 translucent" "450,1000 = 00ff00$" "450,301 is the app's" "dialog gone" "450,901 = 000000 clear" \
+    "link https://layers.test/link" "translucent over a colour" "450,902 = 000000 clear" "translucent over a view" \
+    "450,903 = ffff00$" "picture ffff0000" "450,904 = 000000 clear" "450,1200 is the page's" "the list scrolls"; do
+  grep -qE "$want" "$log/web-layers.log" || fail "web layers: $want" web-layers
+done
+[ "$(grep -c "touches kept from the page" "$log/web-layers.log")" = 3 ] || fail "web layers: touches kept from the page" web-layers
+echo "ok   web layers checks"
 # Multi-touch: a two-finger pinch (POINTER_DOWN/UP, moves with both fingers, ScaleGestureDetector).
 ANDROPKG_TEST_SCRIPT="wait 1500; pinch 540,1200,200,700; wait 500; exit" run touch \
   "TouchTest.*pointers=2 pointerDown=1 pointerUp=1 twoFingerMoves=true zoomed=true" $(apk touch)

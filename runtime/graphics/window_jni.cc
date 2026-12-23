@@ -34,6 +34,7 @@
 #include "gpu_metal.h"
 #include "ime.h"
 #include "surface_consumer.h"
+#include "web_layers.h"
 #include <CoreVideo/CoreVideo.h>
 #include "include/core/SkSurface.h"
 #include "include/core/SkBitmap.h"
@@ -1059,7 +1060,13 @@ struct TouchEvent {
   int pointers = 1;
   int ids[kMaxPointers] = {};
   float px[kMaxPointers] = {}, py[kMaxPointers] = {};
+  void* web = nullptr;  // the web page's view that iOS has given this touch, too (web_layers.h)
 };
+
+void* gTouchingWeb = nullptr;  // of the touches that are injected now (the host's main thread)
+// On the UI thread, about the touch that is being dispatched: that view; whether a WebView got it.
+void* gDispatchedWeb = nullptr;
+bool gWebGotIt = false;
 
 // dev.andropkg.system.HostIme (services; system class loader): the host keyboard as IME.
 struct {
@@ -1366,8 +1373,17 @@ class InputReceiver : public android::MessageHandler {
     if (e.ox != 0 || e.oy != 0) env->CallVoidMethod(ev, gInput.offsetLocation, -e.ox, -e.oy);
     jobject receiver = env->CallObjectMethod(receiver_, gVsync.referenceGet);
     if (receiver) {
+      if (e.action == 0) web_kept_ = false;
+      gDispatchedWeb = e.web;
+      gWebGotIt = false;
       env->CallVoidMethod(receiver, gInput.dispatchInputEvent, ++seq_, ev);
       env->DeleteLocalRef(receiver);
+      gDispatchedWeb = nullptr;
+      // A touch on a page that its WebView never got is not for the page.
+      if (e.web && !gWebGotIt && !web_kept_ && e.action != 1 && e.action != 3) {
+        web_kept_ = true;
+        andropkg_web_untouch(e.web);
+      }
     }
     env->DeleteLocalRef(ev);
     queue_->raiseAndClearException(env, "dispatchInputEvent");
@@ -1381,6 +1397,7 @@ class InputReceiver : public android::MessageHandler {
   static constexpr int kRepeat = 1;  // (a Message's `what`)
   jlong down_time_ = 0;
   jint seq_ = 0;
+  bool web_kept_ = false;  // the page under the current touches was told that they aren't its
   // Keys, by (device, key code): down; the one that repeats; dispatched and not finished, by
   // sequence number; those that act as another key (its code, and its meta state << 32).
   std::map<std::pair<int, int>, TouchEvent> down_;
@@ -1436,6 +1453,41 @@ std::vector<HostWindow*> VisibleTopDownLocked() {
   }
   std::sort(v.begin(), v.end(), [](HostWindow* a, HostWindow* b) { return a->z > b->z; });
   return v;
+}
+
+// Web pages below the display's picture (web_layers.h).
+struct WebLayer {
+  Layer* window;
+  andropkg_graphics::WebRect at;
+  std::vector<andropkg_graphics::WebRect> covers;
+};
+std::map<void*, WebLayer> gWebs;  // by the page's view
+
+// Where the window (its surface's picture has holes there) shows web pages: nothing is behind.
+void ClearWebsLocked(SkCanvas* canvas, const HostWindow* w) {
+  for (auto& [view, l] : gWebs) {
+    if (l.window != w->layer) continue;
+    canvas->save();
+    canvas->clipIRect(SkIRect::MakeLTRB(l.at.left, l.at.top, l.at.right, l.at.bottom));
+    canvas->clear(SK_ColorTRANSPARENT);
+    canvas->restore();
+  }
+}
+
+void* WebAt(float x, float y) {
+  std::lock_guard<std::mutex> g(gWmLock);
+  auto in = [&](const andropkg_graphics::WebRect& r) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; };
+  for (HostWindow* w : VisibleTopDownLocked()) {  // the window that InjectTouch finds
+    if (!w->receiver || (w->flags & kFlagNotTouchable)) continue;
+    bool inside = x >= w->fx && x < w->fx + w->fw && y >= w->fy && y < w->fy + w->fh;
+    if (!inside && (w->flags & (kFlagNotTouchModal | kFlagNotFocusable))) continue;
+    for (auto& [view, l] : gWebs) {
+      if (l.window != w->layer || !in(l.at) || std::any_of(l.covers.begin(), l.covers.end(), in)) continue;
+      return view;
+    }
+    return nullptr;
+  }
+  return nullptr;
 }
 
 // The top visible focusable window gets focus, as InputDispatcher would give it.
@@ -1607,6 +1659,7 @@ void ComposeLocked() {
       canvas->clear(SK_ColorBLACK);
       for (HostWindow* w : drawn) {
         if (w->dim > 0) canvas->drawColor(SkColorSetARGB(static_cast<U8CPU>(w->dim * 255), 0, 0, 0));
+        ClearWebsLocked(canvas, w);
         const std::vector<ChildLayer>& kids = children[w];
         for (const ChildLayer& c : kids) {
           if (c.z < 0) DrawChildLocked(canvas, c, w->sx, w->sy);
@@ -1646,6 +1699,7 @@ void ComposeLocked() {
   std::unique_ptr<SkCanvas> canvas = SkCanvas::MakeRasterDirect(info, gScreen.data(), gDisplayW * 4);
   for (HostWindow* w : drawn) {
     if (w->dim > 0) canvas->drawColor(SkColorSetARGB(static_cast<U8CPU>(w->dim * 255), 0, 0, 0));
+    ClearWebsLocked(canvas.get(), w);
     const std::vector<ChildLayer>& kids = children[w];
     for (const ChildLayer& c : kids) {  // below the window: seen through the hole it punches
       if (c.z < 0) DrawChildLocked(canvas.get(), c, w->sx, w->sy);
@@ -1850,6 +1904,7 @@ void ier_finishInputEvent(JNIEnv* env, jclass, jlong ptr, jint seq, jboolean han
 // A touch by one finger, a mouse or a stylus.
 void InjectTouch(TouchEvent e) {
   int action = e.action;
+  e.web = gTouchingWeb;
   float x = e.px[0] = e.x, y = e.py[0] = e.y;
   e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
   std::lock_guard<std::mutex> g(gWmLock);
@@ -2021,6 +2076,7 @@ void InjectPointer(int action, int id, float x, float y) {
       // One finger: the single-pointer path (targeting, outside touches, batching).
     } else {
       TouchEvent e;
+      e.web = gTouchingWeb;
       e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
       e.pointers = (int)gFingers.size();
       for (int i = 0; i < e.pointers; i++) {
@@ -2149,6 +2205,23 @@ void InjectEnter() { InjectKeyboard(TouchEvent::kEnter, nullptr); }
 
 }  // namespace
 
+namespace andropkg_graphics {
+void SetWeb(void* view, long long window, WebRect at, std::vector<WebRect> covers) {
+  std::lock_guard<std::mutex> g(gWmLock);
+  if (at.right <= at.left || at.bottom <= at.top) {
+    gWebs.erase(view);
+  } else {
+    gWebs[view] = {reinterpret_cast<Layer*>(window), at, std::move(covers)};
+  }
+}
+bool WebTouched(void* view) {
+  if (view == nullptr || view != gDispatchedWeb) return false;
+  return gWebGotIt = true;
+}
+}  // namespace andropkg_graphics
+extern "C" __attribute__((visibility("default"))) void* andropkg_web_at(float x, float y) { return WebAt(x, y); }
+extern "C" __attribute__((visibility("default"))) void andropkg_touching_web(void* view) { gTouchingWeb = view; }
+
 void PostImeEdit(const ImeEdit& edit) {
   TouchEvent e;
   e.kind = TouchEvent::kEdit;
@@ -2250,6 +2323,17 @@ void RunTestScript(std::string script) {
       usleep(static_cast<useconds_t>(atoi(arg.c_str())) * 1000);
     } else if (op == "tap" && sscanf(arg.c_str(), "%f,%f", &x, &y) == 2) {
       Tap(x, y);
+    } else if (op == "web") {  // the touches that follow are as the host's at this point are ("web off")
+      gTouchingWeb = sscanf(arg.c_str(), "%f,%f", &x, &y) == 2 ? WebAt(x, y) : nullptr;
+      if (arg != "off") {
+        ALOGI("test: %.0f,%.0f is %s", x, y, gTouchingWeb ? "the page's" : "the app's");
+        static const auto hit = reinterpret_cast<void (*)(float, float)>(dlsym(RTLD_DEFAULT, "andropkg_host_test_hit"));
+        if (hit) hit(x, y);  // (logs the view that iOS finds there)
+      }
+    } else if (op == "hold" && sscanf(arg.c_str(), "%f,%f", &x, &y) == 2) {
+      InjectTouch(0, x, y);
+      usleep(900 * 1000);
+      InjectTouch(1, x, y);
     } else if (op == "swipe" && sscanf(arg.c_str(), "%f,%f,%f,%f", &x, &y, &x2, &y2) == 4) {
       Swipe(x, y, x2, y2);
     } else if (op == "pinch" && sscanf(arg.c_str(), "%f,%f,%f,%f", &x, &y, &x2, &y2) == 4) {
@@ -2331,7 +2415,8 @@ void RunTestScript(std::string script) {
       int px = static_cast<int>(x), py = static_cast<int>(y);
       if (px >= 0 && py >= 0 && px < gLastW && py < gLastH) {
         uint32_t c = gLastFrame[static_cast<size_t>(py) * gLastW + px];  // RGBA in memory
-        ALOGI("test: pixel %d,%d = %02x%02x%02x", px, py, c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff);
+        ALOGI("test: pixel %d,%d = %02x%02x%02x%s", px, py, c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff,
+              c >> 24 == 0 ? " clear" : c >> 24 != 0xff ? " translucent" : "");  // (a web page is below)
       }
     } else if (op == "log") {
       // logged above

@@ -180,6 +180,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        if (System.getenv("ANDROPKG_TEST_LAYERS") != null) {
+            startActivity(new android.content.Intent(this, LayersActivity.class));
+            finish();
+            return;
+        }
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         web = make(false);
@@ -512,7 +517,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        web.destroy();
+        if (web != null) web.destroy();
         super.onDestroy();
     }
 }

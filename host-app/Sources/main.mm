@@ -7,7 +7,9 @@
 #import "PhoneNetwork.h"
 #import <CoreMotion/CoreMotion.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <UIKit/UIGestureRecognizerSubclass.h>
 #import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
 
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -46,6 +48,8 @@ static bool GpuRendering() {
 static void (*g_inject_touch)(int action, float x, float y);
 static void (*g_inject_pointer)(int action, int id, float x, float y);  // multi-touch
 static void (*g_inject_key)(int action, int keycode);
+static void* (*g_web_at)(float x, float y);  // the web page there, below the frame (runtime/graphics/web_layers.h)
+static void (*g_touching_web)(void* view);
 
 // Touches on the Android window, in window pixels (MotionEvent actions; first finger only
 // until multi-touch lands).
@@ -60,6 +64,15 @@ static void (*g_inject_key)(int action, int keycode);
   return [CAMetalLayer class];
 }
 @end
+
+// The touches on a web page, which gets them itself, for Android too: a list around the page
+// scrolls with them, the app listens to them. What Android uses, the runtime takes from the page.
+@interface WebTouches : UIGestureRecognizer
+- (void)cancel;
+@end
+static NSHashTable<WebTouches*>* g_web_touches;
+static UIGestureRecognizer* g_back;  // (edgeSwipe:)
+
 @implementation AndroidWindowView {
   NSMapTable<UITouch*, NSNumber*>* _fingers;  // each touch's pointer id while it is down
 }
@@ -90,8 +103,19 @@ static void (*g_inject_key)(int action, int keycode);
   }
   if (action == 1 || action == 3) [_fingers removeObjectForKey:t];
 }
+// Over a web page the touch is the page's (which lies below this view), and Android's too: see WebTouches.
+- (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
+  UIView* hit = [super hitTest:p withEvent:e];
+  if (hit != self || !g_web_at) return hit;
+  CGPoint at = [self pixels:p];
+  UIView* page = (__bridge UIView*)g_web_at(static_cast<float>(at.x), static_cast<float>(at.y));
+  return page ? [page hitTest:[self convertPoint:p toView:page] withEvent:e] ?: hit : hit;
+}
 // The iOS back gesture (swipe from the left edge) is Android's BACK key.
 - (void)edgeSwipe:(UIScreenEdgePanGestureRecognizer*)g {
+  if (g.state == UIGestureRecognizerStateBegan) {  // (this view's own touches are cancelled by iOS)
+    for (WebTouches* w in g_web_touches) [w cancel];
+  }
   if (g.state == UIGestureRecognizerStateEnded && g_inject_key) {
     g_inject_key(0, 4 /* KEYCODE_BACK */);
     g_inject_key(1, 4);
@@ -110,6 +134,76 @@ static void (*g_inject_key)(int action, int keycode);
   for (UITouch* t in touches) [self send:3 touch:t event:e];
 }
 @end
+
+@implementation WebTouches {
+  NSMutableSet<UITouch*>* _down;
+}
+- (void)tell:(int)action touches:(NSSet<UITouch*>*)touches event:(UIEvent*)e {
+  if (!_down) _down = [NSMutableSet set];
+  if (g_touching_web) g_touching_web((__bridge void*)self.view);
+  for (UITouch* t in touches) {
+    if (action == 0) {
+      [_down addObject:t];
+    } else if (![_down containsObject:t]) {
+      continue;
+    }
+    [static_cast<AndroidWindowView*>(g_frame_view) send:action touch:t event:e];
+    if (action == 1 || action == 3) [_down removeObject:t];
+  }
+  if (g_touching_web) g_touching_web(nullptr);
+  if (_down.count == 0 && action != 0) self.state = UIGestureRecognizerStateFailed;  // it never is a gesture
+}
+- (void)cancel {
+  if (_down.count) [self tell:3 touches:[_down copy] event:nil];
+}
+- (void)reset {
+  [super reset];
+  [_down removeAllObjects];
+}
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e { [self tell:0 touches:touches event:e]; }
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e { [self tell:2 touches:touches event:e]; }
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e { [self tell:1 touches:touches event:e]; }
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e { [self tell:3 touches:touches event:e]; }
+- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer*)g { return NO; }
+- (BOOL)canBePreventedByGestureRecognizer:(UIGestureRecognizer*)g { return NO; }
+@end
+
+// (Called by the runtime, webview/wkwebview.mm.) A web page's view is seen now: below the frame,
+// which has a hole there, or over it.
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_web_view(void* view, void* web, bool below) {
+  UIView* page = (__bridge UIView*)view;
+  UIView* root = g_frame_view.superview;
+  g_metal_layer.opaque = NO;
+  if (below) {
+    [root insertSubview:page belowSubview:g_frame_view];
+  } else {
+    [root insertSubview:page aboveSubview:g_frame_view];
+  }
+  if (!g_web_touches) g_web_touches = [NSHashTable weakObjectsHashTable];
+  for (UIGestureRecognizer* g in page.gestureRecognizers) {
+    if ([g isKindOfClass:WebTouches.class]) return;
+  }
+  WebTouches* touches = [WebTouches new];
+  touches.cancelsTouchesInView = NO;
+  touches.delaysTouchesBegan = touches.delaysTouchesEnded = NO;
+  [page addGestureRecognizer:touches];
+  [g_web_touches addObject:touches];
+  [[(__bridge WKWebView*)web scrollView].panGestureRecognizer requireGestureRecognizerToFail:g_back];
+}
+
+// (Tests, "web x,y":) which view a touch at this point of the display is for.
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_test_hit(float x, float y) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    CGPoint p = CGPointMake(x * g_frame_view.bounds.size.width / g_screen_w, y * g_frame_view.bounds.size.height / g_screen_h);
+    UIView* hit = [g_frame_view.superview hitTest:[g_frame_view convertPoint:p toView:g_frame_view.superview] withEvent:nil];
+    bool page = false, both = false;
+    for (UIView* v = hit; v; v = v.superview) {
+      page |= [v isKindOfClass:WKWebView.class];
+      for (UIGestureRecognizer* g in v.gestureRecognizers) both |= [g isKindOfClass:WebTouches.class];
+    }
+    Log([NSString stringWithFormat:@"test: iOS gives it to %@%@", page ? @"the page" : @"Android", both ? @" and Android" : @""]);
+  });
+}
 
 static void FrameSink(const void* rgba, int w, int h, int stride, void*) {
   // Runs on the app's UI thread (an ART thread, no run loop): drain per frame.
@@ -503,6 +597,8 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
   g_inject_touch = reinterpret_cast<void (*)(int, float, float)>(dlsym(RTLD_DEFAULT, "andropkg_inject_touch"));
   g_inject_pointer = reinterpret_cast<void (*)(int, int, float, float)>(dlsym(RTLD_DEFAULT, "andropkg_inject_pointer"));
   g_inject_key = reinterpret_cast<void (*)(int, int)>(dlsym(RTLD_DEFAULT, "andropkg_inject_key"));
+  g_web_at = reinterpret_cast<void* (*)(float, float)>(dlsym(RTLD_DEFAULT, "andropkg_web_at"));
+  g_touching_web = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "andropkg_touching_web"));
 
   InstallSensors();
   InstallRotation();
@@ -669,7 +765,8 @@ static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
   UIScreenEdgePanGestureRecognizer* back =
       [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:g_frame_view action:@selector(edgeSwipe:)];
   back.edges = UIRectEdgeLeft;
-  [g_frame_view addGestureRecognizer:back];
+  [root addGestureRecognizer:back];  // (also over web pages)
+  g_back = back;
   AndropkgSetUpKeyboard(g_frame_view, ^(CGFloat height) { return height * g_screen_h / g_frame_view.bounds.size.height; }, vc);
   AndropkgFollowPointer(g_frame_view, ^(CGPoint p) { return [static_cast<AndroidWindowView*>(g_frame_view) pixels:p]; });
   g_frame_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;

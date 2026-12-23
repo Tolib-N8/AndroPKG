@@ -12,6 +12,7 @@
 #include "include/core/SkImage.h"
 #include "include/gpu/mtl/GrMtlTypes.h"
 #include "include/core/SkImageInfo.h"
+#include "include/core/SkPaint.h"
 #include "include/core/SkSurface.h"
 #include "include/gpu/GrBackendSurface.h"
 #include "include/gpu/GrDirectContext.h"
@@ -118,7 +119,11 @@ void EndFrame(uint32_t* readback) {
       s.frame = SkSurface::MakeFromCAMetalLayer(s.context.get(), (__bridge GrMTLHandle)s.layer,
                                                 kTopLeft_GrSurfaceOrigin, 1, kBGRA_8888_SkColorType,
                                                 SkColorSpace::MakeSRGB(), nullptr, &s.drawable);
-      if (s.frame) s.frame->getCanvas()->drawImage(image, 0, 0);
+      if (s.frame) {
+        SkPaint copy;
+        copy.setBlendMode(SkBlendMode::kSrc);  // (over web pages it is translucent, and the drawable has an old frame)
+        s.frame->getCanvas()->drawImage(image, 0, 0, SkSamplingOptions(), &copy);
+      }
     }
   }
   if (!s.frame) return;

@@ -106,7 +106,7 @@ public final class Hidden {
         }
     }
 
-    static void setField(Object target, String name, Object value) {
+    public static void setField(Object target, String name, Object value) {
         try {
             field(target.getClass(), name).set(target, value);
         } catch (IllegalAccessException e) {

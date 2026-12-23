@@ -4,6 +4,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.content.res.TypedArray;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Picture;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Bundle;
@@ -14,6 +20,7 @@ import android.os.Message;
 import android.security.NetworkSecurityPolicy;
 import android.util.Base64;
 import android.util.Log;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewTreeObserver;
 import android.webkit.ConsoleMessage;
@@ -62,8 +69,10 @@ public final class WkWebView implements InvocationHandler {
     private native long nativeCreate(boolean own, boolean mediaNeedsGesture);
     private native void nativeAdopt(long h);
     private static native void nativeDestroy(long h);
-    private static native void nativeSetFrame(long h, int x, int y, int w, int hgt, int cx, int cy, int cw, int ch,
-                                              boolean visible, int displayWidth);
+    private static native void nativePlace(long h, int place, int[] at, float alpha, long window, int[] covers);
+    private static native boolean nativeTouched(long h);
+    private static native void nativeUntouch(long h);
+    private static native int[] nativePicture(long h, int w, int hgt);
     private static native void nativeLoad(long h, String url, String method, String[] headers, byte[] body, int cacheMode);
     private static native void nativeLoadData(long h, byte[] data, String mime, String encoding, String base, boolean errorPage);
     private static native void nativeEvaluate(long h, String script, int callback);
@@ -128,7 +137,9 @@ public final class WkWebView implements InvocationHandler {
     private final Map<String, Object> interfaces = new LinkedHashMap<>();
     private final Map<Integer, ValueCallback<String>> evaluations = new HashMap<>();
     private int lastEvaluation;
-    private final int[] lastFrame = new int[10];
+    private final Placement placement;
+    private final PageTouches touches;
+    private boolean focusing;
     private final ViewTreeObserver.OnPreDrawListener preDraw = () -> {
         updateFrame();
         return true;
@@ -139,6 +150,8 @@ public final class WkWebView implements InvocationHandler {
     WkWebView(WebView view, Object access) {
         this.view = view;
         this.access = access;
+        placement = new Placement(view);
+        touches = new PageTouches(this, view);
         settings = new Settings(view.getContext().getApplicationInfo().targetSdkVersion, this::settingsChanged);
         ClassLoader loader = WebView.class.getClassLoader();
         provider = proxy(loader, "android.webkit.WebViewProvider");
@@ -229,7 +242,10 @@ public final class WkWebView implements InvocationHandler {
             case "clearCache": nativeClear(1); return null;
             case "onPause": command(SUSPEND, 1); return null;
             case "onResume": command(SUSPEND, 0); return null;
-            case "getHitTestResult": return Hidden.newInstance(WebView.HitTestResult.class);
+            case "getHitTestResult": return touches.result();
+            case "requestFocusNodeHref": touches.tell((Message) a[0], false); return null;
+            case "requestImageRef": touches.tell((Message) a[0], true); return null;
+            case "capturePicture": return picture();
             case "getHttpAuthUsernamePassword": return WebViews.Passwords.get((String) a[0], (String) a[1]);
             case "setHttpAuthUsernamePassword": WebViews.Passwords.set((String) a[0], (String) a[1], (String) a[2], (String) a[3]); return null;
             case "insertVisualStateCallback":
@@ -246,7 +262,9 @@ public final class WkWebView implements InvocationHandler {
                         + JSONObject.quote(((android.webkit.WebMessage) a[0]).getData()) + "}))", null);
                 return null;
             case "destroy": destroy(); return null;
-            case "requestFocus": command(FOCUS, 0); return superOrDefault(m, a);
+            case "requestFocus":
+                if (!focusing) command(FOCUS, 0);
+                return superOrDefault(m, a);
             // ViewDelegate
             case "onMeasure": measure((int) a[0], (int) a[1]); return null;
             case "onAttachedToWindow":
@@ -268,12 +286,21 @@ public final class WkWebView implements InvocationHandler {
                 updateFrame();
                 return superOrDefault(m, a);
             case "onConfigurationChanged": applySettings(); return superOrDefault(m, a);
-            case "onVisibilityChanged": case "onWindowVisibilityChanged": case "onSizeChanged": case "onDraw":
+            case "onVisibilityChanged": case "onWindowVisibilityChanged": case "onSizeChanged":
                 updateFrame();
                 return superOrDefault(m, a);
+            case "onDraw": draw((Canvas) a[0]); return null;
+            case "onTouchEvent": {
+                MotionEvent e = (MotionEvent) a[0];
+                return touches.event(e, e.getActionMasked() != MotionEvent.ACTION_CANCEL && handle != 0 && nativeTouched(handle));
+            }
+            case "setLayerType":  // (often asked for: the page has no use for a layer, and none lets it be seen)
+                Hidden.setField(view, "mLayerType", View.LAYER_TYPE_NONE);
+                return null;
             case "setBackgroundColor":
                 background = (int) a[0];
-                if (handle != 0) nativeSetBackground(handle, background);
+                updateFrame();
+                view.invalidate();
                 return null;
             // ScrollDelegate
             case "computeVerticalScrollRange": return Math.max(Math.round(pageHeight * density()), view.getHeight());
@@ -335,9 +362,9 @@ public final class WkWebView implements InvocationHandler {
 
     private void made() {
         setScripts();
-        nativeSetBackground(handle, background);
-        Arrays.fill(lastFrame, -1);
+        placement.place = -1;
         updateFrame();
+        view.invalidate();
     }
 
     private void applySettings() {
@@ -396,26 +423,62 @@ public final class WkWebView implements InvocationHandler {
     }
 
     private void updateFrame() {
-        if (handle == 0) return;
-        boolean visible = view.isAttachedToWindow() && view.isShown()
-                && view.getWindowVisibility() == View.VISIBLE && view.getWidth() > 0 && view.getHeight() > 0;
-        int[] screen = new int[2], window = new int[2];
-        view.getLocationOnScreen(screen);
-        view.getLocationInWindow(window);
-        Rect clip = new Rect();
-        if (!view.getGlobalVisibleRect(clip)) visible = false;
-        clip.offset(screen[0] - window[0], screen[1] - window[1]);  // (window -> screen)
-        int[] f = {screen[0], screen[1], view.getWidth(), view.getHeight(), clip.left, clip.top, clip.width(),
-                   clip.height(), visible ? 1 : 0, view.getResources().getDisplayMetrics().widthPixels};
-        if (Arrays.equals(f, lastFrame)) return;
-        System.arraycopy(f, 0, lastFrame, 0, f.length);
-        nativeSetFrame(handle, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], visible, f[9]);
+        if (handle == 0 || !placement.update(background)) return;
+        nativeSetBackground(handle, placement.background);
+        nativePlace(handle, placement.place, placement.at, placement.alpha, placement.window, placement.covers);
     }
 
     private void hide() {
+        touches.end();
         if (handle == 0) return;
-        lastFrame[8] = 0;
-        nativeSetFrame(handle, 0, 0, 0, 0, 0, 0, 0, 0, false, 1);
+        placement.place = Placement.HIDDEN;
+        nativePlace(handle, Placement.HIDDEN, placement.at, 1, 0, placement.covers);
+    }
+
+    /** The window's picture gets a hole, which the page is seen through; others (the app's own) get the page's picture. */
+    private void draw(Canvas canvas) {
+        updateFrame();
+        if (handle == 0) return;
+        int x = view.getScrollX(), y = view.getScrollY();
+        if (canvas.getClass().getName().startsWith("android.view.Surface")) {
+            if (placement.place != Placement.BELOW) return;
+            Paint clear = new Paint();
+            clear.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
+            canvas.drawRect(x, y, x + view.getWidth(), y + view.getHeight(), clear);
+            return;
+        }
+        Object root = Hidden.call(view, "getViewRootImpl");
+        if (root != null && (boolean) Hidden.getField(root, "mIsDrawing")) return;  // a layer in the window
+        int w = view.getWidth(), h = view.getHeight();
+        int[] pixels = w > 0 && h > 0 ? nativePicture(handle, w, h) : null;
+        if (pixels != null) canvas.drawBitmap(Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888), x, y, null);
+    }
+
+    private Picture picture() {
+        Picture p = new Picture();
+        Canvas c = p.beginRecording(view.getWidth(), view.getHeight());
+        c.translate(-view.getScrollX(), -view.getScrollY());
+        draw(c);
+        p.endRecording();
+        return p;
+    }
+
+    /** A script about a point of the view. */
+    void script(String code, float x, float y, ValueCallback<String> callback) {
+        if (handle == 0 || view.getWidth() <= 0 || view.getHeight() <= 0) return;
+        evaluate(String.format(java.util.Locale.ROOT, code, x / view.getWidth(), y / view.getHeight()), callback);
+    }
+
+    void untouch() {
+        if (handle != 0) nativeUntouch(handle);
+    }
+
+    /** Touched, the view gets the focus; the page decides itself what in it does. */
+    void focus() {
+        if (view.isFocused() || !view.isFocusable()) return;
+        focusing = true;
+        view.requestFocus();
+        focusing = false;
     }
 
     /** As high as the page, unless the layout says how high (Chromium's AwLayoutSizer). */
@@ -859,6 +922,7 @@ public final class WkWebView implements InvocationHandler {
                 webX = x;
                 webY = y;
                 if (x == wasX && y == wasY) break;
+                touches.scrolled();
                 Hidden.call(access, "setScrollXRaw", x);
                 Hidden.call(access, "setScrollYRaw", y);
                 Hidden.call(access, "onScrollChanged", x, y, wasX, wasY);
