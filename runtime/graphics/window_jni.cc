@@ -82,7 +82,12 @@ void InjectText(const char* utf8);
 void InjectDeleteBackward();
 void InjectEnter();
 void SetImeListener(void (*listener)(int visible));
-void InjectKey(int action, int keycode);
+void InjectKey(int action, int keycode, int device = -1, int source = 0x101 /* SOURCE_KEYBOARD */, int meta = 0,
+               int scancode = 0);
+void InjectMouse(int action, float x, float y, int buttons, int meta, float dx, float dy);
+void InjectStylus(int action, float x, float y, float pressure, float tilt, float orientation);
+void InjectJoystick(int device, const int* axes, const float* values, int count);
+void InputDeviceChanged(const char* description);
 void SetHostVisible(bool visible);
 void SetDeviceRotation(int rotation);
 void HostTurned();
@@ -126,6 +131,35 @@ extern "C" __attribute__((visibility("default"))) void andropkg_phone_changed(co
 /// A key event for the focused window: action 0 down / 1 up, Android keycode (4 = BACK).
 extern "C" __attribute__((visibility("default"))) void andropkg_inject_key(int action, int keycode) {
   InjectKey(action, keycode);
+}
+
+/// A key of an input device (InputDevice id, SOURCE_*; KeyEvent.META_*). Held down, it repeats.
+extern "C" __attribute__((visibility("default"))) void andropkg_inject_device_key(int action, int keycode, int device,
+                                                                                 int source, int meta, int scancode) {
+  InjectKey(action, keycode, device, source, meta, scancode);
+}
+
+/// A mouse or trackpad. action: 0 pressed, 2 dragged, 1 released, 7 moved, 8 wheel (dx, dy: notches), 10 gone.
+extern "C" __attribute__((visibility("default"))) void andropkg_inject_mouse(int action, float x, float y, int buttons,
+                                                                            int meta, float dx, float dy) {
+  InjectMouse(action, x, y, buttons, meta, dx, dy);
+}
+
+/// A stylus: actions as andropkg_inject_touch's.
+extern "C" __attribute__((visibility("default"))) void andropkg_inject_stylus(int action, float x, float y, float pressure,
+                                                                             float tilt, float orientation) {
+  InjectStylus(action, x, y, pressure, tilt, orientation);
+}
+
+/// A game controller's axes (MotionEvent.AXIS_*), all of them.
+extern "C" __attribute__((visibility("default"))) void andropkg_inject_joystick(int device, const int* axes,
+                                                                               const float* values, int count) {
+  InjectJoystick(device, axes, values, count);
+}
+
+/// An input device is there ("id=10 kind=gamepad vendor=1118 product=736 name=...") or gone ("id=10").
+extern "C" __attribute__((visibility("default"))) void andropkg_input_device(const char* description) {
+  InputDeviceChanged(description);
 }
 
 /// Host keyboard -> the focused text editor of the focused window.
@@ -977,28 +1011,46 @@ jobject der_getLatestVsyncEventData(JNIEnv* env, jclass, jlong ptr) {
 
 struct {
   jclass motionEventClass;
-  jmethodID obtain;        // MotionEvent.obtain(long downTime, long eventTime, int action, float x, float y, int meta)
-  jmethodID setSource;
   jmethodID recycle;
   jmethodID dispatchInputEvent;  // InputEventReceiver.dispatchInputEvent(int seq, InputEvent)
   jclass keyEventClass;
-  jmethodID keyEventCtor;  // KeyEvent(long downTime, long eventTime, int action, int code, int repeat)
-  jmethodID keySetSource;
+  jmethodID keyEventCtor;  // KeyEvent(downTime, eventTime, action, code, repeat, meta, device, scancode, flags, source)
   jmethodID onFocusEvent;  // InputEventReceiver.onFocusEvent(boolean)
-  jmethodID offsetLocation;
-  jmethodID addBatch;      // MotionEvent.addBatch(long eventTime, float x, float y, float pressure, float size, int meta)
-  jmethodID obtainMulti;   // MotionEvent.obtain(down, time, action, count, PointerProperties[], PointerCoords[], ...)
-  jmethodID addBatchMulti; // MotionEvent.addBatch(long eventTime, PointerCoords[], int meta)
+  jmethodID offsetLocation, setActionButton;
+  jmethodID obtain;   // MotionEvent.obtain(down, time, action, count, PointerProperties[], PointerCoords[], ...)
+  jmethodID addBatch; // MotionEvent.addBatch(long eventTime, PointerCoords[], int meta)
   jclass propsClass, coordsClass;
-  jmethodID propsCtor, coordsCtor;
+  jmethodID propsCtor, coordsCtor, coordsSetAxis;
   jfieldID propsId, propsToolType, coordsX, coordsY, coordsPressure, coordsSize;
   jfieldID channelPtr;     // InputChannel.mPtr: the window id WindowManagerImpl assigned
 } gInput;
 
+// The input devices, as InputManagerImpl has them (game controllers from 10 on).
+constexpr int kVirtualKeyboard = -1, kTouchscreen = 2, kKeyboard = 3, kMouse = 4;
+// android.view.InputDevice.SOURCE_*
+constexpr int kSourceKeyboard = 0x101, kSourceTouchscreen = 0x1002, kSourceMouse = 0x2002, kSourceStylus = 0x4002,
+              kSourceJoystick = 0x1000010, kSourceClassPointer = 0x2;
+// android.view.KeyEvent.FLAG_*
+constexpr int kKeyFromSystem = 0x8, kKeyCanceled = 0x20, kKeyVirtual = 0x40, kKeyLongPress = 0x80, kKeyFallback = 0x400;
+
+extern "C" void andropkg_fix_pointer_dispatch(JNIEnv* env);  // (runtime/art/framework_fixes.cc)
+
 // Host input for the focused window, delivered on its Looper: a touch, or keyboard text.
 struct TouchEvent {
-  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink, kPhone } kind = kTouch;
+  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink, kPhone, kDevice } kind = kTouch;
   int keycode = 0;
+  int device = kTouchscreen, source = kSourceTouchscreen, meta = 0;
+  int repeat = 0, scancode = 0, flags = 0;  // keys
+  int64_t downMs = 0;
+  // Of a mouse, a stylus, a controller's sticks (kTouch with that source):
+  int tool = 1;  // MotionEvent.TOOL_TYPE_FINGER
+  int buttons = 0, actionButton = 0;
+  float pressure = 1;
+  int axisCount = 0;
+  struct {
+    int axis;
+    float value;
+  } axes[12] = {};
   int action = 0;
   float x = 0, y = 0;    // display coordinates
   float ox = 0, oy = 0;  // the target window's origin on the display
@@ -1028,7 +1080,7 @@ void ime_setKeyboardVisible(JNIEnv*, jclass, jboolean visible) {
 // dev.andropkg.system.HostApp: the host app's foreground/background state.
 struct {
   jclass clazz;
-  jmethodID setVisible, deviceTurned, openLink, phoneChanged;
+  jmethodID setVisible, deviceTurned, openLink, phoneChanged, inputDevice, fallbackKey;
 } gHostApp;
 
 jclass LoadServicesClass(JNIEnv* env, const char* name) {
@@ -1053,6 +1105,8 @@ bool InitHostApp(JNIEnv* env) {
   gHostApp.deviceTurned = env->GetStaticMethodID(c, "deviceTurned", "()V");
   gHostApp.phoneChanged = env->GetStaticMethodID(c, "phoneChanged", "(Ljava/lang/String;)V");
   gHostApp.openLink = env->GetStaticMethodID(c, "openLink", "()V");
+  gHostApp.inputDevice = env->GetStaticMethodID(c, "inputDevice", "(Ljava/lang/String;)V");
+  gHostApp.fallbackKey = env->GetStaticMethodID(c, "fallbackKey", "(III)J");
   gHostApp.clazz = static_cast<jclass>(env->NewGlobalRef(c));
   return true;
 }
@@ -1092,8 +1146,14 @@ class InputReceiver : public android::MessageHandler {
     queue_->getLooper()->sendMessage(this, android::Message(0));
   }
 
-  void handleMessage(const android::Message&) override {
+  void handleMessage(const android::Message& message) override {
     JNIEnv* env = android::AndroidRuntime::getJNIEnv();
+    if (message.what == kRepeat) {
+      held_.repeat++;
+      DispatchKey(env, held_);
+      queue_->getLooper()->sendMessageDelayed(50 * 1000000LL, this, android::Message(kRepeat));
+      return;
+    }
     for (;;) {
       TouchEvent e;
       {
@@ -1114,9 +1174,12 @@ class InputReceiver : public android::MessageHandler {
         queue_->raiseAndClearException(env, "HostApp.openLink");
         continue;
       }
-      if (e.kind == TouchEvent::kPhone) {
+      if (e.kind == TouchEvent::kPhone || e.kind == TouchEvent::kDevice) {
         jstring settings = env->NewStringUTF(e.text.c_str());
-        if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.phoneChanged, settings);
+        if (InitHostApp(env)) {
+          env->CallStaticVoidMethod(gHostApp.clazz, e.kind == TouchEvent::kPhone ? gHostApp.phoneChanged : gHostApp.inputDevice,
+                                    settings);
+        }
         queue_->raiseAndClearException(env, "HostApp.phoneChanged");
         env->DeleteLocalRef(settings);
         continue;
@@ -1127,6 +1190,7 @@ class InputReceiver : public android::MessageHandler {
         continue;
       }
       if (e.kind == TouchEvent::kFocus) {  // what InputDispatcher sends a newly focused window
+        if (e.action == 0) CancelKeys(env);
         jobject receiver = env->CallObjectMethod(receiver_, gVsync.referenceGet);
         if (receiver) {
           env->CallVoidMethod(receiver, gInput.onFocusEvent, static_cast<jboolean>(e.action != 0));
@@ -1135,19 +1199,8 @@ class InputReceiver : public android::MessageHandler {
         queue_->raiseAndClearException(env, "onFocusEvent");
         continue;
       }
-      if (e.kind == TouchEvent::kKey) {  // a hardware-style key (BACK from the host's gesture)
-        jlong now = systemTime(SYSTEM_TIME_MONOTONIC) / 1000000;
-        if (e.action == 0) key_down_time_ = now;
-        jobject ev = env->NewObject(gInput.keyEventClass, gInput.keyEventCtor, key_down_time_, now, e.action,
-                                    e.keycode, 0);
-        env->CallVoidMethod(ev, gInput.keySetSource, 0x101 /* InputDevice.SOURCE_KEYBOARD */);
-        jobject receiver = env->CallObjectMethod(receiver_, gVsync.referenceGet);
-        if (receiver) {
-          env->CallVoidMethod(receiver, gInput.dispatchInputEvent, ++seq_, ev);
-          env->DeleteLocalRef(receiver);
-        }
-        env->DeleteLocalRef(ev);
-        queue_->raiseAndClearException(env, "dispatchInputEvent(key)");
+      if (e.kind == TouchEvent::kKey) {  // of a keyboard or a controller; BACK from the host's gesture
+        Key(env, e);
         continue;
       }
       if (e.kind != TouchEvent::kTouch) {
@@ -1168,68 +1221,124 @@ class InputReceiver : public android::MessageHandler {
       // Queued moves are batched into one MotionEvent with history, as InputConsumer does.
       jlong when = (e.timeNs ? e.timeNs : systemTime(SYSTEM_TIME_MONOTONIC)) / 1000000;  // uptimeMillis
       if (e.action == 0 /* ACTION_DOWN */) down_time_ = when;
-      std::vector<TouchEvent> batch;
-      if (e.pointers > 1) {
-        DispatchMulti(env, e, when);
-        continue;
-      }
-      if (e.action == 2 /* ACTION_MOVE */) {
-        std::lock_guard<std::mutex> g(lock_);
-        while (!pending_.empty() && pending_.front().kind == TouchEvent::kTouch && pending_.front().action == 2 &&
-               pending_.front().pointers == 1) {
-          batch.push_back(pending_.front());
-          pending_.pop_front();
-        }
-      }
-      jobject ev = env->CallStaticObjectMethod(gInput.motionEventClass, gInput.obtain, down_time_, when, e.action,
-                                               e.x, e.y, 0);
-      for (const TouchEvent& b : batch) {
-        jlong t = std::max<jlong>(when, (b.timeNs ? b.timeNs : systemTime(SYSTEM_TIME_MONOTONIC)) / 1000000);
-        env->CallVoidMethod(ev, gInput.addBatch, t, b.x, b.y, 1.0f, 1.0f, 0);
-      }
-      env->CallVoidMethod(ev, gInput.setSource, 0x1002 /* InputDevice.SOURCE_TOUCHSCREEN */);
-      // Window coordinates; getRawX/Y stay display coordinates, as on a device.
-      if (e.ox != 0 || e.oy != 0) env->CallVoidMethod(ev, gInput.offsetLocation, -e.ox, -e.oy);
-      jobject receiver = env->CallObjectMethod(receiver_, gVsync.referenceGet);
-      if (receiver) {
-        env->CallVoidMethod(receiver, gInput.dispatchInputEvent, ++seq_, ev);
-        env->DeleteLocalRef(receiver);
-      }
-      env->DeleteLocalRef(ev);
-      queue_->raiseAndClearException(env, "dispatchInputEvent");
-      if (e.action == 1 /* ACTION_UP */ && InitIme(env)) {
-        // After the view tree handled the tap (focus may have moved to a text editor).
-        env->CallStaticVoidMethod(gIme.clazz, gIme.onTouchUp);
-        queue_->raiseAndClearException(env, "HostIme.onTouchUp");
-      }
+      DispatchPointers(env, e, when);
+      if (e.action == 1 /* ACTION_UP */) TouchOver(env);
     }
   }
 
-  // A MotionEvent with every finger; queued moves of the same fingers become its history.
+  // After the view tree handled the tap (focus may have moved to a text editor).
+  void TouchOver(JNIEnv* env) {
+    if (!InitIme(env)) return;
+    env->CallStaticVoidMethod(gIme.clazz, gIme.onTouchUp);
+    queue_->raiseAndClearException(env, "HostIme.onTouchUp");
+  }
+
+  // Keys as InputDispatcher sends them: one held down repeats; a window that loses the focus
+  // gets its keys up, cancelled; one that no view wanted becomes its fallback (Generic.kcm), so
+  // that a controller's A presses the focused button and its B goes back.
+  void Key(JNIEnv* env, TouchEvent e) {
+    std::pair<int, int> key{e.device, e.keycode};
+    if (e.action == 0) {
+      e.downMs = systemTime(SYSTEM_TIME_MONOTONIC) / 1000000;
+      down_[key] = e;
+    } else {
+      auto it = down_.find(key);
+      if (it != down_.end()) {
+        e.downMs = it->second.downMs;
+        down_.erase(it);
+      } else if (e.device != kVirtualKeyboard) {
+        return;  // it went down in another window
+      }
+    }
+    queue_->getLooper()->removeMessages(this, kRepeat);
+    DispatchKey(env, e);
+    bool modifier = (e.keycode >= 57 && e.keycode <= 60) || (e.keycode >= 113 && e.keycode <= 119);  // ALT_LEFT.., CTRL_LEFT..
+    if (e.action == 0 && e.device != kVirtualKeyboard && !modifier && down_.count(key)) {
+      held_ = e;
+      queue_->getLooper()->sendMessageDelayed(500 * 1000000LL, this, android::Message(kRepeat));
+    }
+    if (e.device == kKeyboard && e.action == 1) TouchOver(env);  // (Tab may have gone to a text field)
+  }
+
+  void CancelKeys(JNIEnv* env) {
+    queue_->getLooper()->removeMessages(this, kRepeat);
+    for (auto keys = std::move(down_); auto& [key, e] : keys) {
+      e.action = 1;
+      e.flags |= kKeyCanceled;
+      DispatchKey(env, e);
+    }
+    down_.clear();
+  }
+
+  void DispatchKey(JNIEnv* env, const TouchEvent& e) {
+    jlong now = systemTime(SYSTEM_TIME_MONOTONIC) / 1000000;
+    int flags = e.flags | kKeyFromSystem | (e.device == kVirtualKeyboard ? kKeyVirtual : 0) |
+                (e.action == 0 && e.repeat == 1 ? kKeyLongPress : 0);
+    jobject ev = env->NewObject(gInput.keyEventClass, gInput.keyEventCtor, static_cast<jlong>(e.downMs), now, e.action,
+                                e.keycode, e.repeat, e.meta, e.device, e.scancode, flags, e.source);
+    jobject receiver = env->CallObjectMethod(receiver_, gVsync.referenceGet);
+    if (receiver) {
+      int seq = ++seq_;
+      if (!(e.flags & kKeyFallback)) unfinished_[seq] = e;
+      env->CallVoidMethod(receiver, gInput.dispatchInputEvent, seq, ev);
+      env->DeleteLocalRef(receiver);
+    }
+    env->DeleteLocalRef(ev);
+    queue_->raiseAndClearException(env, "dispatchInputEvent(key)");
+  }
+
+  // InputEventReceiver.finishInputEvent (what PhoneWindowManager.dispatchUnhandledKey does then).
+  void Finished(JNIEnv* env, int seq, bool handled) {
+    auto it = unfinished_.find(seq);
+    if (it == unfinished_.end()) return;
+    TouchEvent e = it->second;
+    unfinished_.erase(it);
+    std::pair<int, int> key{e.device, e.keycode};
+    if (e.action == 0 && e.repeat == 0) {
+      fallback_.erase(key);
+      if (handled || env->ExceptionCheck() || !InitHostApp(env)) return;
+      jlong f = env->CallStaticLongMethod(gHostApp.clazz, gHostApp.fallbackKey, e.device, e.keycode, e.meta);
+      queue_->raiseAndClearException(env, "HostApp.fallbackKey");
+      if (f == 0) return;
+      fallback_[key] = f;
+    }
+    auto f = fallback_.find(key);
+    if (f == fallback_.end()) return;
+    e.keycode = static_cast<int>(f->second);
+    e.meta = static_cast<int>(f->second >> 32);
+    e.flags |= kKeyFallback | (handled ? kKeyCanceled : 0);
+    if (e.action == 1) fallback_.erase(f);
+    DispatchKey(env, e);
+  }
+
+  // A MotionEvent with every finger (mostly one); queued moves of the same fingers become its history.
   jobjectArray Coords(JNIEnv* env, const TouchEvent& e) {
     jobjectArray a = env->NewObjectArray(e.pointers, gInput.coordsClass, nullptr);
     for (int i = 0; i < e.pointers; i++) {
       jobject c = env->NewObject(gInput.coordsClass, gInput.coordsCtor);
       env->SetFloatField(c, gInput.coordsX, e.px[i]);
       env->SetFloatField(c, gInput.coordsY, e.py[i]);
-      env->SetFloatField(c, gInput.coordsPressure, 1.0f);
+      env->SetFloatField(c, gInput.coordsPressure, e.pressure);
       env->SetFloatField(c, gInput.coordsSize, 1.0f);
+      for (int k = 0; k < e.axisCount; k++) env->CallVoidMethod(c, gInput.coordsSetAxis, e.axes[k].axis, e.axes[k].value);
       env->SetObjectArrayElement(a, i, c);
       env->DeleteLocalRef(c);
     }
     return a;
   }
   static bool SameFingers(const TouchEvent& a, const TouchEvent& b) {
-    if (a.pointers != b.pointers) return false;
+    if (a.pointers != b.pointers || a.action != b.action || a.device != b.device || a.source != b.source ||
+        a.buttons != b.buttons) {
+      return false;
+    }
     for (int i = 0; i < a.pointers; i++) if (a.ids[i] != b.ids[i]) return false;
     return true;
   }
-  void DispatchMulti(JNIEnv* env, const TouchEvent& e, jlong when) {
+  void DispatchPointers(JNIEnv* env, const TouchEvent& e, jlong when) {
     std::vector<TouchEvent> batch;
-    if (e.action == 2) {
+    if (e.action == 2 || e.action == 7 /* ACTION_HOVER_MOVE */) {
       std::lock_guard<std::mutex> g(lock_);
-      while (!pending_.empty() && pending_.front().kind == TouchEvent::kTouch && pending_.front().action == 2 &&
-             SameFingers(pending_.front(), e)) {
+      while (!pending_.empty() && pending_.front().kind == TouchEvent::kTouch && SameFingers(pending_.front(), e)) {
         batch.push_back(pending_.front());
         pending_.pop_front();
       }
@@ -1238,24 +1347,30 @@ class InputReceiver : public android::MessageHandler {
     for (int i = 0; i < e.pointers; i++) {
       jobject p = env->NewObject(gInput.propsClass, gInput.propsCtor);
       env->SetIntField(p, gInput.propsId, e.ids[i]);
-      env->SetIntField(p, gInput.propsToolType, 1 /* TOOL_TYPE_FINGER */);
+      env->SetIntField(p, gInput.propsToolType, e.tool);
       env->SetObjectArrayElement(props, i, p);
       env->DeleteLocalRef(p);
     }
     jobjectArray coords = Coords(env, e);
-    jobject ev = env->CallStaticObjectMethod(gInput.motionEventClass, gInput.obtainMulti, down_time_, when, e.action,
-                                             e.pointers, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
-                                             0x1002 /* SOURCE_TOUCHSCREEN */, 0);
+    bool down = (e.source & kSourceClassPointer) && e.action != 7 && e.action != 8 && e.action != 9 && e.action != 10;
+    jobject ev = env->CallStaticObjectMethod(gInput.motionEventClass, gInput.obtain, down ? down_time_ : when, when,
+                                             e.action, e.pointers, props, coords, e.meta, e.buttons, 1.0f, 1.0f, e.device, 0,
+                                             e.source, 0);
     env->DeleteLocalRef(props);
     env->DeleteLocalRef(coords);
     if (!ev) {
       queue_->raiseAndClearException(env, "MotionEvent.obtain");
       return;
     }
+    if (e.actionButton) env->CallVoidMethod(ev, gInput.setActionButton, e.actionButton);
+    if (e.source == kSourceMouse) {
+      static const bool corrected = (andropkg_fix_pointer_dispatch(env), true);
+      (void)corrected;
+    }
     for (const TouchEvent& b : batch) {
       jobjectArray bc = Coords(env, b);
       jlong t = std::max<jlong>(when, (b.timeNs ? b.timeNs : systemTime(SYSTEM_TIME_MONOTONIC)) / 1000000);
-      env->CallVoidMethod(ev, gInput.addBatchMulti, t, bc, 0);
+      env->CallVoidMethod(ev, gInput.addBatch, t, bc, 0);
       env->DeleteLocalRef(bc);
     }
     if (e.ox != 0 || e.oy != 0) env->CallVoidMethod(ev, gInput.offsetLocation, -e.ox, -e.oy);
@@ -1265,7 +1380,7 @@ class InputReceiver : public android::MessageHandler {
       env->DeleteLocalRef(receiver);
     }
     env->DeleteLocalRef(ev);
-    queue_->raiseAndClearException(env, "dispatchInputEvent(multi)");
+    queue_->raiseAndClearException(env, "dispatchInputEvent");
   }
 
  private:
@@ -1273,9 +1388,15 @@ class InputReceiver : public android::MessageHandler {
   android::sp<android::MessageQueue> queue_;
   std::mutex lock_;
   std::deque<TouchEvent> pending_;
+  static constexpr int kRepeat = 1;  // (a Message's `what`)
   jlong down_time_ = 0;
-  jlong key_down_time_ = 0;
   jint seq_ = 0;
+  // Keys, by (device, key code): down; the one that repeats; dispatched and not finished, by
+  // sequence number; those that act as another key (its code, and its meta state << 32).
+  std::map<std::pair<int, int>, TouchEvent> down_;
+  TouchEvent held_;
+  std::map<int, TouchEvent> unfinished_;
+  std::map<std::pair<int, int>, jlong> fallback_;
 };
 
 // ---- windows: frames, z-order, focus, touch routing, composition --------------------------
@@ -1731,12 +1852,15 @@ void ier_dispose(JNIEnv*, jclass, jlong ptr) {
   UpdateFocusLocked();
 }
 
-void InjectTouch(int action, float x, float y) {
-  TouchEvent e;
+void ier_finishInputEvent(JNIEnv* env, jclass, jlong ptr, jint seq, jboolean handled) {
+  reinterpret_cast<InputReceiver*>(ptr)->Finished(env, seq, handled);
+}
+
+// A touch by one finger, a mouse or a stylus.
+void InjectTouch(TouchEvent e) {
+  int action = e.action;
+  float x = e.px[0] = e.x, y = e.py[0] = e.y;
   e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
-  e.action = action;
-  e.x = x;
-  e.y = y;
   std::lock_guard<std::mutex> g(gWmLock);
   if (action == 0 /* DOWN */) {
     gTouchTarget = -1;
@@ -1771,6 +1895,116 @@ void InjectTouch(int action, float x, float y) {
   if (debug) ALOGI("input: touch %d at %.0f,%.0f -> window %d%s", action, x, y, gTouchTarget, r ? "" : " (dropped)");
   if (r) r->Post(e);
   if (action == 1 || action == 3) gTouchTarget = -1;
+}
+
+void InjectTouch(int action, float x, float y) {
+  TouchEvent e;
+  e.action = action;
+  e.x = x;
+  e.y = y;
+  InjectTouch(e);
+}
+
+// ---- mouse or trackpad ----
+
+int gHoverTarget = -1;   // the window under the pointer (while no button is down)
+int gMouseButtons = 0;   // MotionEvent.BUTTON_*, as last sent
+
+// The pointer moves over the windows (7), its wheel turns (8), it is gone (10).
+void HoverLocked(TouchEvent e) {
+  int target = -1;
+  if (e.action != 10) {
+    for (HostWindow* w : VisibleTopDownLocked()) {
+      if (!w->receiver || (w->flags & kFlagNotTouchable)) continue;
+      bool inside = e.x >= w->fx && e.x < w->fx + w->fw && e.y >= w->fy && e.y < w->fy + w->fh;
+      if (inside || !(w->flags & (kFlagNotTouchModal | kFlagNotFocusable))) {
+        target = w->id;
+        break;
+      }
+    }
+  }
+  auto send = [&](int id, int action) {
+    auto it = gWindows.find(id);
+    if (it == gWindows.end() || !it->second.receiver) return;
+    TouchEvent h = e;
+    h.action = action;
+    if (action != 8) h.axisCount = 0;
+    h.ox = static_cast<float>(it->second.fx);
+    h.oy = static_cast<float>(it->second.fy);
+    it->second.receiver->Post(h);
+  };
+  if (target != gHoverTarget) {
+    send(gHoverTarget, 10 /* ACTION_HOVER_EXIT */);
+    send(target, 9 /* ACTION_HOVER_ENTER */);
+    gHoverTarget = target;
+  }
+  if (e.action != 10) send(target, e.action);
+}
+
+// action: 0 pressed, 2 dragged (or another button), 1 released, 7 moved, 8 wheel (dx, dy: notches), 10 gone.
+void InjectMouse(int action, float x, float y, int buttons, int meta, float dx, float dy) {
+  TouchEvent e;
+  e.device = kMouse;
+  e.source = kSourceMouse;
+  e.tool = 3;  // MotionEvent.TOOL_TYPE_MOUSE
+  e.meta = meta;
+  e.x = e.px[0] = x;
+  e.y = e.py[0] = y;
+  if (action >= 7) {
+    e.action = action;
+    e.pressure = 0;
+    e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
+    if (action == 8) {
+      e.axisCount = 2;
+      e.axes[0] = {10 /* AXIS_HSCROLL */, dx};
+      e.axes[1] = {9 /* AXIS_VSCROLL */, dy};
+    }
+    std::lock_guard<std::mutex> g(gWmLock);
+    HoverLocked(e);
+    return;
+  }
+  auto send = [&](int a, int state, int button = 0) {
+    TouchEvent s = e;
+    s.action = a;
+    s.buttons = state;
+    s.actionButton = button;
+    InjectTouch(s);
+  };
+  int before = gMouseButtons;
+  gMouseButtons = action == 1 || action == 3 ? 0 : std::max(buttons, 1);
+  if (action == 0) {
+    {
+      std::lock_guard<std::mutex> g(gWmLock);
+      TouchEvent h = e;
+      h.action = 10;
+      HoverLocked(h);
+    }
+    before = 0;
+    send(0, gMouseButtons);
+  }
+  int state = before;
+  for (int b = 1; b <= 0x10; b <<= 1) {
+    if ((before ^ gMouseButtons) & b) {
+      state ^= b;
+      send(state & b ? 11 /* ACTION_BUTTON_PRESS */ : 12 /* ACTION_BUTTON_RELEASE */, state, b);
+    }
+  }
+  if (action != 0) send(action, gMouseButtons);
+}
+
+// An Apple Pencil: pressure 0..1, tilt from upright, direction (radians, 0 is up).
+void InjectStylus(int action, float x, float y, float pressure, float tilt, float orientation) {
+  TouchEvent e;
+  e.action = action;
+  e.source = kSourceStylus | kSourceTouchscreen;
+  e.tool = 2;  // MotionEvent.TOOL_TYPE_STYLUS
+  e.x = x;
+  e.y = y;
+  e.pressure = pressure;
+  e.axisCount = 2;
+  e.axes[0] = {25 /* AXIS_TILT */, tilt};
+  e.axes[1] = {8 /* AXIS_ORIENTATION */, orientation};
+  InjectTouch(e);
 }
 
 // Fingers down now (multi-touch), by id, in the order they went down. Under gWmLock.
@@ -1819,8 +2053,13 @@ void InjectPointer(int action, int id, float x, float y) {
     }
     if (action == 1 || action == 3) gFingers.clear();
   }
-  // The remaining finger after others lifted keeps its own coordinates: single-pointer events.
-  InjectTouch(action, x, y);
+  // The remaining finger after others lifted keeps its own coordinates and id: single-pointer events.
+  TouchEvent e;
+  e.action = action;
+  e.x = x;
+  e.y = y;
+  e.ids[0] = id;
+  InjectTouch(e);
 }
 
 void PostToFocused(const TouchEvent& e) {
@@ -1835,11 +2074,32 @@ void InjectKeyboard(TouchEvent::Kind kind, const char* text) {
   PostToFocused(e);
 }
 
-void InjectKey(int action, int keycode) {
+void InjectKey(int action, int keycode, int device, int source, int meta, int scancode) {
   TouchEvent e;
   e.kind = TouchEvent::kKey;
   e.action = action;
   e.keycode = keycode;
+  e.device = device;
+  e.source = source;
+  e.meta = meta;
+  e.scancode = scancode;
+  PostToFocused(e);
+}
+
+// A controller's sticks, triggers and D-pad, all at once (MotionEvent.AXIS_*).
+void InjectJoystick(int device, const int* axes, const float* values, int count) {
+  TouchEvent e;
+  e.device = device;
+  e.source = kSourceJoystick;
+  e.action = 2;
+  e.tool = 0;
+  e.pressure = 0;
+  e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
+  for (int i = 0; i < count && e.axisCount < 12; i++) {
+    if (axes[i] == 0) e.px[0] = values[i];
+    else if (axes[i] == 1) e.py[0] = values[i];
+    else e.axes[e.axisCount++] = {axes[i], values[i]};
+  }
   PostToFocused(e);
 }
 
@@ -1877,6 +2137,14 @@ void PhoneChanged(const char* settings) {
   PostHostEvent(e);
 }
 
+// "id=10 kind=gamepad ... name=Xbox Wireless Controller"; "id=10": it is gone.
+void InputDeviceChanged(const char* description) {
+  TouchEvent e;
+  e.kind = TouchEvent::kDevice;
+  e.text = description;
+  PostHostEvent(e);
+}
+
 void SetDeviceRotation(int rotation) {
   if (gDeviceRotation.exchange(rotation) == rotation) return;
   TouchEvent e;
@@ -1898,6 +2166,9 @@ void SetImeListener(void (*listener)(int visible)) { gImeListener = listener; }
 //     wait MS | tap X,Y | swipe X1,Y1,X2,Y2 | type TEXT | del | enter | key CODE | back |
 //     accel X,Y,Z | shake (accelerometer samples) | mediacmd play|pause|toggle|next|previous|seek MS |
 //     pinch CX,CY,D0,D1 (two fingers from D0 to D1 pixels apart) |
+//     hwkey CODE[,META[,MS]] (a keyboard's key, held for MS) | mouse ACTION,X,Y[,BUTTONS[,DX,DY]] |
+//     click X,Y[,BUTTON] | stylus ACTION,X,Y,PRESSURE | device DESCRIPTION (andropkg_input_device) |
+//     pad CODE[,MS] | stick AXIS=VALUE ... (the controller with id 10) |
 //     notify KEY|last open|dismiss|N [answer] (what the user does with a notification) |
 //     link URL (another iOS app opens it) | phone NAME=VALUE ... (andropkg_phone_changed) |
 //     bg | fg | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
@@ -1984,6 +2255,36 @@ void RunTestScript(std::string script) {
       InjectKey(0, code);
       usleep(50 * 1000);
       InjectKey(1, code);
+    } else if (op == "hwkey" || op == "pad") {
+      int code = 0, meta = 0, ms = 50;
+      if (op == "hwkey") sscanf(arg.c_str(), "%d,%i,%d", &code, &meta, &ms);
+      else sscanf(arg.c_str(), "%d,%d", &code, &ms);
+      int device = op == "pad" ? 10 : kKeyboard, source = op == "pad" ? 0x501 /* GAMEPAD | KEYBOARD */ : kSourceKeyboard;
+      InjectKey(0, code, device, source, meta);
+      usleep(static_cast<useconds_t>(ms) * 1000);
+      InjectKey(1, code, device, source, meta);
+    } else if (op == "stick") {
+      int axes[12];
+      float values[12];
+      int n = 0, used = 0;
+      for (const char* s = arg.c_str(); n < 12 && sscanf(s, "%d=%f%n", &axes[n], &values[n], &used) == 2; n++) s += used;
+      InjectJoystick(10, axes, values, n);
+    } else if (op == "mouse") {
+      int action = 0, buttons = 0;
+      sscanf(arg.c_str(), "%d,%f,%f,%d,%f,%f", &action, &x, &y, &buttons, &x2, &y2);
+      InjectMouse(action, x, y, buttons, 0, x2, y2);
+    } else if (op == "click") {
+      int button = 1;
+      sscanf(arg.c_str(), "%f,%f,%d", &x, &y, &button);
+      InjectMouse(0, x, y, button, 0, 0, 0);
+      usleep(80 * 1000);
+      InjectMouse(1, x, y, 0, 0, 0, 0);
+    } else if (op == "stylus") {
+      int action = 0;
+      sscanf(arg.c_str(), "%d,%f,%f,%f", &action, &x, &y, &x2);
+      InjectStylus(action, x, y, x2, 0.5f, 0.25f);
+    } else if (op == "device") {
+      InputDeviceChanged(arg.c_str());
     } else if (op == "accel" && sscanf(arg.c_str(), "%f,%f,%f", &x, &y, &x2) == 3) {
       PushAccel(x, y, x2, 400, false);
     } else if (op == "mediacmd") {
@@ -2888,21 +3189,17 @@ int register_andropkg_window(JNIEnv* env) {
 
   jclass me = env->FindClass("android/view/MotionEvent");
   gInput.motionEventClass = static_cast<jclass>(env->NewGlobalRef(me));
-  gInput.obtain = env->GetStaticMethodID(me, "obtain", "(JJIFFI)Landroid/view/MotionEvent;");
-  gInput.setSource = env->GetMethodID(me, "setSource", "(I)V");
-  gInput.recycle = env->GetMethodID(me, "recycle", "()V");
+  gInput.setActionButton = env->GetMethodID(me, "setActionButton", "(I)V");
   jclass ke = env->FindClass("android/view/KeyEvent");
   gInput.keyEventClass = static_cast<jclass>(env->NewGlobalRef(ke));
-  gInput.keyEventCtor = env->GetMethodID(ke, "<init>", "(JJIII)V");
-  gInput.keySetSource = env->GetMethodID(ke, "setSource", "(I)V");
+  gInput.keyEventCtor = env->GetMethodID(ke, "<init>", "(JJIIIIIIII)V");
   jclass ier = env->FindClass("android/view/InputEventReceiver");
   gInput.dispatchInputEvent = env->GetMethodID(ier, "dispatchInputEvent", "(ILandroid/view/InputEvent;)V");
   gInput.onFocusEvent = env->GetMethodID(ier, "onFocusEvent", "(Z)V");
   gInput.offsetLocation = env->GetMethodID(me, "offsetLocation", "(FF)V");
-  gInput.addBatch = env->GetMethodID(me, "addBatch", "(JFFFFI)V");
-  gInput.obtainMulti = env->GetStaticMethodID(me, "obtain",
+  gInput.obtain = env->GetStaticMethodID(me, "obtain",
       "(JJII[Landroid/view/MotionEvent$PointerProperties;[Landroid/view/MotionEvent$PointerCoords;IIFFIIII)Landroid/view/MotionEvent;");
-  gInput.addBatchMulti = env->GetMethodID(me, "addBatch", "(J[Landroid/view/MotionEvent$PointerCoords;I)V");
+  gInput.addBatch = env->GetMethodID(me, "addBatch", "(J[Landroid/view/MotionEvent$PointerCoords;I)V");
   jclass pp = env->FindClass("android/view/MotionEvent$PointerProperties");
   gInput.propsClass = static_cast<jclass>(env->NewGlobalRef(pp));
   gInput.propsCtor = env->GetMethodID(pp, "<init>", "()V");
@@ -2911,6 +3208,7 @@ int register_andropkg_window(JNIEnv* env) {
   jclass pc = env->FindClass("android/view/MotionEvent$PointerCoords");
   gInput.coordsClass = static_cast<jclass>(env->NewGlobalRef(pc));
   gInput.coordsCtor = env->GetMethodID(pc, "<init>", "()V");
+  gInput.coordsSetAxis = env->GetMethodID(pc, "setAxisValue", "(IF)V");
   gInput.coordsX = env->GetFieldID(pc, "x", "F");
   gInput.coordsY = env->GetFieldID(pc, "y", "F");
   gInput.coordsPressure = env->GetFieldID(pc, "pressure", "F");
@@ -2924,6 +3222,7 @@ int register_andropkg_window(JNIEnv* env) {
       M("nativeInit", "(Ljava/lang/ref/WeakReference;Landroid/view/InputChannel;Landroid/os/MessageQueue;)J",
         ier_init),
       M("nativeDispose", "(J)V", ier_dispose),
+      M("nativeFinishInputEvent", "(JIZ)V", ier_finishInputEvent),
   };
   REGISTER("android/view/InputEventReceiver", kInputEventReceiver);
   return 0;

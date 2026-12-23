@@ -95,6 +95,7 @@ TARGETS = [
          asm_port=["art/runtime/arch/arm64", "art/runtime/arch/quick_alloc_entrypoints.S",
                    "art/runtime/interpreter/cfi_asm_support.h"],
          andropkg_srcs=[f"{ANDROPKG}/runtime/art/native_stack_darwin.cc",
+                        f"{ANDROPKG}/runtime/art/framework_fixes.cc",
                         f"{ANDROPKG}/runtime/art/jni_invocation_inproc.cc"]),
     dict(name="libopenjdkjvm", bp="libopenjdkjvm", art=True),
 

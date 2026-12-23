@@ -42,6 +42,13 @@ final class WindowManagerImpl {
     public boolean isRotationFrozen() { return false; }
     public boolean isDisplayRotationFrozen(int displayId) { return false; }
 
+    /** Whether the screen was touched last: a key leaves touch mode, and the next window shows its focus. */
+    private static boolean touchMode = true;
+
+    public boolean isInTouchMode(int displayId) { return touchMode; }
+    public void setInTouchMode(boolean on, int displayId) { touchMode = on; }
+    public void setInTouchModeOnAllDisplays(boolean on) { touchMode = on; }
+
     // Rotation watchers (IRotationWatcher).
     private static final List<Object> watchers = new ArrayList<>();
     public int watchRotation(Object watcher, int displayId) {
@@ -239,9 +246,10 @@ final class WindowManagerImpl {
                 if (parent != null) outAttachedFrame.set(parent.frame); else outAttachedFrame.setEmpty();
             }
             if (outSizeCompatScale != null && outSizeCompatScale.length > 0) outSizeCompatScale[0] = 1f;
-            // ADD_OKAY, and the window is visible (the activity is in front) in touch mode.
+            // ADD_OKAY, and the window is visible (the activity is in front).
             Class<?> g = Hidden.cls("android.view.WindowManagerGlobal");
-            return (int) Hidden.getField(g, "ADD_FLAG_APP_VISIBLE") | (int) Hidden.getField(g, "ADD_FLAG_IN_TOUCH_MODE");
+            return (int) Hidden.getField(g, "ADD_FLAG_APP_VISIBLE")
+                    | (touchMode ? (int) Hidden.getField(g, "ADD_FLAG_IN_TOUCH_MODE") : 0);
         }
 
         public int addToDisplay(Object window, Object attrs, int viewVisibility, int displayId,

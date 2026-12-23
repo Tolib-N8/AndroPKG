@@ -19,6 +19,11 @@
 	<!-- "Save Image" in the share sheet. -->
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>To save a picture that the Android app shares.</string>
+	<!-- A mouse or trackpad is one (not a finger), and game controllers are of use. -->
+	<key>UIApplicationSupportsIndirectInputEvents</key>
+	<true/>
+	<key>GCSupportsControllerUserInteraction</key>
+	<true/>
 	<!-- Links to other apps (tg:, whatsapp:, ...): Android apps look whether one opens them, and
 	     iOS answers only for the schemes listed (at most 50). -->
 	<key>LSApplicationQueriesSchemes</key>

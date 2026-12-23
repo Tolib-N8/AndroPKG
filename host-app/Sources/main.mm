@@ -2,6 +2,7 @@
 // main(). Output goes to stdout (devicectl --console) and to the screen.
 #import <UserNotifications/UserNotifications.h>
 #import "Launcher.h"
+#import "InputDevices.h"
 #import "PhoneNetwork.h"
 #import <CoreMotion/CoreMotion.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -64,8 +65,12 @@ static void (*g_inject_key)(int action, int keycode);
 @implementation AndroidWindowView {
   NSMapTable<UITouch*, NSNumber*>* _fingers;  // each touch's pointer id while it is down
 }
-- (void)send:(int)action touch:(UITouch*)t {
-  if (self.hidden) return;
+// A point of the view on the Android display (g_screen_w x g_screen_h pixels, as turned), which it shows scaled.
+- (CGPoint)pixels:(CGPoint)p {
+  return CGPointMake(p.x * g_screen_w / self.bounds.size.width, p.y * g_screen_h / self.bounds.size.height);
+}
+- (void)send:(int)action touch:(UITouch*)t event:(UIEvent*)event {
+  if (self.hidden || AndropkgSendPointer(t, event, action, [self pixels:[t locationInView:self]])) return;
   if (!_fingers) _fingers = [NSMapTable weakToStrongObjectsMapTable];
   NSNumber* finger = [_fingers objectForKey:t];
   if (action == 0 && !finger) {  // the smallest id no other finger uses
@@ -78,11 +83,8 @@ static void (*g_inject_key)(int action, int keycode);
     [_fingers setObject:finger forKey:t];
   }
   if (!finger) return;
-  CGPoint p = [t locationInView:self];
-  // The view shows the Android display (g_screen_w x g_screen_h pixels, as turned) scaled to its bounds.
-  CGFloat sx = g_screen_w / self.bounds.size.width;
-  CGFloat sy = g_screen_h / self.bounds.size.height;
-  float x = static_cast<float>(p.x * sx), y = static_cast<float>(p.y * sy);
+  CGPoint p = [self pixels:[t locationInView:self]];
+  float x = static_cast<float>(p.x), y = static_cast<float>(p.y);
   if (g_inject_pointer) {
     g_inject_pointer(action, finger.intValue, x, y);
   } else if (g_inject_touch && finger.intValue == 0) {
@@ -118,16 +120,29 @@ static void (*g_inject_key)(int action, int keycode);
   return UITextAutocorrectionTypeNo;  // no marked/replaced text yet: plain key input
 }
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
-  for (UITouch* t in touches) [self send:0 touch:t];
+  for (UITouch* t in touches) [self send:0 touch:t event:e];
 }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
-  for (UITouch* t in touches) [self send:2 touch:t];
+  for (UITouch* t in touches) [self send:2 touch:t event:e];
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
-  for (UITouch* t in touches) [self send:1 touch:t];
+  for (UITouch* t in touches) [self send:1 touch:t event:e];
 }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
-  for (UITouch* t in touches) [self send:3 touch:t];
+  for (UITouch* t in touches) [self send:3 touch:t event:e];
+}
+// A hardware keyboard, while an Android text field has the focus: iOS makes text of the keys that write.
+- (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
+  presses = AndropkgSendPresses(presses, YES, YES);
+  if (presses.count) [super pressesBegan:presses withEvent:e];
+}
+- (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
+  presses = AndropkgSendPresses(presses, NO, YES);
+  if (presses.count) [super pressesEnded:presses withEvent:e];
+}
+- (void)pressesCancelled:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
+  presses = AndropkgSendPresses(presses, NO, YES);
+  if (presses.count) [super pressesCancelled:presses withEvent:e];
 }
 @end
 
@@ -186,6 +201,26 @@ static void ScreenTurned() {
 @interface AndroidViewController : UIViewController
 @end
 @implementation AndroidViewController
+// Gets the keys of a hardware keyboard while there is no text field for them.
+- (BOOL)canBecomeFirstResponder {
+  return YES;
+}
+- (void)viewDidAppear:(BOOL)animated {
+  [super viewDidAppear:animated];
+  if (!g_frame_view.isFirstResponder) [self becomeFirstResponder];
+}
+- (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
+  if (self.isFirstResponder) presses = AndropkgSendPresses(presses, YES, NO);
+  if (presses.count) [super pressesBegan:presses withEvent:e];
+}
+- (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
+  if (self.isFirstResponder) presses = AndropkgSendPresses(presses, NO, NO);
+  if (presses.count) [super pressesEnded:presses withEvent:e];
+}
+- (void)pressesCancelled:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
+  if (self.isFirstResponder) presses = AndropkgSendPresses(presses, NO, NO);
+  if (presses.count) [super pressesCancelled:presses withEvent:e];
+}
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
   return OrientationMask();
 }
@@ -271,11 +306,11 @@ static NSString* PhoneSettings() {
   // Text sizes as Android's: 1 is iOS's default, up to 2 with the accessibility sizes.
   CGFloat body = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledValueForValue:100
                                                               compatibleWithTraitCollection:t] / 100;
-  return [NSString stringWithFormat:@"locales=%@ zone=%@ hour24=%d night=%d font=%.2f bold=%d",
+  return [NSString stringWithFormat:@"locales=%@ zone=%@ hour24=%d night=%d font=%.2f bold=%d%@",
                                     [locales componentsJoinedByString:@","], NSTimeZone.systemTimeZone.name,
                                     [hours rangeOfString:@"a"].location == NSNotFound,
                                     t.userInterfaceStyle == UIUserInterfaceStyleDark, MIN(MAX(body, 0.85), 2.0),
-                                    t.legibilityWeight == UILegibilityWeightBold];
+                                    t.legibilityWeight == UILegibilityWeightBold, AndropkgInputSettings()];
 }
 
 static void PhoneChanged() {
@@ -512,7 +547,7 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
         if (visible) {
           [g_frame_view becomeFirstResponder];
         } else {
-          [g_frame_view resignFirstResponder];
+          [g_android_controller becomeFirstResponder];
         }
         Log(visible ? @"keyboard shown" : @"keyboard hidden");
       });
@@ -521,6 +556,7 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
 
   InstallSensors();
   InstallRotation();
+  dispatch_async(dispatch_get_main_queue(), ^{ AndropkgWatchInputDevices(^{ PhoneChanged(); }); });
 
   jclass cls = env->FindClass(main_class);
   jmethodID main = cls ? env->GetStaticMethodID(cls, "main", "([Ljava/lang/String;)V") : nullptr;
@@ -684,6 +720,7 @@ static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
       [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:g_frame_view action:@selector(edgeSwipe:)];
   back.edges = UIRectEdgeLeft;
   [g_frame_view addGestureRecognizer:back];
+  AndropkgFollowPointer(g_frame_view, ^(CGPoint p) { return [static_cast<AndroidWindowView*>(g_frame_view) pixels:p]; });
   g_frame_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   g_frame_view.contentMode = UIViewContentModeScaleToFill;
   g_frame_view.hidden = YES;

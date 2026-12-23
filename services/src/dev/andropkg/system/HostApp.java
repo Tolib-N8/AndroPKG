@@ -20,6 +20,12 @@ final class HostApp {
     /** The user has changed something on the phone. */
     static void phoneChanged(String settings) { HostSettings.changed(settings); }
 
+    /** A game controller has come or gone. */
+    static void inputDevice(String description) { InputManagerImpl.INSTANCE.changed(description); }
+
+    /** No view wanted this key: the one it stands in for (window_jni.cc). */
+    static long fallbackKey(int device, int keyCode, int meta) { return InputManagerImpl.fallback(device, keyCode, meta); }
+
     /** The device is held another way (WindowManagerImpl.nativeDeviceRotation). */
     static void deviceTurned() { AndroPkgSystem.stack.updateOrientation(); }
 

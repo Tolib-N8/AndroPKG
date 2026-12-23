@@ -31,7 +31,7 @@ final class HostSettings {
     /** Without a host: as a new Android phone. */
     private static LocaleList locales = LocaleList.forLanguageTags("en-US");
     private static String zone = "GMT";
-    private static boolean hour24 = true, night, bold;
+    private static boolean hour24 = true, night, bold, keyboard;
     private static float fontScale = 1;
 
     private static LocaleList appLocales = LocaleList.getEmptyLocaleList();
@@ -51,6 +51,11 @@ final class HostSettings {
                 case "night": night = v.equals("1"); break;
                 case "font": fontScale = Float.parseFloat(v); break;
                 case "bold": bold = v.equals("1"); break;
+                case "kbd":
+                    keyboard = v.equals("1");
+                    InputManagerImpl.INSTANCE.present(InputManagerImpl.KEYBOARD, keyboard);
+                    break;
+                case "mouse": InputManagerImpl.INSTANCE.present(InputManagerImpl.MOUSE, v.equals("1")); break;
                 case "net": ConnectivityManagerImpl.INSTANCE.changed(v); break;
                 default: Log.w(TAG, "unknown setting " + s);
             }
@@ -81,6 +86,9 @@ final class HostSettings {
                 | (dark ? Configuration.UI_MODE_NIGHT_YES : Configuration.UI_MODE_NIGHT_NO);
         c.fontScale = fontScale;
         c.fontWeightAdjustment = bold ? 300 : 0;  // (as Android's "Bold text")
+        c.keyboard = keyboard ? Configuration.KEYBOARD_QWERTY : Configuration.KEYBOARD_NOKEYS;
+        c.hardKeyboardHidden = keyboard ? Configuration.HARDKEYBOARDHIDDEN_NO : Configuration.HARDKEYBOARDHIDDEN_YES;
+        c.keyboardHidden = Configuration.KEYBOARDHIDDEN_NO;
     }
 
     /** The app's languages, then the phone's. */
@@ -111,11 +119,12 @@ final class HostSettings {
     static void changed(String settings) {
         LocaleList oldLocales = locales;
         String oldZone = zone;
-        boolean oldHours = hour24, oldNight = night, oldBold = bold;
+        boolean oldHours = hour24, oldNight = night, oldBold = bold, oldKeyboard = keyboard;
         float oldFont = fontScale;
         read(settings);
         boolean language = !locales.equals(oldLocales), time = !zone.equals(oldZone);
-        if (!language && !time && hour24 == oldHours && night == oldNight && bold == oldBold && fontScale == oldFont) return;
+        boolean look = night != oldNight || bold != oldBold || fontScale != oldFont || keyboard != oldKeyboard;
+        if (!language && !time && hour24 == oldHours && !look) return;
         Log.i(TAG, "phone settings: " + settings);
         properties();
         Broadcasts broadcasts = AndroPkgSystem.broadcasts();
@@ -130,7 +139,7 @@ final class HostSettings {
                     .putExtra("android.intent.extra.TIME_PREF_24_HOUR_FORMAT", hour24 ? 1 : 0), false, null);
         }
         if (fontScale != oldFont) ContentServiceImpl.INSTANCE.changed(Settings.System.getUriFor(Settings.System.FONT_SCALE));
-        if (language || night != oldNight || bold != oldBold || fontScale != oldFont) configurationChanged();
+        if (language || look) configurationChanged();
         if (language) broadcasts.send(new Intent(Intent.ACTION_LOCALE_CHANGED), false, null);
     }
 

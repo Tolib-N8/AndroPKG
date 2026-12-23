@@ -368,6 +368,25 @@ for want in "goes on at" "left 8/0 900001 of 900001 true" "cleared true true"; d
   grep -qF -- "$want" "$log/downloads-again.log" || fail "downloads: $want" downloads-again
 done
 echo "ok   downloads checks"
+# A keyboard, a game controller, a mouse and a pen, as devices and events: typing, shortcuts, focus,
+# key repeat and long presses, keys that fall back to others, sticks, hover, wheel, context click.
+rm -rf build/android-root/data/app/input
+ANDROPKG_TEST_DEVICE=1 ANDROPKG_TEST_SCRIPT="wait 800; phone kbd=1; wait 500; tap 500,190; wait 400; hwkey 36; hwkey 37,1; hwkey 21; hwkey 29; hwkey 29,0x3000; hwkey 67; hwkey 30,0,900; wait 200; hwkey 61; wait 200; hwkey 66; hwkey 22; hwkey 62; hwkey 47,0x3000; hwkey 111; wait 300; hwkey 44,0,300; wait 500; hwkey 66; wait 500; hwkey 44,0,300; wait 400; device id=10 kind=gamepad vendor=1118 product=736 battery=80 rumble=1 name=Xbox Wireless Controller; wait 400; pad 96; wait 400; pad 97; pad 108; stick 0=0.4 1=-0.25 11=0.1 14=0 15=0 16=0 17=0.7 18=0; wait 200; stick 15=-1; wait 100; stick 15=0; wait 200; pad 96; wait 200; phone mouse=1; wait 300; mouse 7,500,1900; wait 50; mouse 7,510,1910; wait 100; click 500,1900; wait 100; click 500,1900,2; wait 100; mouse 7,500,1000; mouse 8,500,1000,0,0,-5; wait 500; mouse 8,500,1900,0,0,1; wait 100; mouse 10,0,0; stylus 0,500,1900,0.6; wait 50; stylus 1,500,1900,0; wait 200; tap 500,1900; wait 200; device id=10; wait 200; phone kbd=0 mouse=0; wait 400; exit" \
+  run input "test: script done" $(apk input)
+for want in "devices \[-1, 2\]" "added device 3 \"Keyboard\" sources=101 keyboard=2" "config changed: keyboard=2 hidden=1" \
+    "text \"haI\" at 0-3" "text \"\" at 0-0" "key down B 'b' device=3 long" "text \"b{5,}\" at .* repeated=true" "A focus true" "clicked A" "clicked B" \
+    "shortcut KEYCODE_S" "key down BACK device=3 fallback" "key up P 'p' device=3 cancelled" "resumed" \
+    "added device 10 \"Xbox Wireless Controller\" sources=1000511 .* vendor=045e product=02e0 number=1 keys=\[true, true, false\] battery=true 0.80 rumble=true" \
+    "device: vibrate 10 buzz@0\+200\*0.50" "key down BUTTON_B device=10" "key down BACK device=10 fallback" "key down DPAD_CENTER device=10 fallback" \
+    "stick device=10 x=0.40 y=-0.25 z=0.10 rz=0.00 hat=0,0 triggers=0.70,0.00" "key down DPAD_LEFT device=10 fallback" \
+    "added device 4 \"Mouse\" sources=2002" "hover ACTION_HOVER_ENTER .* tool=3 .* device=4" "hover ACTION_HOVER_EXIT" \
+    "touch ACTION_DOWN .* tool=3 buttons=1 device=4" "generic ACTION_BUTTON_PRESS .* button=2 device=4" "pad context click" \
+    "generic ACTION_SCROLL 500,137" "first row [1-9]" "touch ACTION_DOWN .* tool=2 buttons=0 device=2 pressure=0.6 tilt=0.5" \
+    "touch ACTION_DOWN .* tool=1 buttons=0 device=2 pressure=1.0" "removed 10" "removed 3" "removed 4" "config changed: keyboard=1 hidden=2"; do
+  grep -qE -- "$want" "$log/input.log" || fail "input: $want" input
+done
+grep -q "\[input\].*WRONG" "$log/input.log" && fail "input" input
+echo "ok   input checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.

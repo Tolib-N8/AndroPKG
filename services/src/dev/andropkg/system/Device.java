@@ -33,8 +33,9 @@ final class Device {
 
     // Haptics: five floats an event (0 a tap or 1 a buzz, start s, length s, strength, sharpness).
     static native boolean hasVibrator();
-    static native void vibrate(float[] events, float loopFrom, float loopTo);
-    static native void cancelVibration();
+    /** `device`: 0 the iPhone, else a game controller (InputManagerImpl's ids). */
+    static native void vibrate(int device, float[] events, float loopFrom, float loopTo);
+    static native void cancelVibration(int device);
 
     /** {battery level 0..100 or -1, charging, full, low power mode, thermal state 0..3} */
     static native int[] power();

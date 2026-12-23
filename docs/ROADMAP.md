@@ -105,7 +105,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Multi-touch: pointer down/up, moves with every finger, batched history.
 - ✅ JobScheduler: apps' background work (WorkManager) runs, as Yandex Music's library sync.
 - ✅ Video decoders hold back input when their output piles up (no runaway memory).
-- ⏳ Hardware keyboards and mouse/trackpad pointers.
+- ✅ Hardware keyboards (typing in the user's layout, shortcuts with ⌘ as Ctrl, focus by Tab and
+  arrows, key repeat, long presses), mice and trackpads (hover, buttons, wheel), Apple Pencil
+  (pressure, tilt), and game controllers (buttons, sticks, triggers, rumble, battery), all as
+  Android `InputDevice`s that come and go. Checked on the iPhone with iOS's virtual controller;
+  not yet with real devices.
 - ✅ Notifications as iOS notifications: the text of each style (messages, inbox, long text),
   pictures, buttons, an answer typed into one (`RemoteInput`), groups, the badge, channels'
   importance, iOS's permission behind `POST_NOTIFICATIONS`. What the user does with one reaches

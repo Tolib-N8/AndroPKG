@@ -37,14 +37,22 @@ final class VibratorImpl {
 
     // vibrate(int uid, int displayId, String opPkg, CombinedVibration, VibrationAttributes, String reason, IBinder token)
     public void vibrate(int uid, int displayId, String pkg, Object vibration, Object attributes, String reason, IBinder token) {
-        if (!present() || vibration == null) return;
-        if (!vibration.getClass().getName().endsWith("$Mono")) {  // (one effect a vibrator, or in turns: the first)
-            Object effects = vibration.getClass().getName().endsWith("$Stereo") ? Hidden.call(vibration, "getEffects") : null;
-            if (!(effects instanceof android.util.SparseArray) || ((android.util.SparseArray<?>) effects).size() == 0) return;
-            play((VibrationEffect) ((android.util.SparseArray<?>) effects).valueAt(0), token);
-            return;
+        VibrationEffect effect = present() ? effectOf(vibration) : null;
+        if (effect == null) return;
+        synchronized (this) {
+            playing = token;
         }
-        play((VibrationEffect) Hidden.call(vibration, "getEffect"), token);
+        play(effect, 0);
+    }
+
+    /** A CombinedVibration's effect, for the one vibrator there is. */
+    static VibrationEffect effectOf(Object vibration) {
+        if (vibration == null) return null;
+        String type = vibration.getClass().getName();
+        if (type.endsWith("$Mono")) return (VibrationEffect) Hidden.call(vibration, "getEffect");
+        Object effects = type.endsWith("$Stereo") ? Hidden.call(vibration, "getEffects") : null;  // (one each, or in turns: the first)
+        if (!(effects instanceof android.util.SparseArray) || ((android.util.SparseArray<?>) effects).size() == 0) return null;
+        return (VibrationEffect) ((android.util.SparseArray<?>) effects).valueAt(0);
     }
 
     public void cancelVibrate(int usageFilter, IBinder token) {
@@ -52,7 +60,7 @@ final class VibratorImpl {
             if (playing != token && token != null) return;
             playing = null;
         }
-        if (present()) Device.cancelVibration();
+        if (present()) Device.cancelVibration(0);
     }
 
     private static final class Events {
@@ -65,7 +73,8 @@ final class VibratorImpl {
         }
     }
 
-    private synchronized void play(VibrationEffect effect, IBinder token) {
+    /** On the iPhone (0) or a game controller. */
+    static synchronized void play(VibrationEffect effect, int device) {
         Events e = new Events();
         List<?> segments = (List<?>) Hidden.call(effect, "getSegments");
         int repeat = (int) Hidden.call(effect, "getRepeatIndex");
@@ -77,8 +86,7 @@ final class VibratorImpl {
         if (e.v.isEmpty()) return;
         float[] events = new float[e.v.size()];
         for (int i = 0; i < events.length; i++) events[i] = e.v.get(i);
-        playing = token;
-        Device.vibrate(events, loopFrom, repeat >= 0 ? e.at : 0);
+        Device.vibrate(device, events, loopFrom, repeat >= 0 ? e.at : 0);
     }
 
     private static void add(Events e, Object segment) {
@@ -160,7 +168,7 @@ final class VibratorImpl {
         effect(e, effect, 1);
         float[] events = new float[e.v.size()];
         for (int i = 0; i < events.length; i++) events[i] = e.v.get(i);
-        Device.vibrate(events, 0, 0);
+        Device.vibrate(0, events, 0, 0);
         return true;
     }
 }

@@ -18,7 +18,10 @@
 
 #include <jni.h>
 
+#include <dlfcn.h>
+
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -212,11 +215,18 @@ jint d_setClip(JNIEnv* env, jclass, jstring jtext, jstring jhtml, jbyteArray jim
 // kind 0: a tap, 1: continuous.
 
 #if TARGET_OS_IPHONE
-API_AVAILABLE(ios(13.0)) struct Haptics {
-  std::mutex lock;
+struct Haptics {
   CHHapticEngine* engine;
   id<CHHapticAdvancedPatternPlayer> player;
-} gHaptics;
+};
+std::mutex gHapticsLock;
+std::map<int, Haptics> gHaptics;  // by device: 0 is the iPhone, others are game controllers
+
+// A game controller's engine: the host has the controllers (main.mm).
+CHHapticEngine* ControllerEngine(int device) {
+  auto engine = reinterpret_cast<void* (*)(int)>(dlsym(RTLD_DEFAULT, "andropkg_host_haptic_engine"));
+  return engine ? (__bridge_transfer CHHapticEngine*)engine(device) : nil;
+}
 
 bool HasHaptics() {
   static const bool has = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
@@ -230,25 +240,26 @@ jboolean d_hasVibrator(JNIEnv*, jclass) {
 #endif
   return JNI_TRUE;
 }
-void d_cancelVibration(JNIEnv*, jclass) {
+void d_cancelVibration(JNIEnv*, jclass, jint device) {
 #if TARGET_OS_IPHONE
   if (!Pretend()) {
-    std::lock_guard<std::mutex> g(gHaptics.lock);
-    [gHaptics.player stopAtTime:CHHapticTimeImmediate error:nil];
-    gHaptics.player = nil;
+    std::lock_guard<std::mutex> g(gHapticsLock);
+    Haptics& h = gHaptics[device];
+    [h.player stopAtTime:CHHapticTimeImmediate error:nil];
+    h.player = nil;
     return;
   }
 #endif
-  Said(@"vibration cancelled");
+  Said(device ? [NSString stringWithFormat:@"vibration of %d cancelled", device] : @"vibration cancelled");
 }
 // loopFrom, loopTo (s): what repeats until it is cancelled; loopTo 0: nothing.
-void d_vibrate(JNIEnv* env, jclass, jfloatArray jevents, jfloat loopFrom, jfloat loopTo) {
+void d_vibrate(JNIEnv* env, jclass, jint device, jfloatArray jevents, jfloat loopFrom, jfloat loopTo) {
   std::vector<float> e(size_t(env->GetArrayLength(jevents)));
   env->GetFloatArrayRegion(jevents, 0, jsize(e.size()), e.data());
   @autoreleasepool {
 #if TARGET_OS_IPHONE
     if (!Pretend()) {
-      if (!HasHaptics()) return;
+      if (!device && !HasHaptics()) return;
       NSMutableArray<CHHapticEvent*>* events = [NSMutableArray array];
       for (size_t i = 0; i + 5 <= e.size(); i += 5) {
         NSArray* parameters = @[
@@ -261,30 +272,34 @@ void d_vibrate(JNIEnv* env, jclass, jfloatArray jevents, jfloat loopFrom, jfloat
                                                                     parameters:parameters relativeTime:e[i + 1]
                                                                       duration:e[i + 2]]];
       }
-      std::lock_guard<std::mutex> g(gHaptics.lock);
+      std::lock_guard<std::mutex> g(gHapticsLock);
+      Haptics& h = gHaptics[device];
       NSError* error = nil;
-      if (!gHaptics.engine) {
-        gHaptics.engine = [[CHHapticEngine alloc] initAndReturnError:&error];
-        gHaptics.engine.playsHapticsOnly = YES;  // (the app's sound is not its business)
-        gHaptics.engine.autoShutdownEnabled = YES;
+      if (device) {  // (another one may have its id by now: the host gives the same engine again if not)
+        h.engine = ControllerEngine(device);
+        if (!h.engine) return;
+      } else if (!h.engine) {
+        h.engine = [[CHHapticEngine alloc] initAndReturnError:&error];
+        h.engine.playsHapticsOnly = YES;  // (the app's sound is not its business)
+        h.engine.autoShutdownEnabled = YES;
       }
-      [gHaptics.player stopAtTime:CHHapticTimeImmediate error:nil];
-      gHaptics.player = nil;
+      [h.player stopAtTime:CHHapticTimeImmediate error:nil];
+      h.player = nil;
       CHHapticPattern* pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&error];
-      if (!pattern || ![gHaptics.engine startAndReturnError:&error]) {
+      if (!pattern || ![h.engine startAndReturnError:&error]) {
         NSLog(@"andropkg: vibration: %@", error.localizedDescription);
         return;
       }
-      gHaptics.player = [gHaptics.engine createAdvancedPlayerWithPattern:pattern error:&error];
+      h.player = [h.engine createAdvancedPlayerWithPattern:pattern error:&error];
       if (loopTo > loopFrom) {
-        gHaptics.player.loopEnabled = YES;
-        gHaptics.player.loopEnd = loopTo;
+        h.player.loopEnabled = YES;
+        h.player.loopEnd = loopTo;
       }
-      [gHaptics.player startAtTime:CHHapticTimeImmediate error:&error];
+      [h.player startAtTime:CHHapticTimeImmediate error:&error];
       return;
     }
 #endif
-    NSMutableString* s = [NSMutableString stringWithString:@"vibrate"];
+    NSMutableString* s = [NSMutableString stringWithFormat:device ? @"vibrate %d" : @"vibrate", device];
     for (size_t i = 0; i + 5 <= e.size(); i += 5) {
       [s appendFormat:@" %@@%.0f", e[i] == 0 ? @"tap" : @"buzz", e[i + 1] * 1000];
       if (e[i] != 0) [s appendFormat:@"+%.0f", e[i + 2] * 1000];
@@ -700,8 +715,8 @@ const JNINativeMethod kMethods[] = {
     M("clipImage", "()[B", d_clipImage),
     M("setClip", "(Ljava/lang/String;Ljava/lang/String;[BZ)I", d_setClip),
     M("hasVibrator", "()Z", d_hasVibrator),
-    M("vibrate", "([FFF)V", d_vibrate),
-    M("cancelVibration", "()V", d_cancelVibration),
+    M("vibrate", "(I[FFF)V", d_vibrate),
+    M("cancelVibration", "(I)V", d_cancelVibration),
     M("power", "()[I", d_power),
     M("keepScreenOn", "(Z)V", d_keepScreenOn),
     M("proximity", "(Z)V", d_proximity),

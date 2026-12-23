@@ -385,7 +385,7 @@ public final class AndroPkgSystem {
         DisplayManagerImpl display = new DisplayManagerImpl();
         services.put("display", LocalService.create("android.hardware.display.IDisplayManager", display));
         services.put("window", LocalService.create("android.view.IWindowManager", new WindowManagerImpl(display)));
-        services.put("input", LocalService.create("android.hardware.input.IInputManager", new InputManagerImpl()));
+        services.put("input", LocalService.create("android.hardware.input.IInputManager", InputManagerImpl.INSTANCE));
         services.put("user", LocalService.create("android.os.IUserManager", new UserManagerImpl()));
         services.put("uimode", LocalService.create("android.app.IUiModeManager", new HostSettings.UiMode()));
         services.put("content", LocalService.create("android.content.IContentService", ContentServiceImpl.INSTANCE));
@@ -656,11 +656,11 @@ public final class AndroPkgSystem {
 
     /** IActivityTaskManager. */
     static final class ActivityTaskManagerImpl {
-        /** ActivityManager.getDeviceConfigurationInfo (IActivityTaskManager on 14): a touch screen, no keyboard, GLES 3.0 (EAGL). */
+        /** ActivityManager.getDeviceConfigurationInfo (IActivityTaskManager on 14): a touch screen, GLES 3.0 (EAGL). */
         public android.content.pm.ConfigurationInfo getDeviceConfigurationInfo() {
             android.content.pm.ConfigurationInfo c = new android.content.pm.ConfigurationInfo();
             c.reqTouchScreen = android.content.res.Configuration.TOUCHSCREEN_FINGER;
-            c.reqKeyboardType = android.content.res.Configuration.KEYBOARD_NOKEYS;
+            c.reqKeyboardType = WindowManagerImpl.displayConfiguration().keyboard;
             c.reqNavigation = android.content.res.Configuration.NAVIGATION_NONAV;
             c.reqGlEsVersion = 0x00030000;
             return c;
