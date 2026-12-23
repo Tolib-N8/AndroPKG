@@ -176,6 +176,12 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Bluetooth Low Energy on CoreBluetooth: scanning (filters, batches, results to a `PendingIntent`),
   discovery, GATT connections with notifications, descriptors and MTU, `autoConnect`. iOS tells no
   device addresses, so each device gets one that stays the same; pairing is iOS's own.
+- ✅ `WebView` as apps expect it: pages from the APK's assets, resources and files, requests that
+  the app answers itself (`shouldInterceptRequest`, also for POST and for every resource), its
+  headers and cookies, redirects, downloads, JavaScript dialogs, new windows, passwords,
+  certificates, errors with Android's codes, history that can be saved, `wrap_content`, zoom, find
+  in page. Each app has its own cookies and storage. (Missing: web message channels, a page drawn
+  into a bitmap, video that the app itself answers for.)
 - ⏳ Being a Bluetooth device oneself (advertising, a GATT server). Classic Bluetooth is not open to
   iOS apps.
 - ⏳ A microG-style replacement for common Google Play Services APIs.

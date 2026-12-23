@@ -14,10 +14,10 @@ import java.util.Map;
  * public SDK only, so hidden classes/methods are reached by name. Methods are matched by name
  * and arity, which keeps this code tolerant of small signature changes between releases.
  */
-final class Hidden {
+public final class Hidden {
     private Hidden() {}
 
-    static Class<?> cls(String name) {
+    public static Class<?> cls(String name) {
         try {
             return Class.forName(name);
         } catch (ClassNotFoundException e) {
@@ -44,11 +44,11 @@ final class Hidden {
         throw new IllegalStateException("andropkg: no method " + c.getName() + "." + name + "/" + arity);
     }
 
-    static Object call(Object target, String name, Object... args) {
+    public static Object call(Object target, String name, Object... args) {
         return invoke(method(target.getClass(), name, args.length), target, args);
     }
 
-    static Object callStatic(Class<?> c, String name, Object... args) {
+    public static Object callStatic(Class<?> c, String name, Object... args) {
         return invoke(method(c, name, args.length), null, args);
     }
 
@@ -80,7 +80,7 @@ final class Hidden {
     }
 
     /** By the constructor that takes `args`; where none does exactly (an int for a long), by their number. */
-    static Object newInstance(Class<?> c, Object... args) {
+    public static Object newInstance(Class<?> c, Object... args) {
         Constructor<?>[] all = c.getDeclaredConstructors();
         boolean exact = false;
         for (Constructor<?> k : all) exact |= takes(k.getParameterTypes(), args);
@@ -97,7 +97,7 @@ final class Hidden {
         throw new IllegalStateException("andropkg: no constructor " + c.getName() + "/" + args.length);
     }
 
-    static Object getField(Object target, String name) {
+    public static Object getField(Object target, String name) {
         try {
             Field f = field(target instanceof Class ? (Class<?>) target : target.getClass(), name);
             return f.get(target instanceof Class ? null : target);
@@ -114,7 +114,7 @@ final class Hidden {
         }
     }
 
-    static void setStaticField(Class<?> c, String name, Object value) {
+    public static void setStaticField(Class<?> c, String name, Object value) {
         try {
             field(c, name).set(null, value);
         } catch (IllegalAccessException e) {

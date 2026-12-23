@@ -1,63 +1,112 @@
-// android.webkit.WebView on WKWebView (iOS): natives of dev.andropkg.system.webview.WkWebView.
+// android.webkit.WebView on WKWebView: natives of dev.andropkg.system.webview.WkWebView.
 //
-// The web content is a real WKWebView placed over the Android frame, in the WebView's rectangle
-// (clipped like the view): WebKit draws it and gets its touches and keyboard directly, as
-// Chromium's own view would on a device. The Java side (services) implements WebViewProvider and
-// reports the view's place on screen; this file drives WebKit and calls back:
-//   page lifecycle -> WebViewClient (started, finished, shouldOverrideUrlLoading, errors),
-//   progress/title -> WebChromeClient, evaluateJavascript results,
-//   addJavascriptInterface: synchronous calls from JS through window.prompt("andropkg-bridge:...")
-//     (WKUIDelegate answers a prompt synchronously, as Android's Java bridge returns values).
-// WebKit is used on the main thread only; Java callbacks run there too (attached to the VM).
-#include <jni.h>
+// The web content is a real WKWebView in the WebView's rectangle (clipped like the view): WebKit
+// draws it and gets its touches and keyboard directly, as Chromium's own view would on a device.
+// (On the Mac, where the tests run, in a window that is never on a screen.) The Java side
+// implements WebViewProvider and reports the view's place; this file drives WebKit and tells Java
+// what happens, in order (onEvent). What WebKit needs an answer to (may the page go there? a
+// dialog, a call of a JavaScript interface) is a question with a number, which Java answers when
+// it can: the main thread never waits for the app.
+//
+// WebKit is used on the main thread only. The app's UI thread may wait for the main thread
+// (OnMain), so never the other way around.
+#import "webview_internal.h"
 
-#include <TargetConditionals.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+#include <string>
+
+using namespace andropkg_web;
 
 #if TARGET_OS_IPHONE
-#import <UIKit/UIKit.h>
-#import <WebKit/WebKit.h>
+typedef UIView APView;
+#else
+@interface APView : NSView
+@end
+@implementation APView
+- (BOOL)isFlipped { return YES; }
+@end
+#endif
 
-namespace {
+// WebKit's own methods, used where they are there.
+@interface NSObject (AndropkgWebKitPrivate)
+- (void)_loadAlternateHTMLString:(NSString*)html baseURL:(NSURL*)base forUnreachableURL:(NSURL*)url;
+- (void)_removeAllItems;
+- (BOOL)_isRedirect;
+- (BOOL)_isUserInitiated;
+@end
+
+namespace andropkg_web {
 
 JavaVM* gVm = nullptr;
-jclass gCls = nullptr;  // dev.andropkg.system.webview.WkWebView
-jmethodID gOnPageStarted, gOnPageFinished, gOnProgress, gOnTitle, gOnError, gShouldOverride, gOnJsCall,
-    gOnEvalResult, gOnUrl;
 
-JNIEnv* Env() {
-  JNIEnv* env = nullptr;
+ScopedEnv::ScopedEnv() {
   if (gVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-    JavaVMAttachArgs args = {JNI_VERSION_1_6, "WebKit", nullptr};
-    gVm->AttachCurrentThreadAsDaemon(&env, &args);
+    JavaVMAttachArgs args = {JNI_VERSION_1_6, const_cast<char*>("WebKit"), nullptr};
+    if (NSThread.isMainThread) gVm->AttachCurrentThreadAsDaemon(&env, &args);
+    else attached = gVm->AttachCurrentThread(&env, &args) == JNI_OK;
   }
-  return env;
+  env->PushLocalFrame(32);
 }
-
-// For GCD worker threads (which come and go): attached for one call, then detached, since a
-// thread that exits while attached aborts the VM.
-struct ScopedEnv {
-  JNIEnv* env = nullptr;
-  bool attached = false;
-  ScopedEnv() {
-    if (gVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-      JavaVMAttachArgs args = {JNI_VERSION_1_6, "WebKit bridge", nullptr};
-      attached = gVm->AttachCurrentThread(&env, &args) == JNI_OK;
-    }
-  }
-  ~ScopedEnv() {
-    if (attached) gVm->DetachCurrentThread();
-  }
-};
+ScopedEnv::~ScopedEnv() {
+  env->PopLocalFrame(nullptr);
+  if (attached) gVm->DetachCurrentThread();
+}
 
 NSString* NS(JNIEnv* env, jstring s) {
   if (s == nullptr) return nil;
-  const char* c = env->GetStringUTFChars(s, nullptr);
-  NSString* r = c ? [NSString stringWithUTF8String:c] : nil;
-  if (c) env->ReleaseStringUTFChars(s, c);
+  const jchar* c = env->GetStringChars(s, nullptr);
+  NSString* r = [NSString stringWithCharacters:c length:env->GetStringLength(s)];
+  env->ReleaseStringChars(s, c);
   return r;
 }
-
-jstring J(JNIEnv* env, NSString* s) { return s ? env->NewStringUTF(s.UTF8String) : nullptr; }
+jstring J(JNIEnv* env, NSString* s) {
+  if (s == nil) return nullptr;
+  std::u16string c(s.length, 0);
+  [s getCharacters:reinterpret_cast<unichar*>(c.data()) range:NSMakeRange(0, c.size())];
+  return env->NewString(reinterpret_cast<const jchar*>(c.data()), static_cast<jsize>(c.size()));
+}
+jbyteArray Bytes(JNIEnv* env, NSData* d) {
+  if (d == nil) return nullptr;
+  jbyteArray a = env->NewByteArray(static_cast<jsize>(d.length));
+  if (a) env->SetByteArrayRegion(a, 0, static_cast<jsize>(d.length), static_cast<const jbyte*>(d.bytes));
+  return a;
+}
+NSData* Data(JNIEnv* env, jbyteArray a) {
+  if (a == nullptr) return nil;
+  NSMutableData* d = [NSMutableData dataWithLength:env->GetArrayLength(a)];
+  env->GetByteArrayRegion(a, 0, static_cast<jsize>(d.length), static_cast<jbyte*>(d.mutableBytes));
+  return d;
+}
+jobjectArray Strings(JNIEnv* env, NSArray* all) {
+  jclass string = env->FindClass("java/lang/String");
+  jobjectArray a = env->NewObjectArray(static_cast<jsize>(all.count), string, nullptr);
+  jsize i = 0;
+  for (id s in all) {
+    jstring j = [s isKindOfClass:NSString.class] ? J(env, s) : nullptr;
+    env->SetObjectArrayElement(a, i++, j);
+    if (j) env->DeleteLocalRef(j);
+  }
+  env->DeleteLocalRef(string);
+  return a;
+}
+NSDictionary<NSString*, NSString*>* Headers(JNIEnv* env, jobjectArray a) {
+  NSMutableDictionary<NSString*, NSString*>* r = [NSMutableDictionary dictionary];
+  for (jsize i = 0; a && i + 1 < env->GetArrayLength(a); i += 2) {
+    auto k = static_cast<jstring>(env->GetObjectArrayElement(a, i));
+    auto v = static_cast<jstring>(env->GetObjectArrayElement(a, i + 1));
+    if (k && v) r[NS(env, k)] = NS(env, v);
+    env->DeleteLocalRef(k);
+    env->DeleteLocalRef(v);
+  }
+  return r;
+}
+NSArray<NSString*>* Flat(NSDictionary* headers) {
+  NSMutableArray<NSString*>* flat = [NSMutableArray array];
+  for (NSString* k in headers) [flat addObjectsFromArray:@[ k, [headers[k] description] ]];
+  return flat;
+}
 
 void Check(JNIEnv* env) {
   if (env->ExceptionCheck()) {
@@ -71,12 +120,30 @@ void OnMain(dispatch_block_t b) {
   else dispatch_sync(dispatch_get_main_queue(), b);
 }
 
-dispatch_queue_t BridgeQueue() {  // Java calls WebKit waits on: app callbacks, JS interfaces
-  static dispatch_queue_t q = dispatch_queue_create("andropkg.webview.bridge", DISPATCH_QUEUE_SERIAL);
-  return q;
+}  // namespace andropkg_web
+
+namespace {
+
+jmethodID gOnEvent;  // void onEvent(int kind, long n, String[] args)
+const void* const kViewKey = &kViewKey;
+
+id OrNull(id o) { return o ?: NSNull.null; }
+
+bool Flag(id o, SEL s) {
+  return [o respondsToSelector:s] && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(o, s);
 }
 
-UIView* RootView() {
+// Settings of WebKit's without a public name.
+void Set(id o, id value, NSString* key) {
+  @try {
+    [o setValue:value forKey:key];
+  } @catch (NSException*) {
+  }
+}
+
+// The view that web content is put into.
+APView* RootView() {
+#if TARGET_OS_IPHONE
   for (UIScene* s in UIApplication.sharedApplication.connectedScenes) {
     if (![s isKindOfClass:UIWindowScene.class]) continue;
     for (UIWindow* w in ((UIWindowScene*)s).windows) {
@@ -84,435 +151,795 @@ UIView* RootView() {
     }
   }
   return nil;
+#else
+  static APView* root;
+  static NSWindow* window;
+  if (!window) {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    // Far from any screen, but "shown": pages in hidden windows don't animate or lay out.
+    window = [[NSWindow alloc] initWithContentRect:NSMakeRect(-20000, -20000, 411, 914)
+                                         styleMask:NSWindowStyleMaskBorderless
+                                           backing:NSBackingStoreBuffered
+                                             defer:NO];
+    root = [[APView alloc] initWithFrame:NSMakeRect(0, 0, 411, 914)];
+    window.contentView = root;
+    [window orderBack:nil];
+  }
+  return root;
+#endif
 }
 
 }  // namespace
 
-@interface APWebView : NSObject <WKNavigationDelegate, WKUIDelegate> {
+// Answers to a question: a code (-1: the view is gone, 0: no, 1: yes) and up to two strings.
+typedef void (^APAnswer)(int code, NSString* a, NSString* b);
+
+// WkWebView.nativeSettings' flags.
+enum {
+  kJavaScript = 1, kWindowsWithoutGesture = 2, kMultipleWindows = 4, kImages = 8, kPinch = 16, kDark = 32,
+  kFileFromFile = 64, kFullscreen = 128, kDownloads = 256,
+};
+// Whose navigation it is.
+enum Load { kByPage, kByApp, kErrorPage };
+
+@interface APWebView : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler> {
  @public
-  jobject peer;  // global ref to the Java WkWebView
-  UIView* clip;
+  jobject peer;  // global ref to the Java WkWebView; null: none yet (a window that a page has opened)
+  NSMutableArray<dispatch_block_t>* early;  // events before there is one
+  APView* clip;
   WKWebView* web;
-  NSString* programmatic;  // URL of the last load the app asked for (not shouldOverride'd)
+  NSMutableDictionary<NSNumber*, APAnswer>* questions;
+  jlong lastQuestion;
+  Load next, now;        // the next main navigation's, and the current one's
+  bool gestured;         // the next one is a link in the page after all (a new window in this view)
+  int settings;
+  double scale;          // points per display pixel
+  NSURLRequest* request;  // the main frame's last
+  NSString* title;        // as told
+  NSURLRequest* after;    // to load once files are assumed to be readable (loadFile)
+  bool filesAssumed, retried;
+  dispatch_block_t finish;  // the page has loaded; told once its title is known
+  bool gone;
 }
 @end
 
 @implementation APWebView
 
-- (void)observeValueForKeyPath:(NSString*)path ofObject:(id)o change:(NSDictionary*)c context:(void*)ctx {
-  JNIEnv* env = Env();
-  if ([path isEqualToString:@"estimatedProgress"]) {
-    env->CallVoidMethod(peer, gOnProgress, (jint)(web.estimatedProgress * 100));
-  } else if ([path isEqualToString:@"title"]) {
-    jstring t = J(env, web.title);
-    env->CallVoidMethod(peer, gOnTitle, t);
-    if (t) env->DeleteLocalRef(t);
-  } else if ([path isEqualToString:@"URL"]) {
-    jstring u = J(env, web.URL.absoluteString);
-    env->CallVoidMethod(peer, gOnUrl, u);
-    if (u) env->DeleteLocalRef(u);
+- (void)send:(int)event n:(jlong)n args:(NSArray*)args {
+  if (gone) return;
+  if (finish && event != kTitle) {
+    dispatch_block_t f = finish;
+    finish = nil;
+    f();
   }
-  Check(env);
-}
-
-// ---- WKNavigationDelegate -----------------------------------------------------------------
-
-- (void)webView:(WKWebView*)w decidePolicyForNavigationAction:(WKNavigationAction*)a
-    decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
-  NSURL* url = a.request.URL;
-  NSString* s = url.absoluteString;
-  bool main = a.targetFrame == nil || a.targetFrame.isMainFrame;
-  NSString* scheme = url.scheme.lowercaseString ?: @"";
-  bool loadable = [@[ @"http", @"https", @"about", @"data", @"file", @"blob" ] containsObject:scheme];
-  if (main && programmatic && [s isEqualToString:programmatic]) {
-    programmatic = nil;  // the app's own loadUrl: not offered to shouldOverrideUrlLoading
-    decide(WKNavigationActionPolicyAllow);
+  if (peer == nullptr) {
+    if (!early) early = [NSMutableArray array];
+    [early addObject:^{ [self send:event n:n args:args]; }];
     return;
   }
-  if (main || !loadable) {
-    // Asked off the main thread (the app answers on its UI thread and may read cookies, which
-    // WebKit's store delivers on the main thread); WebKit waits for the decision.
-    bool gesture = a.navigationType == WKNavigationTypeLinkActivated;
-    jobject p = Env()->NewGlobalRef(peer);  // (kept alive past a destroy while the app answers)
-    dispatch_async(BridgeQueue(), ^{
-      ScopedEnv scoped;
-      JNIEnv* env = scoped.env;
-      jstring js = J(env, s);
-      jboolean override = env->CallBooleanMethod(p, gShouldOverride, js, (jboolean)main, (jboolean)gesture);
-      Check(env);
-      env->DeleteGlobalRef(p);
-      if (js) env->DeleteLocalRef(js);
-      dispatch_async(dispatch_get_main_queue(), ^{
-        decide(override || !loadable ? WKNavigationActionPolicyCancel : WKNavigationActionPolicyAllow);
-      });
+  ScopedEnv env;
+  env->CallVoidMethod(peer, gOnEvent, event, n, Strings(env.env, args));
+  Check(env.env);
+}
+
+- (void)ask:(int)event args:(NSArray*)args answer:(APAnswer)answer {
+  if (gone) return answer(-1, nil, nil);
+  if (!questions) questions = [NSMutableDictionary dictionary];
+  jlong id = ++lastQuestion;
+  questions[@(id)] = answer;
+  [self send:event n:id args:args];
+}
+
+- (void)make:(WKWebViewConfiguration*)config {
+  next = now = kByPage;
+  scale = scale ?: 1;
+  settings = kJavaScript | kImages;
+  // (Weakly: the controller keeps its handlers.)
+  [config.userContentController addScriptMessageHandler:self name:@"andropkg"];
+  web = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 1, 1) configuration:config];
+  objc_setAssociatedObject(web, kViewKey, self, OBJC_ASSOCIATION_ASSIGN);
+  web.navigationDelegate = self;
+  web.UIDelegate = self;
+  if (@available(iOS 16.4, macOS 13.3, *)) web.inspectable = YES;
+  for (NSString* k in @[ @"estimatedProgress", @"title", @"URL" ]) {
+    [web addObserver:self forKeyPath:k options:NSKeyValueObservingOptionNew context:nullptr];
+  }
+  clip = [[APView alloc] initWithFrame:CGRectZero];
+  clip.clipsToBounds = YES;
+  clip.hidden = YES;
+#if TARGET_OS_IPHONE
+  web.opaque = NO;
+  web.backgroundColor = UIColor.whiteColor;
+  web.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;  // (the window's insets are Android's)
+  [web.scrollView addObserver:self forKeyPath:@"contentOffset" options:NSKeyValueObservingOptionNew context:nullptr];
+#else
+  SEL occlusion = NSSelectorFromString(@"_setWindowOcclusionDetectionEnabled:");
+  if ([web respondsToSelector:occlusion]) reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(web, occlusion, NO);
+#endif
+  [clip addSubview:web];
+  [RootView() addSubview:clip];
+}
+
+// iOS shows a page from a file only if WebKit's process may read it, which it can't: the handler
+// does (and what is in an APK is no file at all). WebKit doesn't look where a page of the app's
+// own, with an address there, has been: this one, which is refused as soon as WebKit has made a
+// note of it. Then `r` is loaded.
+- (void)loadFile:(NSURLRequest*)r {
+  after = nil;
+#if TARGET_OS_IPHONE
+  if (!filesAssumed) {
+    filesAssumed = true;
+    after = r;
+    [web loadHTMLString:@"" baseURL:[NSURL URLWithString:@"file:///"]];
+    return;
+  }
+#endif
+  next = kByApp;
+  [web loadRequest:r];
+}
+
+- (void)unmake {
+  gone = true;
+  for (NSString* k in @[ @"estimatedProgress", @"title", @"URL" ]) [web removeObserver:self forKeyPath:k];
+#if TARGET_OS_IPHONE
+  [web.scrollView removeObserver:self forKeyPath:@"contentOffset"];
+#endif
+  [web.configuration.userContentController removeScriptMessageHandlerForName:@"andropkg"];
+  [web.configuration.userContentController removeAllUserScripts];
+  [web stopLoading];
+  web.navigationDelegate = nil;
+  web.UIDelegate = nil;
+  objc_setAssociatedObject(web, kViewKey, nil, OBJC_ASSOCIATION_ASSIGN);
+  [clip removeFromSuperview];
+  // WebKit insists on an answer to everything it has asked.
+  NSDictionary<NSNumber*, APAnswer>* open = questions;
+  questions = nil;
+  for (NSNumber* id in open) open[id](-1, nil, nil);
+}
+
+- (void)observeValueForKeyPath:(NSString*)path ofObject:(id)o change:(NSDictionary*)c context:(void*)ctx {
+  if ([path isEqualToString:@"estimatedProgress"]) {
+    if (now != kErrorPage) [self send:kProgress n:static_cast<jlong>(web.estimatedProgress * 100) args:@[]];
+  } else if ([path isEqualToString:@"title"]) {
+    [self titled];
+  } else if ([path isEqualToString:@"URL"]) {
+    if (now != kErrorPage && web.URL) [self send:kUrl n:0 args:@[ web.URL.absoluteString ]];
+#if TARGET_OS_IPHONE
+  } else if ([path isEqualToString:@"contentOffset"]) {
+    CGPoint p = web.scrollView.contentOffset;
+    [self scrolled:CGPointMake(p.x / scale, p.y / scale)];
+#endif
+  }
+}
+
+- (void)titled {
+  NSString* t = web.title;
+  if (now == kErrorPage || t.length == 0 || [t isEqualToString:title]) return;
+  title = t;
+  [self send:kTitle n:0 args:@[ t ]];
+}
+
+- (void)scrolled:(CGPoint)p {  // (display pixels)
+  auto x = static_cast<uint32_t>(MAX(0, lround(p.x))), y = static_cast<uint32_t>(MAX(0, lround(p.y)));
+  [self send:kScroll n:static_cast<jlong>(x) << 32 | y args:@[]];
+}
+
+// From the scripts that run in every page (PageScripts.java): [kind, string...].
+- (void)userContentController:(WKUserContentController*)c didReceiveScriptMessage:(WKScriptMessage*)m {
+  if (![m.body isKindOfClass:NSArray.class]) return;
+  NSArray* a = m.body;
+  if (a.count == 3 && [a[0] isEqual:@"scroll"]) {
+#if !TARGET_OS_IPHONE  // (no scroll view to ask there)
+    if (m.frameInfo.isMainFrame) [self scrolled:CGPointMake([a[1] doubleValue] / scale, [a[2] doubleValue] / scale)];
+#endif
+    return;
+  }
+  NSMutableArray* args = [NSMutableArray array];
+  for (id o in m.body) [args addObject:[o description]];
+  [self send:kPage n:m.frameInfo.isMainFrame args:args];
+}
+
+// ---- navigation
+
+- (void)webView:(WKWebView*)w decidePolicyForNavigationAction:(WKNavigationAction*)a
+                       preferences:(WKWebpagePreferences*)page
+                   decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences*))decide {
+  // (Allowed "without trying an app link": iOS would open another app for some sites' pages.)
+  auto allow = static_cast<WKNavigationActionPolicy>(WKNavigationActionPolicyAllow + 2);
+  NSURL* url = a.request.URL;
+  page.allowsContentJavaScript = (settings & kJavaScript) != 0;
+  if (a.targetFrame == nil) return decide(WKNavigationActionPolicyAllow, page);  // a new window: asked for next
+  if ([url.absoluteString isEqualToString:@"file:///"]) {  // (loadFile)
+    decide(WKNavigationActionPolicyCancel, page);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self->after) [self loadFile:self->after];
     });
     return;
   }
-  decide(WKNavigationActionPolicyAllow);
+  bool main = a.targetFrame.isMainFrame, redirect = Flag(a, @selector(_isRedirect));
+  bool history = a.navigationType == WKNavigationTypeBackForward || a.navigationType == WKNavigationTypeReload;
+  bool gesture = a.navigationType == WKNavigationTypeLinkActivated || Flag(a, @selector(_isUserInitiated));
+  if (main && !redirect) {
+    now = a.navigationType == WKNavigationTypeOther ? next : kByPage;
+    next = kByPage;
+    gesture |= gestured;
+    gestured = false;
+  }
+  if (main) request = a.request;
+  if (a.shouldPerformDownload) {
+    [self send:kDownload n:0 args:@[ url.absoluteString ?: @"", @"", @"" ]];
+    return decide(WKNavigationActionPolicyCancel, page);
+  }
+  NSString* scheme = url.scheme.lowercaseString ?: @"";
+  bool loadable = [@[ @"http", @"https", @"about", @"data", @"file", @"blob", @"content" ] containsObject:scheme];
+  if ((main && now == kErrorPage) || (loadable && (!main || history))) return decide(allow, page);
+  int flags = (main ? 1 : 0) | (gesture ? 2 : 0) | (redirect ? 4 : 0) | (now == kByApp ? 8 : 0);
+  NSArray* args = @[ url.absoluteString ?: @"", a.request.HTTPMethod ?: @"GET", @(flags).stringValue ];
+  [self ask:kNavigate args:[args arrayByAddingObjectsFromArray:Flat(a.request.allHTTPHeaderFields)]
+      answer:^(int code, NSString*, NSString*) { decide(code == 1 ? allow : WKNavigationActionPolicyCancel, page); }];
+}
+
+- (void)webView:(WKWebView*)w decidePolicyForNavigationResponse:(WKNavigationResponse*)r
+    decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
+  NSURLResponse* response = r.response;
+  NSString *url = response.URL.absoluteString ?: @"", *mime = response.MIMEType ?: @"", *disposition = @"";
+  if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+    auto* http = (NSHTTPURLResponse*)response;
+    disposition = [http valueForHTTPHeaderField:@"Content-Disposition"] ?: @"";
+    // (WebKit guesses a type from the name of a download.)
+    NSString* type = [[http valueForHTTPHeaderField:@"Content-Type"] componentsSeparatedByString:@";"].firstObject;
+    if (type.length && disposition.length) mime = [type stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (http.statusCode >= 400) {
+      NSArray* args = @[ url, r.forMainFrame ? @"1" : @"0", mime, OrNull(response.textEncodingName) ];
+      [self send:kHttpError n:http.statusCode args:[args arrayByAddingObjectsFromArray:Flat(http.allHeaderFields)]];
+    }
+  }
+  // (Android's WebView shows no PDFs. Here they are, unless the app wants to have them.)
+  bool pdf = [mime isEqualToString:@"application/pdf"] && (settings & kDownloads);
+  if (!r.canShowMIMEType || pdf || [disposition.lowercaseString hasPrefix:@"attachment"]) {
+    [self send:kDownload n:MAX(0, response.expectedContentLength) args:@[ url, disposition, mime ]];
+    return decide(WKNavigationResponsePolicyCancel);
+  }
+  decide(WKNavigationResponsePolicyAllow);
 }
 
 - (void)webView:(WKWebView*)w didStartProvisionalNavigation:(WKNavigation*)n {
-  JNIEnv* env = Env();
-  jstring u = J(env, w.URL.absoluteString);
-  env->CallVoidMethod(peer, gOnPageStarted, u);
-  Check(env);
-  if (u) env->DeleteLocalRef(u);
+  if (now != kErrorPage) [self send:kStarted n:0 args:@[ OrNull(w.URL.absoluteString) ]];
 }
-
+- (void)webView:(WKWebView*)w didCommitNavigation:(WKNavigation*)n {
+  title = nil;
+  retried = false;
+  if (now != kErrorPage) [self send:kCommitted n:0 args:@[ OrNull(w.URL.absoluteString) ]];
+}
 - (void)webView:(WKWebView*)w didFinishNavigation:(WKNavigation*)n {
-  JNIEnv* env = Env();
-  jstring u = J(env, w.URL.absoluteString);
-  env->CallVoidMethod(peer, gOnPageFinished, u);
-  Check(env);
-  if (u) env->DeleteLocalRef(u);
+  if (now == kErrorPage) return;
+  NSArray* args = @[ OrNull(w.URL.absoluteString) ];
+  [self titled];
+  if (title) return [self send:kFinished n:0 args:args];
+  // (WebKit tells the title later than this. On Android it is there first.)
+  __weak APWebView* me = self;
+  dispatch_block_t told = finish = ^{ [me send:kFinished n:0 args:args]; };
+  [w evaluateJavaScript:@"document.title" completionHandler:^(id t, NSError*) {
+    APWebView* v = me;
+    if (!v || v->finish != told) return;
+    v->finish = nil;
+    if (!v->title && [t isKindOfClass:NSString.class] && [t length]) {
+      v->title = t;
+      [v send:kTitle n:0 args:@[ t ]];
+    }
+    told();
+  }];
+}
+// (WebKit's own delegate; 0: another anchor, 1 and 2: history.pushState and replaceState, 3: popped.)
+- (void)_webView:(WKWebView*)w navigation:(WKNavigation*)n didSameDocumentNavigation:(NSInteger)type {
+  [self send:kSameDocument n:type args:@[ OrNull(w.URL.absoluteString) ]];
 }
 
 - (void)fail:(NSError*)e {
-  if (e.code == NSURLErrorCancelled || e.code == 102 /* WebKitErrorFrameLoadInterruptedByPolicyChange */) return;
-  int code = -1;  // WebViewClient.ERROR_UNKNOWN
-  switch (e.code) {
-    case NSURLErrorCannotFindHost: case NSURLErrorDNSLookupFailed: code = -2; break;  // ERROR_HOST_LOOKUP
-    case NSURLErrorCannotConnectToHost: case NSURLErrorNetworkConnectionLost:
-    case NSURLErrorNotConnectedToInternet: code = -6; break;  // ERROR_CONNECT
-    case NSURLErrorTimedOut: code = -8; break;  // ERROR_TIMEOUT
-    case NSURLErrorBadURL: case NSURLErrorUnsupportedURL: code = -12; break;  // ERROR_BAD_URL
-    case NSURLErrorSecureConnectionFailed: case NSURLErrorServerCertificateUntrusted:
-    case NSURLErrorServerCertificateHasBadDate: code = -11; break;  // ERROR_FAILED_SSL_HANDSHAKE
-    default: break;
+  if (now == kErrorPage || e.code == NSURLErrorCancelled) return;
+  if ([e.domain isEqualToString:@"WebKitErrorDomain"] && (e.code == 102 || e.code == 204)) return;  // cancelled above, a plug-in's
+  if (e.code == 0 && request.URL.isFileURL && !retried) {  // another process of WebKit's, after a website
+    retried = true;
+    filesAssumed = false;
+    return [self loadFile:request];
   }
-  NSString* failing = e.userInfo[NSURLErrorFailingURLStringErrorKey] ?: web.URL.absoluteString;
-  JNIEnv* env = Env();
-  jstring d = J(env, e.localizedDescription);
-  jstring u = J(env, failing);
-  env->CallVoidMethod(peer, gOnError, (jint)code, d, u);
-  Check(env);
-  if (d) env->DeleteLocalRef(d);
-  if (u) env->DeleteLocalRef(u);
+  NSString* url = e.userInfo[NSURLErrorFailingURLStringErrorKey] ?: [e.userInfo[NSURLErrorFailingURLErrorKey] absoluteString];
+  NSArray* args = @[ OrNull(url ?: request.URL.absoluteString), OrNull(e.localizedDescription), @"1" ];
+  id trust = e.userInfo[NSURLErrorFailingURLPeerTrustErrorKey];
+  if (trust == nil) return [self send:kError n:e.code args:args];
+  // Another certificate than expected: the app may accept it.
+  SecTrustRef t = (__bridge SecTrustRef)trust;
+  CFArrayRef chain = SecTrustCopyCertificateChain(t);
+  NSData* leaf = chain && CFArrayGetCount(chain) ? CFBridgingRelease(SecCertificateCopyData(
+                     (SecCertificateRef)CFArrayGetValueAtIndex(chain, 0))) : nil;
+  if (chain) CFRelease(chain);
+  CFErrorRef why = nullptr;
+  SecTrustEvaluateWithError(t, &why);
+  long reason = why ? CFErrorGetCode(why) : 0;
+  if (why) CFRelease(why);
+  // SslError: not yet valid 0, expired 1, another host's 2, untrusted 3
+  int kind = reason == errSecCertificateExpired ? 1 : reason == errSecHostNameMismatch ? 2 : reason == errSecCertificateNotValidYet ? 0 : 3;
+  NSURLRequest* again = request;
+  NSString* host = [NSURL URLWithString:url ?: @""].host ?: @"";
+  [self ask:kSsl args:@[ args[0], [leaf base64EncodedStringWithOptions:0] ?: @"", @(kind).stringValue ]
+      answer:^(int code, NSString*, NSString*) {
+        if (code < 0) return;
+        if (code == 0 || !leaf) return [self send:kFinished n:0 args:@[ args[0] ]];
+        [APWebView accept:leaf of:host];
+        self->next = kByApp;
+        [self->web loadRequest:again];
+      }];
+}
+- (void)webView:(WKWebView*)w didFailProvisionalNavigation:(WKNavigation*)n withError:(NSError*)e { [self fail:e]; }
+- (void)webView:(WKWebView*)w didFailNavigation:(WKNavigation*)n withError:(NSError*)e { [self fail:e]; }
+- (void)webViewWebContentProcessDidTerminate:(WKWebView*)w { [self send:kCrashed n:0 args:@[]]; }
+
++ (NSMutableSet<NSString*>*)accepted {
+  static NSMutableSet<NSString*>* all;
+  if (!all) all = [NSMutableSet set];
+  return all;
+}
++ (NSString*)key:(NSData*)certificate of:(NSString*)host {
+  return [NSString stringWithFormat:@"%@ %@", host.lowercaseString, [certificate base64EncodedStringWithOptions:0]];
+}
++ (void)accept:(NSData*)certificate of:(NSString*)host { [self.accepted addObject:[self key:certificate of:host]]; }
+
+- (void)webView:(WKWebView*)w didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge*)c
+    completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential*))answer {
+  Challenge(w, c, answer);
 }
 
-- (void)webView:(WKWebView*)w didFailProvisionalNavigation:(WKNavigation*)n withError:(NSError*)e {
-  [self fail:e];
-}
+// ---- dialogs, windows, permissions
 
-- (void)webView:(WKWebView*)w didFailNavigation:(WKNavigation*)n withError:(NSError*)e {
-  [self fail:e];
-}
-
-// ---- WKUIDelegate -------------------------------------------------------------------------
-
-- (void)webView:(WKWebView*)w runJavaScriptTextInputPanelWithPrompt:(NSString*)prompt
-          defaultText:(NSString*)text initiatedByFrame:(WKFrameInfo*)frame
-    completionHandler:(void (^)(NSString*))done {
+- (void)webView:(WKWebView*)w runJavaScriptTextInputPanelWithPrompt:(NSString*)prompt defaultText:(NSString*)text
+    initiatedByFrame:(WKFrameInfo*)frame completionHandler:(void (^)(NSString*))done {
   static NSString* const kBridge = @"andropkg-bridge:";
-  if ([prompt hasPrefix:kBridge]) {
-    // On a bridge thread, as Android's JavaBridge thread (the page waits for the answer).
-    NSString* json = [prompt substringFromIndex:kBridge.length];
-    jobject p = Env()->NewGlobalRef(peer);  // (kept alive past a destroy while the app answers)
-    dispatch_async(BridgeQueue(), ^{
-      ScopedEnv scoped;
-      JNIEnv* env = scoped.env;
-      jstring call = J(env, json);
-      jstring r = static_cast<jstring>(env->CallObjectMethod(p, gOnJsCall, call));
-      Check(env);
-      env->DeleteGlobalRef(p);
-      NSString* answer = r ? NS(env, r) : nil;
-      if (call) env->DeleteLocalRef(call);
-      if (r) env->DeleteLocalRef(r);
-      dispatch_async(dispatch_get_main_queue(), ^{ done(answer); });
-    });
-    return;
+  if ([prompt hasPrefix:kBridge]) {  // a call of an object of addJavascriptInterface: the page waits
+    return [self ask:kJsCall args:@[ [prompt substringFromIndex:kBridge.length] ]
+              answer:^(int, NSString* a, NSString*) { done(a); }];
   }
-  done(text);
+  [self ask:kPrompt args:@[ OrNull(frame.request.URL.absoluteString), prompt ?: @"", text ?: @"" ]
+      answer:^(int code, NSString* a, NSString*) { done(code == 1 ? a ?: @"" : nil); }];
 }
-
-- (void)webView:(WKWebView*)w runJavaScriptAlertPanelWithMessage:(NSString*)m initiatedByFrame:(WKFrameInfo*)f
+- (void)webView:(WKWebView*)w runJavaScriptAlertPanelWithMessage:(NSString*)message initiatedByFrame:(WKFrameInfo*)frame
     completionHandler:(void (^)(void))done {
-  done();
+  [self ask:kAlert args:@[ OrNull(frame.request.URL.absoluteString), message ?: @"" ]
+      answer:^(int, NSString*, NSString*) { done(); }];
 }
-
-- (void)webView:(WKWebView*)w runJavaScriptConfirmPanelWithMessage:(NSString*)m initiatedByFrame:(WKFrameInfo*)f
+- (void)webView:(WKWebView*)w runJavaScriptConfirmPanelWithMessage:(NSString*)message initiatedByFrame:(WKFrameInfo*)frame
     completionHandler:(void (^)(BOOL))done {
-  done(YES);
+  [self ask:kConfirm args:@[ OrNull(frame.request.URL.absoluteString), message ?: @"" ]
+      answer:^(int code, NSString*, NSString*) { done(code == 1); }];
+}
+- (void)_webView:(WKWebView*)w runBeforeUnloadConfirmPanelWithMessage:(NSString*)message initiatedByFrame:(WKFrameInfo*)frame
+    completionHandler:(void (^)(BOOL))done {
+  [self ask:kUnload args:@[ OrNull(frame.request.URL.absoluteString), message ?: @"" ]
+      answer:^(int code, NSString*, NSString*) { done(code != 0); }];
 }
 
-// window.open / target=_blank: in this same view (no multiple-window support).
+// window.open, target=_blank: another WebView if the app wants to have such windows.
 - (WKWebView*)webView:(WKWebView*)w createWebViewWithConfiguration:(WKWebViewConfiguration*)c
-      forNavigationAction:(WKNavigationAction*)a windowFeatures:(WKWindowFeatures*)f {
-  if (a.request.URL) [w loadRequest:a.request];
-  return nil;
+    forNavigationAction:(WKNavigationAction*)a windowFeatures:(WKWindowFeatures*)f {
+  bool gesture = a.navigationType == WKNavigationTypeLinkActivated || Flag(a, @selector(_isUserInitiated));
+  if (!(settings & kMultipleWindows)) {
+    if (a.request.URL.absoluteString.length == 0) return nil;
+    gestured = gesture;
+    next = kByPage;
+    [w loadRequest:a.request];
+    return nil;
+  }
+  c.userContentController = [WKUserContentController new];  // (the opener's objects aren't the window's)
+  APWebView* window = [APWebView new];
+  window->scale = scale;
+  [window make:c];
+  window->settings = settings;
+  auto handle = reinterpret_cast<jlong>((__bridge_retained void*)window);
+  [self send:kWindow n:handle args:@[ OrNull(a.request.URL.absoluteString), gesture ? @"1" : @"0" ]];
+  return window->web;
+}
+- (void)webViewDidClose:(WKWebView*)w { [self send:kClose n:0 args:@[]]; }
+
+static NSString* Origin(WKSecurityOrigin* o) {
+  NSString* port = o.port ? [NSString stringWithFormat:@":%ld", (long)o.port] : @"";
+  return [NSString stringWithFormat:@"%@://%@%@/", o.protocol, o.host, port];
+}
+- (void)webView:(WKWebView*)w requestMediaCapturePermissionForOrigin:(WKSecurityOrigin*)origin
+    initiatedByFrame:(WKFrameInfo*)frame type:(WKMediaCaptureType)type
+     decisionHandler:(void (^)(WKPermissionDecision))decide {
+  [self ask:kPermission args:@[ Origin(origin), type != WKMediaCaptureTypeMicrophone ? @"1" : @"0", type != WKMediaCaptureTypeCamera ? @"1" : @"0" ]
+      answer:^(int code, NSString*, NSString*) { decide(code == 1 ? WKPermissionDecisionGrant : WKPermissionDecisionDeny); }];
+}
+- (void)_webView:(WKWebView*)w requestGeolocationPermissionForOrigin:(WKSecurityOrigin*)origin
+    initiatedByFrame:(WKFrameInfo*)frame decisionHandler:(void (^)(WKPermissionDecision))decide {
+  [self ask:kLocation args:@[ Origin(origin) ]
+      answer:^(int code, NSString*, NSString*) { decide(code == 1 ? WKPermissionDecisionGrant : WKPermissionDecisionDeny); }];
 }
 
 @end
 
+namespace andropkg_web {
+
+static APWebView* Of(WKWebView* web) { return web ? objc_getAssociatedObject(web, kViewKey) : nil; }
+
+jobject PeerOf(WKWebView* web, JNIEnv* env) {
+  APWebView* v = Of(web);
+  return v && v->peer && !v->gone ? env->NewLocalRef(v->peer) : nullptr;
+}
+void Send(WKWebView* web, int event, jlong n, NSArray* args) { [Of(web) send:event n:n args:args]; }
+
+void Challenge(WKWebView* web, NSURLAuthenticationChallenge* c,
+               void (^answer)(NSURLSessionAuthChallengeDisposition, NSURLCredential*)) {
+  NSURLProtectionSpace* space = c.protectionSpace;
+  NSString* method = space.authenticationMethod;
+  APWebView* v = Of(web);
+  if ([method isEqualToString:NSURLAuthenticationMethodServerTrust] && space.serverTrust && APWebView.accepted.count) {
+    CFArrayRef chain = SecTrustCopyCertificateChain(space.serverTrust);
+    NSData* leaf = chain && CFArrayGetCount(chain) ? CFBridgingRelease(SecCertificateCopyData(
+                       (SecCertificateRef)CFArrayGetValueAtIndex(chain, 0))) : nil;
+    if (chain) CFRelease(chain);
+    if (leaf && [APWebView.accepted containsObject:[APWebView key:leaf of:space.host]]) {
+      return answer(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:space.serverTrust]);
+    }
+  }
+  bool password = [@[ NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLAuthenticationMethodNTLM ]
+      containsObject:method];
+  if (!v || !password || space.isProxy) return answer(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+  [v ask:kAuth args:@[ space.host ?: @"", space.realm ?: @"", c.previousFailureCount == 0 ? @"1" : @"0" ]
+      answer:^(int code, NSString* user, NSString* pass) {
+        if (code != 1) return answer(NSURLSessionAuthChallengePerformDefaultHandling, nil);  // the server's own page
+        answer(NSURLSessionAuthChallengeUseCredential,
+               [NSURLCredential credentialWithUser:user ?: @"" password:pass ?: @"" persistence:NSURLCredentialPersistenceForSession]);
+      }];
+}
+
+}  // namespace andropkg_web
+
 namespace {
 
 APWebView* Get(jlong h) { return (__bridge APWebView*)reinterpret_cast<void*>(h); }
+void Later(dispatch_block_t b) { dispatch_async(dispatch_get_main_queue(), b); }
 
-jlong wk_create(JNIEnv* env, jobject thiz, jstring jua, jboolean js) {
-  NSString* ua = NS(env, jua);
+// nativeCreate(serves http, https and file itself, media needs a tap)
+jlong wk_create(JNIEnv* env, jobject thiz, jboolean own, jboolean gesture) {
   APWebView* v = [APWebView new];
   v->peer = env->NewGlobalRef(thiz);
   OnMain(^{
-    WKWebViewConfiguration* config = [WKWebViewConfiguration new];
-    config.websiteDataStore = WKWebsiteDataStore.defaultDataStore;
-    config.allowsInlineMediaPlayback = YES;
-    config.defaultWebpagePreferences.allowsContentJavaScript = js;
-    config.preferences.javaScriptCanOpenWindowsAutomatically = YES;
-    v->web = [[WKWebView alloc] initWithFrame:CGRectZero configuration:config];
-    if (ua.length) v->web.customUserAgent = ua;
-    v->web.navigationDelegate = v;
-    v->web.UIDelegate = v;
-    v->web.opaque = NO;
-    v->web.backgroundColor = UIColor.whiteColor;
-    if (@available(iOS 16.4, *)) v->web.inspectable = YES;
-    for (NSString* k in @[ @"estimatedProgress", @"title", @"URL" ]) {
-      [v->web addObserver:v forKeyPath:k options:NSKeyValueObservingOptionNew context:nullptr];
+    WKWebViewConfiguration* c = [WKWebViewConfiguration new];
+    c.websiteDataStore = DataStore();
+    c.mediaTypesRequiringUserActionForPlayback = gesture ? WKAudiovisualMediaTypeAll : WKAudiovisualMediaTypeNone;
+#if TARGET_OS_IPHONE
+    c.allowsInlineMediaPlayback = YES;
+#endif
+    id<WKURLSchemeHandler> handler = ContentHandler();
+    [c setURLSchemeHandler:handler forURLScheme:@"content"];
+    if (own) {
+      AllowOwnSchemes();
+      for (NSString* s in @[ @"http", @"https", @"file" ]) [c setURLSchemeHandler:handler forURLScheme:s];
+      // A page from a file loads nothing else from files otherwise (WebContent.java limits it).
+      Set(c, @YES, @"allowUniversalAccessFromFileURLs");
     }
-    v->clip = [[UIView alloc] initWithFrame:CGRectZero];
-    v->clip.clipsToBounds = YES;
-    v->clip.hidden = YES;
-    [v->clip addSubview:v->web];
-    [RootView() addSubview:v->clip];
+    [v make:c];
   });
   return reinterpret_cast<jlong>((__bridge_retained void*)v);
 }
 
-void wk_destroy(JNIEnv* env, jobject, jlong h) {
-  APWebView* v = (__bridge_transfer APWebView*)reinterpret_cast<void*>(h);
+// A window that a page has opened is this WebView's now.
+void wk_adopt(JNIEnv* env, jobject thiz, jlong h) {
+  APWebView* v = Get(h);
+  jobject peer = env->NewGlobalRef(thiz);
   OnMain(^{
-    for (NSString* k in @[ @"estimatedProgress", @"title", @"URL" ]) [v->web removeObserver:v forKeyPath:k];
-    [v->web stopLoading];
-    v->web.navigationDelegate = nil;
-    v->web.UIDelegate = nil;
-    [v->clip removeFromSuperview];
+    v->peer = peer;
+    NSArray<dispatch_block_t>* early = v->early;
+    v->early = nil;
+    for (dispatch_block_t event in early) event();
   });
-  env->DeleteGlobalRef(v->peer);
-  v->peer = nullptr;
+}
+
+void wk_destroy(JNIEnv* env, jclass, jlong h) {
+  APWebView* v = (__bridge_transfer APWebView*)reinterpret_cast<void*>(h);
+  __block jobject peer = nullptr;
+  OnMain(^{
+    [v unmake];
+    peer = v->peer;
+    v->peer = nullptr;
+  });
+  if (peer) env->DeleteGlobalRef(peer);
 }
 
 // The view's full rectangle and its visible (clipped) part, in display pixels.
-void wk_setFrame(JNIEnv*, jobject, jlong h, jint x, jint y, jint w, jint hgt, jint cx, jint cy, jint cw, jint ch,
+void wk_setFrame(JNIEnv*, jclass, jlong h, jint x, jint y, jint w, jint hgt, jint cx, jint cy, jint cw, jint ch,
                  jboolean visible, jint displayWidth) {
   APWebView* v = Get(h);
-  dispatch_async(dispatch_get_main_queue(), ^{
-    UIView* root = v->clip.superview;
+  Later(^{
+    APView* root = v->clip.superview;
     if (!root || displayWidth <= 0) return;
-    CGFloat s = root.bounds.size.width / displayWidth;
+    CGFloat s = v->scale = root.bounds.size.width / displayWidth;
     v->clip.frame = CGRectMake(cx * s, cy * s, cw * s, ch * s);
     v->web.frame = CGRectMake((x - cx) * s, (y - cy) * s, w * s, hgt * s);
     bool show = visible && cw > 0 && ch > 0;
+#if TARGET_OS_IPHONE
     if (show && v->clip.hidden) [root bringSubviewToFront:v->clip];
+#endif
     v->clip.hidden = !show;
   });
 }
 
-void wk_loadUrl(JNIEnv* env, jobject, jlong h, jstring jurl, jobjectArray jheaders) {
+// nativeLoad(url, method, headers, body, cache mode)
+void wk_load(JNIEnv* env, jclass, jlong h, jstring jurl, jstring jmethod, jobjectArray jheaders, jbyteArray jbody, jint cache) {
   APWebView* v = Get(h);
-  NSString* s = NS(env, jurl);
-  NSURL* url = s ? [NSURL URLWithString:s] : nil;
+  NSURL* url = [NSURL URLWithString:NS(env, jurl) ?: @""];
   if (!url) return;
-  NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url];
-  jsize n = jheaders ? env->GetArrayLength(jheaders) : 0;
-  for (jsize i = 0; i + 1 < n; i += 2) {
-    jstring k = static_cast<jstring>(env->GetObjectArrayElement(jheaders, i));
-    jstring val = static_cast<jstring>(env->GetObjectArrayElement(jheaders, i + 1));
-    NSString* ks = NS(env, k);
-    NSString* vs = NS(env, val);
-    if (ks && vs) [req setValue:vs forHTTPHeaderField:ks];
-    env->DeleteLocalRef(k);
-    env->DeleteLocalRef(val);
-  }
-  dispatch_async(dispatch_get_main_queue(), ^{
-    v->programmatic = url.absoluteString;
-    [v->web loadRequest:req];
+  NSMutableURLRequest* r = [NSMutableURLRequest requestWithURL:url];
+  r.HTTPMethod = NS(env, jmethod);
+  r.HTTPBody = Data(env, jbody);
+  // WebSettings.LOAD_CACHE_ELSE_NETWORK, LOAD_NO_CACHE, LOAD_CACHE_ONLY
+  if (cache == 1) r.cachePolicy = NSURLRequestReturnCacheDataElseLoad;
+  if (cache == 2) r.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+  if (cache == 3) r.cachePolicy = NSURLRequestReturnCacheDataDontLoad;
+  NSDictionary<NSString*, NSString*>* headers = Headers(env, jheaders);
+  for (NSString* k in headers) [r setValue:headers[k] forHTTPHeaderField:k];
+  Later(^{
+    if (url.isFileURL) return [v loadFile:r];
+    v->after = nil;
+    v->next = kByApp;
+    [v->web loadRequest:r];
   });
 }
 
-void wk_loadHtml(JNIEnv* env, jobject, jlong h, jstring jhtml, jstring jbase) {
+// nativeLoadData(data, mime, encoding, base URL, error page)
+void wk_loadData(JNIEnv* env, jclass, jlong h, jbyteArray jdata, jstring jmime, jstring jencoding, jstring jbase, jboolean error) {
   APWebView* v = Get(h);
-  NSString* html = NS(env, jhtml) ?: @"";
-  NSString* base = NS(env, jbase);
-  dispatch_async(dispatch_get_main_queue(), ^{
-    NSURL* b = base.length ? [NSURL URLWithString:base] : nil;
-    v->programmatic = b.absoluteString ?: @"about:blank";
-    [v->web loadHTMLString:html baseURL:b];
+  NSData* data = Data(env, jdata);
+  NSString *mime = NS(env, jmime), *encoding = NS(env, jencoding);
+  NSURL* base = [NSURL URLWithString:NS(env, jbase) ?: @"about:blank"] ?: [NSURL URLWithString:@"about:blank"];
+  Later(^{
+    v->after = nil;
+    v->next = error ? kErrorPage : kByApp;
+    if (error && [v->web respondsToSelector:@selector(_loadAlternateHTMLString:baseURL:forUnreachableURL:)]) {
+      // (Asks for no permission.) Reloading it tries the address again.
+      v->now = kErrorPage;
+      v->next = kByPage;
+      [(NSObject*)v->web _loadAlternateHTMLString:[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+                                          baseURL:nil
+                                forUnreachableURL:base];
+      return;
+    }
+    [v->web loadData:data MIMEType:mime characterEncodingName:encoding baseURL:base];
   });
 }
 
-void wk_evaluate(JNIEnv* env, jobject, jlong h, jstring jscript, jint callback) {
+void wk_evaluate(JNIEnv* env, jclass, jlong h, jstring jscript, jint callback) {
   APWebView* v = Get(h);
   NSString* script = NS(env, jscript) ?: @"";
-  dispatch_async(dispatch_get_main_queue(), ^{
+  Later(^{
     [v->web evaluateJavaScript:script completionHandler:^(id result, NSError* error) {
+      if (callback == 0) return;
       NSString* json = @"null";  // as Android: the JSON value of the result
-      if (result && ![result isKindOfClass:NSNull.class]) {
-        NSData* d = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingFragmentsAllowed error:nil];
+      if (result && [NSJSONSerialization isValidJSONObject:@[ result ]]) {
+        NSData* d = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingFragmentsAllowed | NSJSONWritingWithoutEscapingSlashes error:nil];
         if (d) json = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
       }
-      if (v->peer == nullptr) return;
-      JNIEnv* e = Env();
-      jstring j = J(e, json);
-      e->CallVoidMethod(v->peer, gOnEvalResult, callback, j);
-      Check(e);
-      if (j) e->DeleteLocalRef(j);
+      [v send:kEvaluated n:callback args:@[ json ]];
     }];
   });
 }
 
-// Scripts that run before every page's own (JS interface shims), and once in the current page.
-void wk_addUserScript(JNIEnv* env, jobject, jlong h, jstring jsrc) {
+// Scripts that run before every page's own.
+void wk_setScripts(JNIEnv* env, jclass, jlong h, jobjectArray jscripts) {
   APWebView* v = Get(h);
-  NSString* src = NS(env, jsrc) ?: @"";
-  dispatch_async(dispatch_get_main_queue(), ^{
-    WKUserScript* us = [[WKUserScript alloc] initWithSource:src injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                           forMainFrameOnly:NO];
-    [v->web.configuration.userContentController addUserScript:us];
-    [v->web evaluateJavaScript:src completionHandler:nil];
+  NSMutableArray<NSString*>* scripts = [NSMutableArray array];
+  for (jsize i = 0; i < env->GetArrayLength(jscripts); i++) {
+    auto s = static_cast<jstring>(env->GetObjectArrayElement(jscripts, i));
+    [scripts addObject:NS(env, s) ?: @""];
+    env->DeleteLocalRef(s);
+  }
+  Later(^{
+    WKUserContentController* c = v->web.configuration.userContentController;
+    [c removeAllUserScripts];
+    for (NSString* s in scripts) {
+      [c addUserScript:[[WKUserScript alloc] initWithSource:s injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
+    }
   });
 }
 
-void wk_command(JNIEnv*, jobject, jlong h, jint cmd) {
+// WkWebView.command's numbers.
+void wk_command(JNIEnv*, jclass, jlong h, jint command, jint n) {
   APWebView* v = Get(h);
-  dispatch_async(dispatch_get_main_queue(), ^{
-    switch (cmd) {
-      case 0: [v->web goBack]; break;
-      case 1: [v->web goForward]; break;
-      case 2: [v->web reload]; break;
-      case 3: [v->web stopLoading]; break;
-      case 4: [v->web becomeFirstResponder]; break;
+  Later(^{
+    WKWebView* w = v->web;
+    switch (command) {
+      case 0:
+        if (WKBackForwardListItem* item = [w.backForwardList itemAtIndex:n]) [w goToBackForwardListItem:item];
+        break;
+      case 1: [w reload]; break;
+      case 2: [w stopLoading]; break;
+#if TARGET_OS_IPHONE
+      case 3: [w becomeFirstResponder]; break;
+#endif
+      case 4:
+        if ([w.backForwardList respondsToSelector:@selector(_removeAllItems)]) [(NSObject*)w.backForwardList _removeAllItems];
+        break;
+      case 5: [w setAllMediaPlaybackSuspended:n != 0 completionHandler:nil]; break;
       default: break;
     }
   });
 }
 
-jint wk_history(JNIEnv*, jobject, jlong h) {  // bit 0: can go back, bit 1: can go forward
+// How many pages back << 32 | how many forward.
+jlong wk_steps(JNIEnv*, jclass, jlong h) {
   APWebView* v = Get(h);
-  __block jint r = 0;
-  OnMain(^{ r = (v->web.canGoBack ? 1 : 0) | (v->web.canGoForward ? 2 : 0); });
+  __block jlong r = 0;
+  OnMain(^{
+    WKBackForwardList* l = v->web.backForwardList;
+    r = static_cast<jlong>(l.backList.count) << 32 | static_cast<jlong>(l.forwardList.count);
+  });
   return r;
 }
 
-void wk_setUserAgent(JNIEnv* env, jobject, jlong h, jstring jua) {
+// {address, title, first address} of each page of the history.
+jobjectArray wk_history(JNIEnv* env, jclass, jlong h) {
   APWebView* v = Get(h);
-  NSString* ua = NS(env, jua);
-  dispatch_async(dispatch_get_main_queue(), ^{ v->web.customUserAgent = ua; });
+  NSMutableArray* all = [NSMutableArray array];
+  OnMain(^{
+    WKBackForwardList* l = v->web.backForwardList;
+    NSMutableArray<WKBackForwardListItem*>* items = [l.backList mutableCopy];
+    if (l.currentItem) [items addObject:l.currentItem];
+    [items addObjectsFromArray:l.forwardList];
+    for (WKBackForwardListItem* i in items) {
+      [all addObjectsFromArray:@[ i.URL.absoluteString ?: @"", i.title ?: @"", i.initialURL.absoluteString ?: @"" ]];
+    }
+  });
+  return Strings(env, all);
 }
 
-void wk_setBackground(JNIEnv*, jobject, jlong h, jint argb) {
+// The view's state, or (given one) back to it.
+jbyteArray wk_state(JNIEnv* env, jclass, jlong h, jbyteArray jstate) {
   APWebView* v = Get(h);
-  dispatch_async(dispatch_get_main_queue(), ^{
+  NSData* state = Data(env, jstate);
+  __block NSData* now = nil;
+  OnMain(^{
+    if (state) {
+      v->next = kByApp;
+      v->web.interactionState = state;
+      return;
+    }
+    id s = v->web.interactionState;
+    if ([s isKindOfClass:NSData.class] && v->web.backForwardList.currentItem) now = s;
+  });
+  return Bytes(env, now);
+}
+
+// nativeSettings(flags, smallest font, text zoom %, user agent)
+void wk_settings(JNIEnv* env, jclass, jlong h, jint flags, jint font, jint textZoom, jstring jagent) {
+  APWebView* v = Get(h);
+  NSString* agent = NS(env, jagent);
+  Later(^{
+    v->settings = flags;
+    WKWebView* w = v->web;
+    w.customUserAgent = agent;
+    WKPreferences* p = w.configuration.preferences;
+    p.minimumFontSize = font;
+    p.javaScriptCanOpenWindowsAutomatically = (flags & kWindowsWithoutGesture) != 0;
+    p.elementFullscreenEnabled = (flags & kFullscreen) != 0;
+    Set(p, @((flags & kImages) != 0), @"loadsImagesAutomatically");
+    Set(p, @((flags & kFileFromFile) != 0), @"allowFileAccessFromFileURLs");
+#if TARGET_OS_IPHONE
+    w.overrideUserInterfaceStyle = flags & kDark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+    w.scrollView.bouncesZoom = (flags & kPinch) != 0;
+#else
+    w.appearance = [NSAppearance appearanceNamed:flags & kDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    w.allowsMagnification = (flags & kPinch) != 0;
+    SEL zoom = NSSelectorFromString(@"_setTextZoomFactor:");  // (iOS: PageScripts.java)
+    if ([w respondsToSelector:zoom]) reinterpret_cast<void (*)(id, SEL, double)>(objc_msgSend)(w, zoom, textZoom / 100.0);
+#endif
+  });
+}
+
+void wk_setBackground(JNIEnv*, jclass, jlong h, jint argb) {
+#if TARGET_OS_IPHONE
+  APWebView* v = Get(h);
+  Later(^{
     UIColor* c = [UIColor colorWithRed:((argb >> 16) & 0xff) / 255.0 green:((argb >> 8) & 0xff) / 255.0
                                   blue:(argb & 0xff) / 255.0 alpha:((uint32_t)argb >> 24) / 255.0];
     v->web.backgroundColor = c;
     v->web.scrollView.backgroundColor = c;
   });
+#endif
 }
 
-// ---- CookieManager: WKHTTPCookieStore -------------------------------------------------------
-
-WKHTTPCookieStore* Store() { return WKWebsiteDataStore.defaultDataStore.httpCookieStore; }
-
-void ck_set(JNIEnv* env, jclass, jstring jurl, jstring jvalue) {
-  NSURL* url = [NSURL URLWithString:NS(env, jurl) ?: @""];
-  NSString* value = NS(env, jvalue);
-  if (!url || !value) return;
-  NSArray<NSHTTPCookie*>* cookies = [NSHTTPCookie cookiesWithResponseHeaderFields:@{@"Set-Cookie" : value}
-                                                                           forURL:url];
-  dispatch_semaphore_t done = dispatch_semaphore_create(0);
-  __block NSInteger pending = cookies.count;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    if (pending == 0) dispatch_semaphore_signal(done);
-    for (NSHTTPCookie* c in cookies) {
-      [Store() setCookie:c completionHandler:^{
-        if (--pending == 0) dispatch_semaphore_signal(done);
-      }];
-    }
+void wk_scrollTo(JNIEnv*, jclass, jlong h, jint x, jint y) {  // (display pixels)
+  APWebView* v = Get(h);
+  Later(^{
+    double s = v->scale;
+#if TARGET_OS_IPHONE
+    UIScrollView* view = v->web.scrollView;
+    CGFloat right = MAX(0, view.contentSize.width - view.bounds.size.width);
+    CGFloat bottom = MAX(0, view.contentSize.height - view.bounds.size.height);
+    view.contentOffset = CGPointMake(MIN(x * s, right), MIN(y * s, bottom));
+#else
+    [v->web evaluateJavaScript:[NSString stringWithFormat:@"window.scrollTo(%f,%f)", x * s, y * s] completionHandler:nil];
+#endif
   });
-  if (!NSThread.isMainThread) dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
 }
 
-bool Matches(NSHTTPCookie* c, NSURL* url) {
-  NSString* host = url.host.lowercaseString ?: @"";
-  NSString* domain = c.domain.lowercaseString;
-  bool hostOk = [domain hasPrefix:@"."] ? ([host hasSuffix:domain] || [host isEqualToString:[domain substringFromIndex:1]])
-                                         : [host isEqualToString:domain];
-  NSString* path = url.path.length ? url.path : @"/";
-  bool pathOk = [path hasPrefix:c.path ?: @"/"];
-  bool secureOk = !c.isSecure || [url.scheme.lowercaseString isEqualToString:@"https"];
-  bool fresh = c.expiresDate == nil || c.expiresDate.timeIntervalSinceNow > 0;
-  return hostOk && pathOk && secureOk && fresh;
+// Zooms in or out by `factor`; the zoom then.
+jfloat wk_zoom(JNIEnv*, jclass, jlong h, jfloat factor) {
+  APWebView* v = Get(h);
+  __block jfloat zoom = 1;
+  OnMain(^{
+#if TARGET_OS_IPHONE
+    UIScrollView* view = v->web.scrollView;
+    if (factor != 1) {
+      [view setZoomScale:MIN(MAX(view.zoomScale * factor, view.minimumZoomScale), view.maximumZoomScale) animated:NO];
+    }
+    zoom = static_cast<jfloat>(view.zoomScale);
+#else
+    if (factor != 1) v->web.magnification *= factor;
+    zoom = static_cast<jfloat>(v->web.magnification);
+#endif
+  });
+  return zoom;
 }
 
-jstring ck_get(JNIEnv* env, jclass, jstring jurl) {
-  NSURL* url = [NSURL URLWithString:NS(env, jurl) ?: @""];
-  if (!url || NSThread.isMainThread) return nullptr;  // (the store answers on the main thread)
-  __block NSString* header = nil;
-  dispatch_semaphore_t done = dispatch_semaphore_create(0);
-  dispatch_async(dispatch_get_main_queue(), ^{
-    [Store() getAllCookies:^(NSArray<NSHTTPCookie*>* all) {
-      NSMutableArray* parts = [NSMutableArray array];
-      for (NSHTTPCookie* c in all) {
-        if (Matches(c, url)) [parts addObject:[NSString stringWithFormat:@"%@=%@", c.name, c.value]];
-      }
-      header = parts.count ? [parts componentsJoinedByString:@"; "] : nil;
-      dispatch_semaphore_signal(done);
+void wk_find(JNIEnv* env, jclass, jlong h, jstring jtext, jboolean forward) {
+  APWebView* v = Get(h);
+  NSString* text = NS(env, jtext) ?: @"";
+  Later(^{
+    WKFindConfiguration* c = [WKFindConfiguration new];
+    c.backwards = !forward;
+    c.wraps = YES;
+    [v->web findString:text withConfiguration:c completionHandler:^(WKFindResult* r) {
+      [v send:kFound n:r.matchFound args:@[]];
     }];
   });
-  dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-  return J(env, header);
 }
 
-void ck_removeAll(JNIEnv*, jclass) {
-  dispatch_semaphore_t done = dispatch_semaphore_create(0);
-  dispatch_async(dispatch_get_main_queue(), ^{
-    [WKWebsiteDataStore.defaultDataStore removeDataOfTypes:[NSSet setWithObject:WKWebsiteDataTypeCookies]
-                                             modifiedSince:NSDate.distantPast
-                                         completionHandler:^{ dispatch_semaphore_signal(done); }];
+void wk_answer(JNIEnv* env, jclass, jlong h, jlong id, jint code, jstring ja, jstring jb) {
+  APWebView* v = Get(h);
+  NSString *a = NS(env, ja), *b = NS(env, jb);
+  Later(^{
+    APAnswer answer = v->questions[@(id)];
+    if (!answer) return;  // (answered when the view went)
+    [v->questions removeObjectForKey:@(id)];
+    answer(code, a, b);
   });
-  if (!NSThread.isMainThread) dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
 }
 
 }  // namespace
 
 extern "C" void andropkg_register_webview(JNIEnv* env, jclass cls) {
-  if (gCls != nullptr || cls == nullptr) return;
-  env->GetJavaVM(&gVm);
-  static const JNINativeMethod kMethods[] = {
-      {"nativeCreate", "(Ljava/lang/String;Z)J", reinterpret_cast<void*>(wk_create)},
-      {"nativeDestroy", "(J)V", reinterpret_cast<void*>(wk_destroy)},
-      {"nativeSetFrame", "(JIIIIIIIIZI)V", reinterpret_cast<void*>(wk_setFrame)},
-      {"nativeLoadUrl", "(JLjava/lang/String;[Ljava/lang/String;)V", reinterpret_cast<void*>(wk_loadUrl)},
-      {"nativeLoadHtml", "(JLjava/lang/String;Ljava/lang/String;)V", reinterpret_cast<void*>(wk_loadHtml)},
-      {"nativeEvaluate", "(JLjava/lang/String;I)V", reinterpret_cast<void*>(wk_evaluate)},
-      {"nativeAddUserScript", "(JLjava/lang/String;)V", reinterpret_cast<void*>(wk_addUserScript)},
-      {"nativeCommand", "(JI)V", reinterpret_cast<void*>(wk_command)},
-      {"nativeHistory", "(J)I", reinterpret_cast<void*>(wk_history)},
-      {"nativeSetUserAgent", "(JLjava/lang/String;)V", reinterpret_cast<void*>(wk_setUserAgent)},
-      {"nativeSetBackground", "(JI)V", reinterpret_cast<void*>(wk_setBackground)},
-      {"nativeSetCookie", "(Ljava/lang/String;Ljava/lang/String;)V", reinterpret_cast<void*>(ck_set)},
-      {"nativeGetCookie", "(Ljava/lang/String;)Ljava/lang/String;", reinterpret_cast<void*>(ck_get)},
-      {"nativeRemoveAllCookies", "()V", reinterpret_cast<void*>(ck_removeAll)},
+  if (gVm != nullptr || cls == nullptr) return;
+  JavaVM* vm = nullptr;
+  env->GetJavaVM(&vm);
+#define M(name, sig, fn) \
+  { const_cast<char*>(name), const_cast<char*>(sig), reinterpret_cast<void*>(fn) }
+  const JNINativeMethod kMethods[] = {
+      M("nativeCreate", "(ZZ)J", wk_create),
+      M("nativeAdopt", "(J)V", wk_adopt),
+      M("nativeDestroy", "(J)V", wk_destroy),
+      M("nativeSetFrame", "(JIIIIIIIIZI)V", wk_setFrame),
+      M("nativeLoad", "(JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BI)V", wk_load),
+      M("nativeLoadData", "(J[BLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V", wk_loadData),
+      M("nativeEvaluate", "(JLjava/lang/String;I)V", wk_evaluate),
+      M("nativeSetScripts", "(J[Ljava/lang/String;)V", wk_setScripts),
+      M("nativeCommand", "(JII)V", wk_command),
+      M("nativeSteps", "(J)J", wk_steps),
+      M("nativeHistory", "(J)[Ljava/lang/String;", wk_history),
+      M("nativeState", "(J[B)[B", wk_state),
+      M("nativeSettings", "(JIIILjava/lang/String;)V", wk_settings),
+      M("nativeSetBackground", "(JI)V", wk_setBackground),
+      M("nativeScrollTo", "(JII)V", wk_scrollTo),
+      M("nativeZoom", "(JF)F", wk_zoom),
+      M("nativeFind", "(JLjava/lang/String;Z)V", wk_find),
+      M("nativeAnswer", "(JJILjava/lang/String;Ljava/lang/String;)V", wk_answer),
   };
-  if (env->RegisterNatives(cls, kMethods, sizeof kMethods / sizeof *kMethods) != JNI_OK) {
-    env->ExceptionClear();
+#undef M
+  gOnEvent = env->GetMethodID(cls, "onEvent", "(IJ[Ljava/lang/String;)V");
+  if (gOnEvent == nullptr || env->RegisterNatives(cls, kMethods, sizeof kMethods / sizeof *kMethods) != JNI_OK ||
+      !RegisterContent(env, cls)) {
+    Check(env);
     return;
   }
-  gOnPageStarted = env->GetMethodID(cls, "onPageStarted", "(Ljava/lang/String;)V");
-  gOnPageFinished = env->GetMethodID(cls, "onPageFinished", "(Ljava/lang/String;)V");
-  gOnProgress = env->GetMethodID(cls, "onProgress", "(I)V");
-  gOnTitle = env->GetMethodID(cls, "onTitle", "(Ljava/lang/String;)V");
-  gOnUrl = env->GetMethodID(cls, "onUrl", "(Ljava/lang/String;)V");
-  gOnError = env->GetMethodID(cls, "onError", "(ILjava/lang/String;Ljava/lang/String;)V");
-  gShouldOverride = env->GetMethodID(cls, "shouldOverride", "(Ljava/lang/String;ZZ)Z");
-  gOnJsCall = env->GetMethodID(cls, "onJsCall", "(Ljava/lang/String;)Ljava/lang/String;");
-  gOnEvalResult = env->GetMethodID(cls, "onEvalResult", "(ILjava/lang/String;)V");
-  gCls = static_cast<jclass>(env->NewGlobalRef(cls));
-  if (jfieldID f = env->GetStaticFieldID(cls, "sAvailable", "Z")) env->SetStaticBooleanField(cls, f, JNI_TRUE);
-  env->ExceptionClear();
+  gVm = vm;
 }
-
-#else  // macOS dev loop: no host window; apps keep the text WebView.
-
-extern "C" void andropkg_register_webview(JNIEnv*, jclass) {}
-
-#endif

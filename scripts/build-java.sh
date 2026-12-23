@@ -10,8 +10,9 @@ SDK=${ANDROID_PLATFORM_JAR:-$HOME/Library/Android/sdk/platforms/android-37.0/and
 d8() { JAVA_HOME=$J "$BT/d8" --min-api 34 --lib "$SDK" "$@"; }
 javac() { "$J/bin/javac" --release 8 -nowarn -Xlint:-options "$@"; }
 
-out="$root/build/services"; rm -rf "$out"; mkdir -p "$out/classes"
-javac -cp "$SDK" -d "$out/classes" $(find "$root/services/src" -name '*.java')
+out="$root/build/services"; rm -rf "$out"; mkdir -p "$out/classes" "$out/stubs"
+javac -cp "$SDK" -d "$out/stubs" $(find "$root/services/stubs" -name '*.java')  # (not in the dex)
+javac -cp "$out/stubs:$SDK" -d "$out/classes" $(find "$root/services/src" -name '*.java')
 d8 --output "$out" $(find "$out/classes" -name '*.class')
 mv "$out/classes.dex" "$out/services.dex"
 

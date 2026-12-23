@@ -497,7 +497,7 @@ public final class AndroPkgSystem {
             // later). Installed once the application is bound: apps call
             // WebView.setDataDirectorySuffix() in attachBaseContext, before WebView may initialize.
             new android.os.Handler(android.os.Looper.getMainLooper())
-                    .post(dev.andropkg.system.webview.TextWebView::install);
+                    .post(dev.andropkg.system.webview.WebViews::install);
             PowerImpl.INSTANCE.startBattery(broadcasts);
             ConnectivityManagerImpl.INSTANCE.start();
             new android.os.Handler(android.os.Looper.getMainLooper()).post(AlarmManagerImpl.INSTANCE::start);
@@ -752,8 +752,8 @@ public final class AndroPkgSystem {
 
         public PackageInfo getPackageInfo(String pkg, long flags, int userId) {
             if (appInfo.packageName.equals(pkg)) return packageInfo;
-            if (dev.andropkg.system.webview.TextWebView.PACKAGE.equals(pkg)) {
-                return dev.andropkg.system.webview.TextWebView.packageInfo();  // the WebView "package"
+            if (dev.andropkg.system.webview.WebViews.PACKAGE.equals(pkg)) {
+                return dev.andropkg.system.webview.WebViews.packageInfo();  // the WebView "package"
             }
             PackageInfo system = SystemIntents.packageInfo(pkg);  // (AppAuth looks at the browser's)
             if (system != null) return system;

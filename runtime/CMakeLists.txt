@@ -249,7 +249,8 @@ add_library(andropkg_skia_metal OBJECT ${ANDROPKG_SKIA_MTL_SRCS} ${CMAKE_CURRENT
 target_include_directories(andropkg_skia_metal PRIVATE $<TARGET_PROPERTY:libskia,INCLUDE_DIRECTORIES>)
 target_compile_options(andropkg_skia_metal PRIVATE $<TARGET_PROPERTY:libskia,COMPILE_OPTIONS> -fobjc-arc -std=gnu++17 -fno-rtti)
 
-add_library(andropkg_webview OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/webview/wkwebview.mm)
+add_library(andropkg_webview OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/webview/wkwebview.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/webview/web_content.mm)
 target_compile_options(andropkg_webview PRIVATE -fobjc-arc -std=gnu++17)
 target_include_directories(andropkg_webview PRIVATE ${ANDROPKG_AOSP}/libnativehelper/include_jni)
 andropkg_jni_dylib(libandroid_runtime andropkg_audio andropkg_webview andropkg_skia_metal libandroid_runtime libandroidfw libincfs-utils libutils libcutils
@@ -270,9 +271,9 @@ target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework CoreFoundatio
                       "-framework UserNotifications" "-framework CoreMedia" "-framework VideoToolbox"
                       "-framework CoreBluetooth")
 if(ANDROPKG_PLATFORM STREQUAL "ios")
-  target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework UIKit" "-framework WebKit")
+  target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework UIKit" "-framework WebKit" "-framework Security")
 else()
-  target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework AppKit")
+  target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework AppKit" "-framework WebKit" "-framework Security")
 endif()
 
 # ---- NDK layer: Android arm64 ELF libraries of apps (loader/, shim/, ndk-libs/) -------------

@@ -471,6 +471,32 @@ grep -qE "\[intents\] (WRONG|FAILED)" "$log/intents.log" && fail "intents: see W
 ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_SCRIPT="wait 500; exit" run intents-again \
   "\[intents\] persisted document read=true write=true \"chosen text\"" $(apk intents)
 echo "ok   intents checks"
+# WebView (WKWebView, off screen here): the app's own pages, a website served by the app itself, errors.
+run web "\[web\] done" $(apk web)
+for want in "package com.google.android.webview storage=true database=false scripts default=false" \
+    "report typeof=number a\+b looper=true" "report caught Java exception was raised" "console WARNING careful 7 line=6" \
+    "console ERROR Uncaught ReferenceError.* line=7" "title sum=5 echo=java:hi é😀" "finished https://andropkg.test/" \
+    "inline url=https://history.test/ title=sum=5 echo=java:hi é😀 progress=100" "visited https://history.test/" \
+    "data \"100% déjà\" url=data:text/html,<p>100%25" "asset \"asset page,Привет,rgb\(1, 2, 3\),app.js,module,6\"" \
+    "next asset \"secondrgb\(1, 2, 3\)\" url=file:///android_asset/www/second.html" "asset again \"asset pageapp.js\"" \
+    "asset after a website \"asset pageapp.js\"" \
+    "error -1 net::ERR_ACCESS_DENIED main=true file" "file not allowed: Webpage not available" "file read 0" \
+    "error -1 net::ERR_FILE_NOT_FOUND main=true file" "own intercepted 201 1 POST b main=false own=yes resources=true" \
+    "through the app \"new cookie=moved=1 /new\"" "cookies removed true left=false" \
+    "headers \"GET x-app=yes agent=Test/1.0 cookie=app=1\"" "cookie app=1; site=1" "override SITE/new redirect=true main=true" \
+    "moved to \"new\" url=SITE/new from=SITE/old" "posted \"POST application/x-www-form-urlencoded a=1&b=%20\"" \
+    "http error 404 Not Found main=true" "missing missing" "password for 127.0.0.1 \"the realm\" first=true" "secret secret" \
+    "download /file application/octet-stream 10 attachment; filename=\"data.bin\" agent=Test/1.0" \
+    "dialog \"sure\?\" OK" "dialogs \"answertrue\"" "certificate of localhost untrusted=true" "not trusted links" "trusted new" \
+    "override mailto:a@example.com redirect=false main=true" "error -10 net::ERR_UNKNOWN_URL_SCHEME main=true nobody" \
+    "followed to new" "back at links" "window \"new\" SITE/new" "window closed true" \
+    "history size>3=true current=links next=new back=true,false forward=true" "restored .* size=true" "cleared back=false" \
+    "long content=true up=false down=true" "page at (399|400) view at (399|400) up=true" "view follows to 70[01]" "found 2 done=true" \
+    "as high as the page: 123" "no scripts: \"quiet" "error -1 net::ERR_CLEARTEXT_NOT_PERMITTED main=true http" \
+    "error -6 net::ERR_CONNECTION_REFUSED main=true http" "session cookies: s=1; k=2 -> k=2 true"; do
+  grep -qE "\[web\] $want" "$log/web.log" || fail "web: $want" web
+done
+echo "ok   web checks"
 # Multi-touch: a two-finger pinch (POINTER_DOWN/UP, moves with both fingers, ScaleGestureDetector).
 ANDROPKG_TEST_SCRIPT="wait 1500; pinch 540,1200,200,700; wait 500; exit" run touch \
   "TouchTest.*pointers=2 pointerDown=1 pointerUp=1 twoFingerMoves=true zoomed=true" $(apk touch)
