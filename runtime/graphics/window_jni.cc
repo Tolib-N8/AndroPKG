@@ -664,6 +664,17 @@ extern "C" __attribute__((visibility("default"))) void andropkg_surface_detach_c
   s->consumerCtx = nullptr;
 }
 
+extern "C" __attribute__((visibility("default"))) void andropkg_surface_attach_consumer(
+    int64_t surface, int width, int height, andropkg_surface_consumer_fn fn, void* ctx) {
+  auto* s = reinterpret_cast<WindowSurface*>(surface);
+  if (s == nullptr || !s->isConsumer) return;
+  std::scoped_lock g(s->lock, s->consumerLock);
+  s->width = width;
+  s->height = height;
+  s->consumer = fn;
+  s->consumerCtx = ctx;
+}
+
 extern "C" __attribute__((visibility("default"))) bool andropkg_surface_get_info(int64_t surface,
                                                                                andropkg_surface_info* info) {
   auto* s = reinterpret_cast<WindowSurface*>(surface);
@@ -818,6 +829,11 @@ extern "C" __attribute__((visibility("default"))) void andropkg_window_set_times
   auto* s = static_cast<WindowSurface*>(window);
   std::lock_guard<std::mutex> g(s->lock);
   s->nextTimestampNs = ns;
+}
+
+// Whether its frames go to an ImageReader or a video encoder (egl.m).
+extern "C" __attribute__((visibility("default"))) bool andropkg_window_is_consumer(void* window) {
+  return static_cast<WindowSurface*>(window)->isConsumer;
 }
 
 // ---- vsync (Choreographer) ---------------------------------------------------------------
@@ -1432,17 +1448,19 @@ void ComposeLocked() {
 void NotifyTexture(WindowSurface* s);
 
 void PostFrame(WindowSurface* s) {
-  if (s->isConsumer) {  // an ImageReader's, drawn on the CPU (lockCanvas, ANativeWindow)
+  if (s->isConsumer) {  // an ImageReader's or an encoder's, drawn on the CPU (lockCanvas, ANativeWindow)
     std::vector<uint32_t> pixels;
     int w, h;
+    int64_t t;
     {
       std::lock_guard<std::mutex> g(s->lock);
       pixels = s->pixels;
       w = s->drawnW;
       h = s->drawnH;
+      t = s->timestampNs;
     }
     if (w > 0 && h > 0 && pixels.size() >= static_cast<size_t>(w) * h) {
-      s->Consume({nullptr, pixels.data(), nullptr, 0, w, h, -1});
+      s->Consume({nullptr, pixels.data(), nullptr, 0, w, h, t});
     }
     return;
   }
@@ -1967,9 +1985,10 @@ void Register(JNIEnv* env, const char* className, const JNINativeMethod* methods
 }  // namespace
 
 namespace {
-// An inert HardwareRenderer: views that insist on one (the text Magnifier, SurfaceView's
-// renderers) get a real root RenderNode and a proxy that draws nothing, instead of an
-// UnsatisfiedLinkError. Windows themselves draw through the software path.
+// HardwareRenderer, for those who have one of their own: Surface.lockHardwareCanvas (games, video
+// overlays, screen recorders), blurs rendered into an ImageReader, the text Magnifier. A frame is
+// drawn on the calling thread, the way Surface.lockCanvas draws: with the GPU where there is one.
+// Windows themselves draw through Surface.lockCanvas.
 jclass gRenderNodeClass;
 jmethodID gRenderNodeCreate;  // RenderNode.nCreate(String)
 jlong hr_createRootRenderNode(JNIEnv* env, jclass) {
@@ -1978,15 +1997,88 @@ jlong hr_createRootRenderNode(JNIEnv* env, jclass) {
   env->DeleteLocalRef(name);
   return node;
 }
-jlong hr_createProxy(JNIEnv*, jclass, jboolean, jlong) {
-  static char proxy;  // never dereferenced: every per-renderer native is inert
-  return reinterpret_cast<jlong>(&proxy);
-}
 }  // namespace
 
 namespace android {
 SkCanvas* andropkg_skcanvas_of(JNIEnv* env, jobject canvas);  // render_node_software.cc
+void andropkg_draw_render_node(SkCanvas* canvas, jlong node);
+jobject andropkg_render_node_bitmap(JNIEnv* env, jlong node, int width, int height);
 }
+
+namespace {
+struct RendererProxy {
+  jlong root;                 // the RenderNode of its tree (HardwareRenderer.mRootNode's)
+  jobject surface = nullptr;  // a global reference, or a weak one
+  bool weak = false;
+  jobject canvas = nullptr;   // (global) for s_lockCanvas
+  jobject committed = nullptr, completed = nullptr;  // (global) the next frame's callbacks
+};
+struct {
+  jclass canvas;
+  jmethodID canvasCtor;  // Canvas()
+  jfieldID surfaceNative;  // Surface.mNativeObject
+  jmethodID onCommit, onComplete;
+} gRenderer;
+
+void SetRef(JNIEnv* env, jobject* ref, jobject to) {
+  if (*ref) env->DeleteGlobalRef(*ref);
+  *ref = to ? env->NewGlobalRef(to) : nullptr;
+}
+void DropSurface(JNIEnv* env, RendererProxy* p) {
+  if (p->surface) p->weak ? env->DeleteWeakGlobalRef(p->surface) : env->DeleteGlobalRef(p->surface);
+  p->surface = nullptr;
+}
+jlong hr_createProxy(JNIEnv*, jclass, jboolean, jlong root) { return reinterpret_cast<jlong>(new RendererProxy{root}); }
+void hr_setSurface(JNIEnv* env, jclass, jlong proxy, jobject surface, jboolean discard) {
+  auto* p = Ptr<RendererProxy>(proxy);
+  DropSurface(env, p);
+  if (!surface) return;
+  p->weak = discard;  // (a Surface's own renderer, of lockHardwareCanvas: it would keep itself alive)
+  p->surface = p->weak ? env->NewWeakGlobalRef(surface) : env->NewGlobalRef(surface);
+}
+void hr_destroy(JNIEnv* env, jclass, jlong proxy, jlong) { DropSurface(env, Ptr<RendererProxy>(proxy)); }
+void hr_deleteProxy(JNIEnv* env, jclass, jlong proxy) {
+  auto* p = Ptr<RendererProxy>(proxy);
+  DropSurface(env, p);
+  for (jobject* r : {&p->canvas, &p->committed, &p->completed}) SetRef(env, r, nullptr);
+  delete p;
+}
+void hr_setCommitCallback(JNIEnv* env, jclass, jlong proxy, jobject callback) {
+  SetRef(env, &Ptr<RendererProxy>(proxy)->committed, callback);
+}
+void hr_setCompleteCallback(JNIEnv* env, jclass, jlong proxy, jobject callback) {
+  SetRef(env, &Ptr<RendererProxy>(proxy)->completed, callback);
+}
+jint hr_syncAndDraw(JNIEnv* env, jclass, jlong proxy, jlongArray, jint) {
+  constexpr jint kSurfaceLost = 1 << 1;  // HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND
+  auto* p = Ptr<RendererProxy>(proxy);
+  jobject surface = p->surface ? env->NewLocalRef(p->surface) : nullptr;
+  jlong native = surface ? env->GetLongField(surface, gRenderer.surfaceNative) : 0;
+  WindowSurface* s = Ptr<WindowSurface>(native);
+  bool drawn = s && s->width > 0 && s->height > 0;
+  if (drawn) {
+    if (!p->canvas) SetRef(env, &p->canvas, env->NewObject(gRenderer.canvas, gRenderer.canvasCtor));
+    s_lockCanvas(env, nullptr, native, p->canvas, nullptr);
+    if (SkCanvas* canvas = android::andropkg_skcanvas_of(env, p->canvas)) {
+      canvas->clear(SK_ColorTRANSPARENT);
+      android::andropkg_draw_render_node(canvas, p->root);
+    }
+    s_unlockCanvasAndPost(env, nullptr, native, p->canvas);
+  }
+  if (jobject callback = std::exchange(p->committed, nullptr)) {
+    env->CallVoidMethod(callback, gRenderer.onCommit, jboolean(drawn));
+    env->DeleteGlobalRef(callback);
+  }
+  if (jobject callback = std::exchange(p->completed, nullptr)) {
+    if (!env->ExceptionCheck()) env->CallVoidMethod(callback, gRenderer.onComplete);
+    env->DeleteGlobalRef(callback);
+  }
+  return drawn ? 0 : kSurfaceLost;
+}
+jobject hr_createHardwareBitmap(JNIEnv* env, jclass, jlong node, jint width, jint height) {
+  return android::andropkg_render_node_bitmap(env, node, width, height);
+}
+}  // namespace
 
 namespace {
 struct {
@@ -2498,7 +2590,21 @@ int register_andropkg_window(JNIEnv* env) {
   static const JNINativeMethod kHardwareRenderer[] = {
       M("nCreateRootRenderNode", "()J", hr_createRootRenderNode),
       M("nCreateProxy", "(ZJ)J", hr_createProxy),
+      M("nDeleteProxy", "(J)V", hr_deleteProxy),
+      M("nSetSurface", "(JLandroid/view/Surface;Z)V", hr_setSurface),
+      M("nDestroy", "(JJ)V", hr_destroy),
+      M("nSyncAndDrawFrame", "(J[JI)I", hr_syncAndDraw),
+      M("nSetFrameCommitCallback", "(JLandroid/graphics/HardwareRenderer$FrameCommitCallback;)V", hr_setCommitCallback),
+      M("nSetFrameCompleteCallback", "(JLandroid/graphics/HardwareRenderer$FrameCompleteCallback;)V", hr_setCompleteCallback),
+      M("nCreateHardwareBitmap", "(JII)Landroid/graphics/Bitmap;", hr_createHardwareBitmap),
   };
+  gRenderer.canvas = static_cast<jclass>(env->NewGlobalRef(env->FindClass("android/graphics/Canvas")));
+  gRenderer.canvasCtor = env->GetMethodID(gRenderer.canvas, "<init>", "()V");
+  gRenderer.surfaceNative = env->GetFieldID(env->FindClass("android/view/Surface"), "mNativeObject", "J");
+  gRenderer.onCommit = env->GetMethodID(env->FindClass("android/graphics/HardwareRenderer$FrameCommitCallback"),
+                                        "onFrameCommit", "(Z)V");
+  gRenderer.onComplete = env->GetMethodID(env->FindClass("android/graphics/HardwareRenderer$FrameCompleteCallback"),
+                                          "onFrameComplete", "()V");
   REGISTER("android/graphics/HardwareRenderer", kHardwareRenderer);
 
   for (const char* inert : {"android/view/SurfaceControl", "android/view/SurfaceSession",

@@ -384,6 +384,7 @@ public final class AndroPkgSystem {
         services.put("media.camera", LocalService.create("android.hardware.ICameraService", CameraServiceImpl.INSTANCE));
         services.put("media_session", LocalService.create("android.media.session.ISessionManager", mediaSessions));
         services.put("media_router", LocalService.create("android.media.IMediaRouterService", new MediaRouterImpl()));
+        services.put("graphicsstats", LocalService.create("android.view.IGraphicsStats", new GraphicsStatsImpl()));
         services.put("media_metrics", LocalService.create("android.media.metrics.IMediaMetricsManager", new MediaMetricsImpl()));
         services.put("account", LocalService.create("android.accounts.IAccountManager", new AccountManagerImpl()));
         services.put("input_method", LocalService.create("com.android.internal.view.IInputMethodManager",
@@ -426,7 +427,7 @@ public final class AndroPkgSystem {
         private final MediaStoreProvider mediaStore = new MediaStoreProvider();
         private Object mediaStoreHolder;
 
-        public int checkPermission(String name, int pid, int uid) { return CameraHal.checkPermission(name); }
+        public int checkPermission(String name, int pid, int uid) { return HostPermissions.check(name); }
 
         // getContentProvider(IApplicationThread, String callingPackage, String name, int userId,
         //                    boolean stable): only platform providers live outside the app.
@@ -840,10 +841,11 @@ public final class AndroPkgSystem {
             return null;
         }
 
-        public int checkPermission(String name, String pkg, int userId) { return CameraHal.checkPermission(name); }
-        public int checkUidPermission(String name, int uid) { return CameraHal.checkPermission(name); }
+        public int checkPermission(String name, String pkg, int userId) { return HostPermissions.check(name); }
+        public int checkUidPermission(String name, int uid) { return HostPermissions.check(name); }
 
-        public boolean hasSystemFeature(String name, int version) { return CameraServiceImpl.hasFeature(name); }
+        public boolean hasSystemFeature(String name, int version) { return SystemFeatures.has(name); }
+        public Object getSystemAvailableFeatures() { return SystemFeatures.list(); }
 
         public boolean isSafeMode() { return false; }
     }

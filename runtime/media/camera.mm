@@ -41,7 +41,6 @@ jmethodID gOnPicture;  // void onPicture(int id, boolean ok)
 jmethodID gOnJpeg;     // void onJpeg(int id, byte[] jpeg)
 jmethodID gOnError;    // void onError(boolean notAllowed)
 jclass gHalClass;
-jmethodID gOnPermission;  // static void onPermission()
 
 constexpr int kFlashOff = 0, kFlashOn = 1, kFlashAuto = 2;
 
@@ -759,37 +758,6 @@ jboolean c_takePicture(JNIEnv* env, jclass, jlong handle, jint id, jobject surfa
   return JNI_TRUE;
 }
 
-// Whether iOS lets the app use the camera. ANDROPKG_TEST_CAMERA=ask: the test camera answers yes,
-// but only once asked.
-std::atomic<bool> gTestAsked{false};
-bool Allowed() {
-#if TARGET_OS_IPHONE
-  if (!UseTestCamera()) {
-    return [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] == AVAuthorizationStatusAuthorized;
-  }
-#endif
-  const char* v = getenv("ANDROPKG_TEST_CAMERA");
-  return v == nullptr || strcmp(v, "ask") != 0 || gTestAsked;
-}
-
-jboolean c_permission(JNIEnv*, jclass) { return Allowed(); }
-
-void c_requestPermission(JNIEnv* env, jclass) {
-#if TARGET_OS_IPHONE
-  if (!UseTestCamera()) {
-    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL) {
-      Attached a("CameraPermission");
-      if (!a.env) return;
-      a.env->CallStaticVoidMethod(gHalClass, gOnPermission);
-      ReportException(a.env);
-    }];
-    return;
-  }
-#endif
-  gTestAsked = true;
-  env->CallStaticVoidMethod(gHalClass, gOnPermission);
-}
-
 // The torch without a camera open (flashlight apps). False if there is none.
 jboolean c_torch(JNIEnv*, jclass, jint index, jboolean on) {
   if (index < 0 || index >= static_cast<jint>(Cameras().size()) || !Cameras()[index].flash) return JNI_FALSE;
@@ -812,8 +780,6 @@ void andropkg_bind_camera(JNIEnv* env, jclass c) {
   { const_cast<char*>(name), const_cast<char*>(sig), reinterpret_cast<void*>(fn) }
   static const JNINativeMethod kMethods[] = {
       M("nativeList", "()[I", c_list),
-      M("nativePermission", "()Z", c_permission),
-      M("nativeRequestPermission", "()V", c_requestPermission),
       M("nativeOpen", "(ILdev/andropkg/system/CameraHal;)J", c_open),
       M("nativeClose", "(J)V", c_close),
       M("nativeStart", "(JII)V", c_start),
@@ -837,5 +803,4 @@ void andropkg_bind_camera(JNIEnv* env, jclass c) {
   gOnJpeg = env->GetMethodID(c, "onJpeg", "(I[B)V");
   gOnError = env->GetMethodID(c, "onError", "(Z)V");
   gHalClass = static_cast<jclass>(env->NewGlobalRef(c));
-  gOnPermission = env->GetStaticMethodID(c, "onPermission", "()V");
 }

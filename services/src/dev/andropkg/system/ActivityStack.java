@@ -465,15 +465,14 @@ final class ActivityStack {
 
     /**
      * Activity.requestPermissions: Android shows its permission dialogs over the activity. Here
-     * everything is granted, except that the camera is iOS's to allow: it asks the user (once;
-     * later answers are the same).
+     * iOS asks the user, about what is its to allow (HostPermissions); the rest is granted.
      */
     synchronized boolean requestPermissions(Intent intent, IBinder resultTo, String resultWho, int requestCode) {
         final Record caller = pauseForResult(resultTo);
         final String[] names = intent.getStringArrayExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES");
         Runnable answer = () -> {
             int[] results = new int[names == null ? 0 : names.length];
-            for (int i = 0; i < results.length; i++) results[i] = CameraHal.checkPermission(names[i]);
+            for (int i = 0; i < results.length; i++) results[i] = HostPermissions.check(names[i]);
             Intent data = new Intent(intent.getAction())
                     .putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", names)
                     .putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", results);
@@ -481,8 +480,7 @@ final class ActivityStack {
                 deliverResult(caller, resultWho, requestCode, -1, data);
             }
         };
-        if (names != null && java.util.Arrays.asList(names).contains(CameraHal.PERMISSION)) CameraHal.requestPermission(answer);
-        else answer.run();
+        HostPermissions.request(names, answer);
         return true;
     }
 

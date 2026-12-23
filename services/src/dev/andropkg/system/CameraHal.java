@@ -66,47 +66,6 @@ final class CameraHal {
         return infos = list;
     }
 
-    static final String PERMISSION = "android.permission.CAMERA";
-    private static final java.util.List<Runnable> permissionWaiters = new java.util.ArrayList<>();
-
-    /**
-     * PackageManager.PERMISSION_GRANTED (0) or DENIED (-1). Every permission is granted, but the
-     * camera's is iOS's to give: apps ask for it (requestPermission) as they do on Android.
-     */
-    static int checkPermission(String name) {
-        // (Before Android 6, permissions came with the installation; such an app never asks, and
-        // iOS does when it opens the camera.)
-        if (!PERMISSION.equals(name) || AndroPkgSystem.appInfo.targetSdkVersion < 23) return 0;
-        try {
-            return nativePermission() ? 0 : -1;
-        } catch (UnsatisfiedLinkError e) {
-            return 0;
-        }
-    }
-
-    /** Has iOS ask the user if it has not yet; `done` runs on the main thread. */
-    static void requestPermission(Runnable done) {
-        synchronized (permissionWaiters) {
-            permissionWaiters.add(done);
-        }
-        try {
-            nativeRequestPermission();
-        } catch (UnsatisfiedLinkError e) {
-            onPermission();
-        }
-    }
-
-    // Called by camera.mm, on any thread.
-    private static void onPermission() {
-        Runnable[] waiters;
-        synchronized (permissionWaiters) {
-            waiters = permissionWaiters.toArray(new Runnable[0]);
-            permissionWaiters.clear();
-        }
-        Handler main = new Handler(android.os.Looper.getMainLooper());
-        for (Runnable w : waiters) main.post(w);
-    }
-
     private static Handler callbacks;
 
     /**
@@ -181,8 +140,6 @@ final class CameraHal {
     private void onError(boolean notAllowed) { client.onError(notAllowed); }
 
     private static native int[] nativeList();
-    private static native boolean nativePermission();
-    private static native void nativeRequestPermission();
     private static native long nativeOpen(int index, CameraHal callback);
     private static native void nativeClose(long handle);
     private static native void nativeStart(long handle, int width, int height);

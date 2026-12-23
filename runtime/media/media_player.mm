@@ -78,14 +78,9 @@ class ScopedEnv {
 };
 
 void ActivateAudioSession() {
-#if TARGET_OS_IPHONE
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    AVAudioSession* s = [AVAudioSession sharedInstance];
-    [s setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [s setActive:YES error:nil];
-  });
-#endif
+  // (audio_input.mm, in libandroid_runtime)
+  static auto* play = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_audio_session_play"));
+  if (play) play();
 }
 
 /// MIME type from the first bytes, or nil if AVFoundation cannot play it.
@@ -844,9 +839,33 @@ const JNINativeMethod kMediaPlayer[] = {
 @property(nonatomic, strong) NSString* tempPath;
 @property(nonatomic) int64_t oggDurationMs;
 @property(nonatomic) int oggRate;
+- (NSArray<NSValue*>*)frameTimes;  // when each of the video's frames is shown
 @end
-@implementation AndropkgRetriever
+@implementation AndropkgRetriever {
+  NSArray<NSValue*>* _frameTimes;
+}
+- (NSArray<NSValue*>*)frameTimes {
+  if (_frameTimes) return _frameTimes;
+  AVAssetTrack* track = [_asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+  AVAssetReader* reader = track ? [AVAssetReader assetReaderWithAsset:_asset error:nil] : nil;
+  if (!reader) return nil;
+  AVAssetReaderTrackOutput* out = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:nil];
+  out.alwaysCopiesSampleData = NO;
+  [reader addOutput:out];
+  NSMutableArray<NSValue*>* times = [NSMutableArray array];
+  if ([reader startReading]) {
+    while (CMSampleBufferRef s = [out copyNextSampleBuffer]) {
+      if (CMSampleBufferGetNumSamples(s) > 0) [times addObject:[NSValue valueWithCMTime:CMSampleBufferGetPresentationTimeStamp(s)]];
+      CFRelease(s);
+    }
+  }
+  [times sortUsingComparator:^NSComparisonResult(NSValue* a, NSValue* b) {
+    return NSComparisonResult(CMTimeCompare(a.CMTimeValue, b.CMTimeValue));
+  }];
+  return _frameTimes = times;
+}
 - (void)clear {
+  _frameTimes = nil;
   if (_tempPath) unlink(_tempPath.fileSystemRepresentation);
   _tempPath = nil;
   _asset = nil;
@@ -1002,6 +1021,16 @@ jstring mr_extract(JNIEnv* env, jobject thiz, jint key) {
       break;
     case 8:  // YEAR
     case 5:  // DATE
+      if (key == 5 && video.count) {  // when it was recorded
+        NSDate* date = a.creationDate.dateValue;
+        if (!date) break;
+        NSDateFormatter* f = [[NSDateFormatter alloc] init];
+        f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        f.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"UTC"];
+        f.dateFormat = @"yyyyMMdd'T'HHmmss'.000Z'";
+        v = [f stringFromDate:date];
+        break;
+      }
       v = StringOf(Find(all, @[ AVMetadataIdentifieriTunesMetadataReleaseDate, AVMetadataIdentifierID3MetadataYear,
                                 AVMetadataIdentifierID3MetadataRecordingTime, AVMetadataCommonIdentifierCreationDate ]));
       if (key == 8 && v.length > 4) v = [v substringToIndex:4];
@@ -1041,6 +1070,26 @@ jstring mr_extract(JNIEnv* env, jobject thiz, jint key) {
         v = [NSString stringWithFormat:@"%d", int(bps)];
       }
       break;
+    case 23:  // LOCATION, as ISO 6709: "+41.3111+069.2797/"
+      v = StringOf(Find(all, @[ AVMetadataIdentifierQuickTimeUserDataLocationISO6709,
+                                AVMetadataIdentifierQuickTimeMetadataLocationISO6709, AVMetadataCommonIdentifierLocation,
+                                AVMetadataIdentifier3GPUserDataLocation ]));
+      if (!v) {  // Android's own way, "\xa9xyz" in an MP4: a length, a language, the text
+        NSData* d = Find(all, @[ @"uiso/%A9xyz" ]).dataValue;
+        if (d.length > 4) {
+          v = [[NSString alloc] initWithData:[d subdataWithRange:NSMakeRange(4, d.length - 4)] encoding:NSUTF8StringEncoding];
+        }
+      }
+      break;
+    case 24:  // VIDEO_ROTATION
+      if (video.count) {
+        CGAffineTransform t = video.firstObject.preferredTransform;
+        v = [NSString stringWithFormat:@"%d", (int(lround(atan2(t.b, t.a) * 180 / M_PI)) + 360) % 360];
+      }
+      break;
+    case 32:  // VIDEO_FRAME_COUNT
+      if (video.count) v = [NSString stringWithFormat:@"%lu", (unsigned long)[r frameTimes].count];
+      break;
     case 38:  // SAMPLERATE
       if (audio.count) {
         CMFormatDescriptionRef f = (__bridge CMFormatDescriptionRef)audio.firstObject.formatDescriptions.firstObject;
@@ -1050,6 +1099,87 @@ jstring mr_extract(JNIEnv* env, jobject thiz, jint key) {
       break;
   }
   return v ? env->NewStringUTF(v.UTF8String) : nullptr;
+}
+
+// ---- frames
+
+// An ARGB_8888 Bitmap of a picture (null: none).
+jobject ToBitmap(JNIEnv* env, CGImageRef image, jobject params) {
+  if (!image) return nullptr;
+  size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+  std::vector<uint8_t> rgba(w * h * 4);
+  CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef c = CGBitmapContextCreate(rgba.data(), w, h, 8, w * 4, srgb,
+                                         uint32_t(kCGImageAlphaPremultipliedLast) | uint32_t(kCGBitmapByteOrder32Big));
+  CGColorSpaceRelease(srgb);
+  if (!c) return nullptr;
+  CGContextDrawImage(c, CGRectMake(0, 0, w, h), image);
+  CGContextRelease(c);
+  jclass config = env->FindClass("android/graphics/Bitmap$Config"), bitmap = env->FindClass("android/graphics/Bitmap");
+  jobject argb = env->GetStaticObjectField(config, env->GetStaticFieldID(config, "ARGB_8888", "Landroid/graphics/Bitmap$Config;"));
+  jobject b = env->CallStaticObjectMethod(
+      bitmap, env->GetStaticMethodID(bitmap, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"),
+      jint(w), jint(h), argb);
+  if (!b) return nullptr;
+  jobject buffer = env->NewDirectByteBuffer(rgba.data(), jlong(rgba.size()));
+  env->CallVoidMethod(b, env->GetMethodID(bitmap, "copyPixelsFromBuffer", "(Ljava/nio/Buffer;)V"), buffer);
+  env->DeleteLocalRef(buffer);
+  if (params) {
+    jclass p = env->GetObjectClass(params);
+    env->SetObjectField(params, env->GetFieldID(p, "outActualConfig", "Landroid/graphics/Bitmap$Config;"), argb);
+  }
+  return b;
+}
+
+// The frame shown at `t` (exact), or a key frame about there; turned as it is to be shown, no
+// larger than the box (0: as it is).
+CGImageRef CopyFrame(AndropkgRetriever* r, CMTime t, bool exact, int boxW, int boxH) CF_RETURNS_RETAINED {
+  if (!r.asset || ![r.asset tracksWithMediaType:AVMediaTypeVideo].count) return nullptr;
+  AVAssetImageGenerator* g = [AVAssetImageGenerator assetImageGeneratorWithAsset:r.asset];
+  g.appliesPreferredTrackTransform = YES;
+  g.requestedTimeToleranceBefore = g.requestedTimeToleranceAfter = exact ? kCMTimeZero : kCMTimePositiveInfinity;
+  if (boxW > 0 && boxH > 0) g.maximumSize = CGSizeMake(boxW, boxH);
+  NSError* error = nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  CGImageRef image = [g copyCGImageAtTime:t actualTime:nullptr error:&error];
+#pragma clang diagnostic pop
+  if (!image) fprintf(stderr, "andropkg-media W no video frame: %s\n", error.localizedDescription.UTF8String ?: "?");
+  return image;
+}
+
+jobject mr_frameAtTime(JNIEnv* env, jobject thiz, jlong us, jint option, jint w, jint h, jobject params) {
+  constexpr int kClosest = 3;  // MediaMetadataRetriever.OPTION_CLOSEST; the others want key frames
+  AndropkgRetriever* r = GetRetriever(env, thiz);
+  CMTime t = CMTimeMake(std::max<jlong>(us, 0), 1000000);
+  if (r.asset && CMTIME_IS_NUMERIC(r.asset.duration) && CMTimeCompare(t, r.asset.duration) >= 0 && [r frameTimes].count) {
+    t = [r frameTimes].lastObject.CMTimeValue;
+  }
+  CGImageRef image = CopyFrame(r, t, option == kClosest, w, h);
+  jobject b = ToBitmap(env, image, params);
+  CGImageRelease(image);
+  return b;
+}
+
+jobject mr_frameAtIndex(JNIEnv* env, jobject thiz, jint index, jint count, jobject params) {
+  AndropkgRetriever* r = GetRetriever(env, thiz);
+  NSArray<NSValue*>* times = [r frameTimes];
+  if (index < 0 || count <= 0 || size_t(index) + size_t(count) > times.count) {
+    Throw(env, "java/lang/IllegalStateException", "No frames, or not as many");
+    return nullptr;
+  }
+  jclass c = env->FindClass("java/util/ArrayList");
+  jobject list = env->NewObject(c, env->GetMethodID(c, "<init>", "()V"));
+  jmethodID add = env->GetMethodID(c, "add", "(Ljava/lang/Object;)Z");
+  for (int i = index; i < index + count; i++) {
+    CGImageRef image = CopyFrame(r, times[NSUInteger(i)].CMTimeValue, true, 0, 0);
+    jobject b = ToBitmap(env, image, params);
+    CGImageRelease(image);
+    if (!b) continue;
+    env->CallBooleanMethod(list, add, b);
+    env->DeleteLocalRef(b);
+  }
+  return list;
 }
 
 jbyteArray mr_picture(JNIEnv* env, jobject thiz, jint) {
@@ -1075,6 +1205,8 @@ const JNINativeMethod kRetriever[] = {
       mr_setDataSourceUrl),
     M("nativeExtractMetadata", "(I)Ljava/lang/String;", mr_extract),
     M("getEmbeddedPicture", "(I)[B", mr_picture),
+    M("_getFrameAtTime", "(JIIILandroid/media/MediaMetadataRetriever$BitmapParams;)Landroid/graphics/Bitmap;", mr_frameAtTime),
+    M("_getFrameAtIndex", "(IILandroid/media/MediaMetadataRetriever$BitmapParams;)Ljava/util/List;", mr_frameAtIndex),
 };
 #undef M
 }  // namespace
@@ -1082,6 +1214,7 @@ const JNINativeMethod kRetriever[] = {
 namespace andropkg_media {
 void RegisterCodecs(JNIEnv* env);  // media_codec.mm
 void RegisterImageReader(JNIEnv* env);  // image_reader.mm
+void RegisterRecorder(JNIEnv* env);  // media_recorder.mm
 }
 
 extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM* vm, void*) {
@@ -1095,8 +1228,8 @@ extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM* vm, vo
   }
   gMediaPlayerClass = static_cast<jclass>(env->NewGlobalRef(mp));
   env->DeleteLocalRef(mp);
-  // Everything else libmedia_jni would register (recorder, codecs, extractor, ...) answers
-  // like a device without that component until it is implemented.
+  // Everything else libmedia_jni would register answers like a device without that component
+  // until it is implemented.
   for (const char* c : {"android/media/MediaPlayer", "android/media/MediaRecorder", "android/media/MediaMetadataRetriever",
                         "android/media/MediaExtractor", "android/media/MediaCodec", "android/media/MediaCodecList",
                         "android/media/MediaMuxer", "android/media/MediaSync", "android/media/MediaScanner",
@@ -1109,6 +1242,7 @@ extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM* vm, vo
   andropkg_media::RegisterDeclared(env, "android/media/MediaPlayer", kMediaPlayer, sizeof kMediaPlayer / sizeof kMediaPlayer[0]);
   andropkg_media::RegisterCodecs(env);  // MediaCodec, MediaCodecList, MediaExtractor (media_codec.mm)
   andropkg_media::RegisterImageReader(env);  // (image_reader.mm)
+  andropkg_media::RegisterRecorder(env);  // MediaMuxer, MediaRecorder (media_recorder.mm)
   if (jclass mr = env->FindClass("android/media/MediaMetadataRetriever")) {
     gRetrieverClass = static_cast<jclass>(env->NewGlobalRef(mr));
     env->DeleteLocalRef(mr);

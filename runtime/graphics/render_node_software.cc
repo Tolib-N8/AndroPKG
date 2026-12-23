@@ -10,6 +10,7 @@
 #include <jni.h>
 #include <log/log.h>
 
+#include "GraphicsJNI.h"
 #include "RenderNode.h"
 #include "SkiaCanvas.h"
 #include "hwui/Canvas.h"
@@ -94,13 +95,7 @@ namespace {
 jfieldID gCanvasNative;      // BaseCanvas.mNativeCanvasWrapper
 jfieldID gRenderNodeNative;  // RenderNode.mNativeRenderNode
 
-void Canvas_drawRenderNode(JNIEnv* env, jobject jcanvas, jobject jnode) {
-    if (jnode == nullptr) return;
-    auto* canvas = reinterpret_cast<Canvas*>(env->GetLongField(jcanvas, gCanvasNative));
-    auto* node = reinterpret_cast<uirenderer::RenderNode*>(env->GetLongField(jnode, gRenderNodeNative));
-    if (canvas == nullptr || node == nullptr) return;
-    SkCanvas* sk = uirenderer::AndropkgSoftwareRenderNode::SkCanvasOf(static_cast<SkiaCanvas*>(canvas));
-    if (sk == nullptr) return;
+void DrawNode(SkCanvas* sk, uirenderer::RenderNode* node) {
     uirenderer::AndropkgSoftwareRenderNode::Sync(node, 0);
     if (!node->getDisplayList()) return;  // nothing recorded yet
     uirenderer::AndropkgSoftwareRenderNode::RenderLayers(node, 0, sk->recordingContext());
@@ -111,7 +106,35 @@ void Canvas_drawRenderNode(JNIEnv* env, jobject jcanvas, jobject jnode) {
     sk->drawDrawable(&drawable);
 }
 
+void Canvas_drawRenderNode(JNIEnv* env, jobject jcanvas, jobject jnode) {
+    if (jnode == nullptr) return;
+    auto* canvas = reinterpret_cast<Canvas*>(env->GetLongField(jcanvas, gCanvasNative));
+    auto* node = reinterpret_cast<uirenderer::RenderNode*>(env->GetLongField(jnode, gRenderNodeNative));
+    if (canvas == nullptr || node == nullptr) return;
+    SkCanvas* sk = uirenderer::AndropkgSoftwareRenderNode::SkCanvasOf(static_cast<SkiaCanvas*>(canvas));
+    if (sk != nullptr) DrawNode(sk, node);
+}
+
 }  // namespace
+
+// window_jni.cc (HardwareRenderer): a frame of a renderer's tree.
+void andropkg_draw_render_node(SkCanvas* canvas, jlong node) {
+    if (canvas != nullptr && node != 0) DrawNode(canvas, reinterpret_cast<uirenderer::RenderNode*>(node));
+}
+
+// HardwareRenderer.createHardwareBitmap: in memory, as all bitmaps here.
+jobject andropkg_render_node_bitmap(JNIEnv* env, jlong node, int width, int height) {
+    if (node == 0 || width <= 0 || height <= 0) return nullptr;
+    SkBitmap pixels;
+    pixels.setInfo(SkImageInfo::MakeN32Premul(width, height, SkColorSpace::MakeSRGB()));
+    sk_sp<Bitmap> bitmap = Bitmap::allocateHeapBitmap(&pixels);
+    if (!bitmap) return nullptr;
+    pixels.eraseColor(SK_ColorTRANSPARENT);
+    SkCanvas canvas(pixels);
+    DrawNode(&canvas, reinterpret_cast<uirenderer::RenderNode*>(node));
+    bitmap->setImmutable();
+    return bitmap::createBitmap(env, bitmap.release(), bitmap::kBitmapCreateFlag_Premultiplied);
+}
 
 // window_jni.cc (TextureView): the SkCanvas a Java Canvas draws into.
 SkCanvas* andropkg_skcanvas_of(JNIEnv* env, jobject jcanvas) {

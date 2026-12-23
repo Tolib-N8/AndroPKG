@@ -261,13 +261,118 @@ static jstring opensl(JNIEnv* env, jclass cls) {
     (*play)->SetPlayState(play, SL_PLAYSTATE_STOPPED);
     SLAndroidSimpleBufferQueueState st;
     (*bq)->GetState(bq, &st);
-    SLresult r6 = (*engine)->CreateAudioRecorder(engine, &mixObj, &src, &sink, 0, NULL, NULL);
+    SLObjectItf none;
+    SLresult r6 = (*engine)->CreateAudioRecorder(engine, &none, &src, &sink, 0, NULL, NULL);  // (the wrong way round)
     (*playerObj)->Destroy(playerObj);
     (*mixObj)->Destroy(mixObj);
     (*engineObj)->Destroy(engineObj);
     char out[160];
     snprintf(out, sizeof out, "results=%u%u%u%u%u callbacks>0=%d played>0=%d volume=%d recorder=%u", r1, r2, r3, r4, r5,
              g_sl_callbacks > 0, st.index > 0, level, r6);
+    return (*env)->NewStringUTF(env, out);
+}
+
+// The microphone, by AAudio (a callback, then blocking reads) and OpenSL ES (a buffer queue): the
+// frequency each hears.
+static int hz(const int16_t* pcm, int frames, int rate) {
+    int crossings = 0;
+    for (int i = 0; i + 1 < frames; i++) crossings += pcm[i] < 0 && pcm[i + 1] >= 0;
+    return (int)((crossings * (double)rate / frames + 10) / 20) * 20;
+}
+static int16_t g_in[48000];
+static _Atomic int g_in_frames;
+static int32_t in_cb(void* stream, void* user, void* audio, int32_t frames) {
+    int at = g_in_frames, n = frames < 48000 - at ? frames : 48000 - at;
+    for (int i = 0; i < n; i++) g_in[at + i] = (int16_t)(((float*)audio)[i] * 32767);
+    g_in_frames = at + n;
+    return at + n < 14400 ? 0 : 1;  // CONTINUE, STOP
+}
+static int16_t g_rec[4][4410];
+static int16_t g_heard[4410 * 8];
+static _Atomic int g_recs;
+static void rec_cb(SLAndroidSimpleBufferQueueItf bq, void* ctx) {
+    int n = g_recs;
+    if (n < 8) memcpy(g_heard + n * 4410, g_rec[n & 3], sizeof g_rec[0]);
+    (*bq)->Enqueue(bq, g_rec[n & 3], sizeof g_rec[0]);
+    g_recs = n + 1;
+}
+static jstring mic(JNIEnv* env, jclass cls) {
+    void* h = dlopen("libaaudio.so", RTLD_NOW);
+    if (!h) return (*env)->NewStringUTF(env, "no libaaudio");
+#define F(ret, name, ...) ret (*name)(__VA_ARGS__) = dlsym(h, #name)
+    F(int32_t, AAudio_createStreamBuilder, void**);
+    F(void, AAudioStreamBuilder_setDirection, void*, int32_t);
+    F(void, AAudioStreamBuilder_setFormat, void*, int32_t);
+    F(void, AAudioStreamBuilder_setSampleRate, void*, int32_t);
+    F(void, AAudioStreamBuilder_setChannelCount, void*, int32_t);
+    F(void, AAudioStreamBuilder_setDataCallback, void*, void*, void*);
+    F(int32_t, AAudioStreamBuilder_openStream, void*, void**);
+    F(int32_t, AAudioStreamBuilder_delete, void*);
+    F(int32_t, AAudioStream_requestStart, void*);
+    F(int32_t, AAudioStream_requestStop, void*);
+    F(int64_t, AAudioStream_getFramesRead, void*);
+    F(int32_t, AAudioStream_read, void*, void*, int32_t, int64_t);
+    F(int32_t, AAudioStream_close, void*);
+#undef F
+    void *b, *s;
+    AAudio_createStreamBuilder(&b);
+    AAudioStreamBuilder_setDirection(b, 1);  // INPUT
+    AAudioStreamBuilder_setSampleRate(b, 48000);
+    AAudioStreamBuilder_setChannelCount(b, 1);
+    AAudioStreamBuilder_setFormat(b, 2);  // FLOAT
+    AAudioStreamBuilder_setDataCallback(b, (void*)in_cb, NULL);
+    int32_t r1 = AAudioStreamBuilder_openStream(b, &s);
+    int32_t r2 = AAudioStream_requestStart(s);
+    for (int i = 0; i < 100 && g_in_frames < 14400; i++) usleep(10 * 1000);
+    AAudioStream_close(s);
+    int callback = hz(g_in, g_in_frames, 48000);
+    AAudioStreamBuilder_setFormat(b, 1);  // I16
+    AAudioStreamBuilder_setDataCallback(b, NULL, NULL);
+    int32_t r3 = AAudioStreamBuilder_openStream(b, &s);
+    AAudioStream_requestStart(s);
+    int got = 0;
+    while (got < 14400) {
+        int32_t n = AAudioStream_read(s, g_in + got, 960, 1000000000LL);
+        if (n <= 0) break;
+        got += n;
+    }
+    int counted = AAudioStream_getFramesRead(s) == got;
+    AAudioStream_requestStop(s);
+    AAudioStream_close(s);
+    AAudioStreamBuilder_delete(b);
+
+    SLObjectItf engineObj, recObj = NULL;
+    SLEngineItf engine;
+    slCreateEngine(&engineObj, 0, NULL, 0, NULL, NULL);
+    (*engineObj)->Realize(engineObj, SL_BOOLEAN_FALSE);
+    (*engineObj)->GetInterface(engineObj, SL_IID_ENGINE, &engine);
+    SLDataLocator_IODevice dev = {SL_DATALOCATOR_IODEVICE, SL_IODEVICE_AUDIOINPUT, SL_DEFAULTDEVICEID_AUDIOINPUT, NULL};
+    SLDataSource src = {&dev, NULL};
+    SLDataLocator_AndroidSimpleBufferQueue loc = {SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, 4};
+    SLDataFormat_PCM fmt = {SL_DATAFORMAT_PCM, 1, SL_SAMPLINGRATE_44_1, SL_PCMSAMPLEFORMAT_FIXED_16,
+                            SL_PCMSAMPLEFORMAT_FIXED_16, SL_SPEAKER_FRONT_CENTER, SL_BYTEORDER_LITTLEENDIAN};
+    SLDataSink sink = {&loc, &fmt};
+    const SLInterfaceID ids[] = {SL_IID_ANDROIDSIMPLEBUFFERQUEUE};
+    const SLboolean req[] = {SL_BOOLEAN_TRUE};
+    SLresult r4 = (*engine)->CreateAudioRecorder(engine, &recObj, &src, &sink, 1, ids, req);
+    int sl = 0;
+    if (r4 == SL_RESULT_SUCCESS && (r4 = (*recObj)->Realize(recObj, SL_BOOLEAN_FALSE)) == SL_RESULT_SUCCESS) {
+        SLRecordItf rec;
+        SLAndroidSimpleBufferQueueItf bq;
+        (*recObj)->GetInterface(recObj, SL_IID_RECORD, &rec);
+        (*recObj)->GetInterface(recObj, SL_IID_ANDROIDSIMPLEBUFFERQUEUE, &bq);
+        (*bq)->RegisterCallback(bq, rec_cb, NULL);
+        for (int i = 0; i < 4; i++) (*bq)->Enqueue(bq, g_rec[i], sizeof g_rec[i]);
+        (*rec)->SetRecordState(rec, SL_RECORDSTATE_RECORDING);
+        for (int i = 0; i < 200 && g_recs < 4; i++) usleep(10 * 1000);
+        (*rec)->SetRecordState(rec, SL_RECORDSTATE_STOPPED);
+        sl = hz(g_heard, 4410 * 4, 44100);
+    }
+    if (recObj) (*recObj)->Destroy(recObj);
+    (*engineObj)->Destroy(engineObj);
+    char out[200];
+    snprintf(out, sizeof out, "aaudio open=%d,%d start=%d callback=%d read=%d counted=%d opensl=%u heard=%d", r1, r3, r2,
+             callback, hz(g_in, got, 48000), counted, r4, sl);
     return (*env)->NewStringUTF(env, out);
 }
 
@@ -343,9 +448,10 @@ JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
         {"stackargs", "(JJIIIIIIIIBSCFD)Ljava/lang/String;", (void*)stackargs},
         {"aaudio", "()Ljava/lang/String;", (void*)aaudio},
         {"opensl", "()Ljava/lang/String;", (void*)opensl},
+        {"mic", "()Ljava/lang/String;", (void*)mic},
         {"net", "()Ljava/lang/String;", (void*)net},
     };
-    if ((*env)->RegisterNatives(env, c, methods, 11) != 0) return JNI_ERR;
+    if ((*env)->RegisterNatives(env, c, methods, sizeof methods / sizeof *methods) != 0) return JNI_ERR;
     __android_log_print(ANDROID_LOG_INFO, TAG, "JNI_OnLoad: %d methods, pi=%.3f, %s", 4, 3.14159, "registered");
     return JNI_VERSION_1_6;
 }

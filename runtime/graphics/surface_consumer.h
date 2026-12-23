@@ -1,5 +1,5 @@
 // andropkg: surfaces as seen from outside the window system (window_jni.cc): frames in from
-// video decoders and the camera, frames out to an ImageReader.
+// video decoders and the camera, frames out to an ImageReader or a video encoder.
 //
 // A surface is the native object behind android.view.Surface. Surfaces are never freed (a
 // producer may outlive the window or reader that showed it), so an id stays valid.
@@ -15,7 +15,7 @@ struct andropkg_surface_info {
   int format;         // HAL pixel format: RGBA_8888 (1), YCBCR_420_888 (0x23), BLOB (0x21), ...
   int dataspace;
   uint64_t usage;     // HardwareBuffer.USAGE_*: what the consumer does with the frames
-  bool consumer;      // an ImageReader's
+  bool consumer;      // an ImageReader's or an encoder's
 };
 
 // A frame for a consumer: exactly one of the three is set. Valid during the call only.
@@ -38,6 +38,8 @@ bool andropkg_surface_get_info(int64_t surface, andropkg_surface_info* info);
 int64_t andropkg_surface_create_consumer(int width, int height, int format, int dataspace, uint64_t usage,
                                          andropkg_surface_consumer_fn fn, void* ctx);
 void andropkg_surface_detach_consumer(int64_t surface);
+// The surface, which must be a consumer's, gets a new one and its size.
+void andropkg_surface_attach_consumer(int64_t surface, int width, int height, andropkg_surface_consumer_fn fn, void* ctx);
 // A new android.view.Surface for it.
 jobject andropkg_surface_to_java(JNIEnv* env, int64_t surface);
 

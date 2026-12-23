@@ -24,8 +24,11 @@
 #include <mutex>
 #include <vector>
 
+#include "audio_input.h"
+#include "host_permissions.h"
 #include "jni_defaults.h"
 
+void andropkg_register_audio_record(JNIEnv* env);  // audio_input.mm
 void andropkg_bind_notifications(JNIEnv* env, jclass c);  // notifications.mm
 void andropkg_bind_host_bridge(JNIEnv* env, jclass c);    // host_bridge.mm
 void andropkg_bind_camera(JNIEnv* env, jclass c);  // camera.mm
@@ -76,17 +79,6 @@ float SampleAt(const uint8_t* p, int format) {
     case 4: { float v; memcpy(&v, p, 4); return v; }
   }
   return 0;
-}
-
-void ActivateAudioSession() {
-#if TARGET_OS_IPHONE
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    AVAudioSession* s = [AVAudioSession sharedInstance];
-    [s setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [s setActive:YES error:nil];
-  });
-#endif
 }
 
 /// A JNIEnv for the current thread; threads the VM does not know (GCD workers, Core Audio)
@@ -152,7 +144,7 @@ class Track {
   // ---- control -----------------------------------------------------------------------------
   // Core Audio control calls are made without lock_ held: they may run buffer callbacks.
   void Start() {
-    ActivateAudioSession();
+    andropkg_audio_session_play();
     {
     std::lock_guard<std::recursive_mutex> l(lock_);
     if (state_ == kPlaying) return;
@@ -545,8 +537,6 @@ int ChannelCount(int position_mask, int index_mask) {
 
 // ---- AudioTrack natives --------------------------------------------------------------------
 
-extern "C" void andropkg_media_bind_services(JNIEnv* env);
-
 jint at_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attributes*/, jintArray jrate, jint position_mask,
               jint index_mask, jint format, jint buffer_bytes, jint mode, jintArray jsession, jobject /*attribution*/,
               jlong /*native_track*/, jboolean /*offload*/, jint, jobject, jstring) {
@@ -773,6 +763,10 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
     andropkg_bind_host_bridge(env, h);  // (host_bridge.mm)
     env->DeleteLocalRef(h);
   }
+  if (jclass p = LoadServicesClass(env, "dev.andropkg.system.HostPermissions")) {
+    andropkg_bind_permissions(env, p);  // (host_permissions.mm)
+    env->DeleteLocalRef(p);
+  }
   if (jclass h = LoadServicesClass(env, "dev.andropkg.system.CameraHal")) {
     andropkg_bind_camera(env, h);  // (camera.mm)
     env->DeleteLocalRef(h);
@@ -804,14 +798,14 @@ int register_andropkg_audio(JNIEnv* env) {
   andropkg_media::RegisterNativeDefaults(env, "android/media/AudioSystem");
   RegisterDeclared(env, "android/media/AudioSystem", kAudioSystem, sizeof kAudioSystem / sizeof kAudioSystem[0]);
   // The rest of libandroid_runtime's media natives: a device whose audio policy has no
-  // strategies, groups or ports to report, no recorder input, no tone/JET synthesis yet.
-  for (const char* c : {"android/media/AudioRecord", "android/media/audiopolicy/AudioProductStrategy",
-                        "android/media/audiopolicy/AudioVolumeGroup",
+  // strategies, groups or ports to report, no tone/JET synthesis yet.
+  for (const char* c : {"android/media/audiopolicy/AudioProductStrategy", "android/media/audiopolicy/AudioVolumeGroup",
                         "android/media/audiopolicy/AudioVolumeGroupChangeHandler", "android/media/AudioPortEventHandler",
                         "android/media/audio/common/AidlConversion", "android/media/MediaMetrics",
                         "android/media/ToneGenerator", "android/media/JetPlayer"}) {
     andropkg_media::RegisterNativeDefaults(env, c);
   }
+  andropkg_register_audio_record(env);
   return 0;
 }
 }  // namespace android

@@ -216,10 +216,13 @@ target_include_directories(libinput PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen/inpu
 # headers, so the Linux compat include setup does not apply to them).
 add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/notifications.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/host_bridge.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/camera.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/camera.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_input.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/host_permissions.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/codec_encoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/encoders.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/container_writer.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_recorder.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/image_reader.mm)
 add_library(andropkg_soundpool OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/soundpool.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm)
@@ -231,7 +234,8 @@ endforeach()
 # Each dylib carries its own copy of the Ogg decoders (Tremolo, libopus).
 andropkg_jni_dylib(libmedia_jni andropkg_media_player libvorbisidec libopus)
 target_link_libraries(libmedia_jni_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework CoreMedia"
-                      "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreVideo" "-framework QuartzCore")
+                      "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreVideo" "-framework QuartzCore"
+                      "-framework Accelerate" "-framework CoreGraphics")
 andropkg_jni_dylib(libsoundpool andropkg_soundpool libvorbisidec libopus)
 target_link_libraries(libsoundpool_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework AudioToolbox"
                       "-framework CoreMedia" "-framework VideoToolbox" "-framework CoreVideo")

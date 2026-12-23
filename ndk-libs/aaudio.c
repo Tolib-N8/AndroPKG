@@ -1,11 +1,14 @@
-// andropkg NDK layer — AAudio (libaaudio) output streams on Core Audio's AudioQueue.
+// andropkg NDK layer — AAudio (libaaudio): output streams on Core Audio's AudioQueue, input streams
+// on the runtime's microphone (runtime/media/audio_input.mm).
 //
-// A stream is an AudioQueue with a few buffers of `framesPerBurst` frames. With a data callback
+// An output stream is an AudioQueue with a few buffers of `framesPerBurst` frames. With a data callback
 // the queue's thread asks the app for each buffer (as AAudio's callback thread does); without
-// one, AAudioStream_write fills a ring buffer the queue drains. Input streams are not supported
-// yet (AAUDIO_ERROR_UNAVAILABLE). Oboe uses AAudio on API 27+, so this is most NDK games' audio.
+// one, AAudioStream_write fills a ring buffer the queue drains. An input stream is the other way
+// round: its callback gets, or AAudioStream_read takes, what was recorded. Oboe uses AAudio on API 27+, so this is most NDK games' audio.
 #include <AudioToolbox/AudioToolbox.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -57,11 +60,15 @@ typedef struct {
 
 struct Stream {
     Builder cfg;
-    AudioQueueRef queue;
+    AudioQueueRef queue;  // (output)
     AudioQueueBufferRef bufs[NBUFFERS];
+    dispatch_group_t stopping;  // stop_async's
+    void *_Atomic mic;    // (input) while it records
+    void *converted;      // a callback's frames in the app's format
+    int64_t capturedNs;   // when the last frame of `written` was, CLOCK_UPTIME_RAW; `lock`
     int32_t burst, frameBytes, bufferSize;
     _Atomic int32_t state;
-    _Atomic int64_t written, read;  // frames: given by the app / consumed by the queue
+    _Atomic int64_t written, read;  // frames: given by the app / consumed by the queue; input: recorded / read
     _Atomic int32_t xruns;
     pthread_mutex_t lock;  // the ring (write mode)
     pthread_cond_t cond;
@@ -133,7 +140,7 @@ static int32_t mask_channels(uint32_t mask) { return __builtin_popcount(mask & 0
 
 // ---- the queue -----------------------------------------------------------------------------
 static void stop_async(Stream *s) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+    dispatch_group_async(s->stopping, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         if (atomic_load(&s->state) == AAUDIO_STREAM_STATE_STARTED ||
             atomic_load(&s->state) == AAUDIO_STREAM_STATE_STOPPING) {
             AudioQueueStop(s->queue, true);
@@ -185,15 +192,86 @@ static void output_cb(void *user, AudioQueueRef q, AudioQueueBufferRef buf) {
     AudioQueueEnqueueBuffer(q, buf, 0, NULL);
 }
 
+// ---- the microphone ------------------------------------------------------------------------
+static int64_t now_ns(clockid_t c) {
+    struct timespec ts;
+    clock_gettime(c, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+typedef void (*MicFn)(void *ctx, const float *pcm, int frames, int64_t time_ns);
+
+static void *mic_open(Stream *s, MicFn fn) {
+    void *(*open)(int, int, int, MicFn, void *) = dlsym(RTLD_DEFAULT, "andropkg_mic_open");
+    return open ? open(s->cfg.rate, s->cfg.channels, s->burst, fn, s) : NULL;
+}
+
+static void mic_close(Stream *s) {  // (also from its own callback)
+    void (*close)(void *) = dlsym(RTLD_DEFAULT, "andropkg_mic_close");
+    void *mic = atomic_exchange(&s->mic, NULL);
+    if (mic && close) close(mic);
+}
+
+static void convert(void *to, const float *from, int32_t samples, int32_t format) {
+    for (int32_t i = 0; i < samples; i++) {
+        float v = from[i] < -1.f ? -1.f : from[i] > 1.f ? 1.f : from[i];
+        if (format == AAUDIO_FORMAT_PCM_I16) ((int16_t *)to)[i] = (int16_t)lrintf(v * 32767.f);
+        else if (format == AAUDIO_FORMAT_PCM_I32) ((int32_t *)to)[i] = (int32_t)lrint((double)v * 2147483647.);
+        else ((float *)to)[i] = v;
+    }
+}
+
+static void input_cb(void *ctx, const float *pcm, int frames, int64_t t) {
+    Stream *s = ctx;
+    if (atomic_load(&s->state) != AAUDIO_STREAM_STATE_STARTED) return;
+    convert(s->converted, pcm, frames * s->cfg.channels, s->cfg.format);
+    pthread_mutex_lock(&s->lock);
+    atomic_fetch_add(&s->written, frames);
+    s->capturedNs = t + (int64_t)frames * 1000000000LL / s->cfg.rate;
+    if (!s->cfg.dataCb) {
+        size_t n = (size_t)frames * (size_t)s->frameBytes, over = s->ringFill + n;
+        if (over > s->ringSize) {  // the app reads too slowly: it loses the oldest
+            over -= s->ringSize;
+            s->ringHead = (s->ringHead + over) % s->ringSize;
+            s->ringFill -= over;
+            atomic_fetch_add(&s->read, (int64_t)(over / (size_t)s->frameBytes));
+            atomic_fetch_add(&s->xruns, 1);
+        }
+        size_t tail = (s->ringHead + s->ringFill) % s->ringSize, chunk = s->ringSize - tail;
+        if (chunk > n) chunk = n;
+        memcpy(s->ring + tail, s->converted, chunk);
+        memcpy(s->ring, (uint8_t *)s->converted + chunk, n - chunk);
+        s->ringFill += n;
+        pthread_cond_broadcast(&s->cond);
+    }
+    pthread_mutex_unlock(&s->lock);
+    if (!s->cfg.dataCb) return;
+    int32_t r = s->cfg.dataCb(s, s->cfg.dataUser, s->converted, frames);
+    atomic_fetch_add(&s->read, frames);
+    if (r == AAUDIO_CALLBACK_RESULT_STOP) {
+        mic_close(s);
+        atomic_store(&s->state, AAUDIO_STREAM_STATE_STOPPED);
+    }
+}
+
+static bool mic_allowed(void) {
+    int (*allowed)(void) = dlsym(RTLD_DEFAULT, "andropkg_mic_allowed");
+    return allowed && allowed();
+}
+
 NDK_EXPORT int32_t bionic_AAudioStreamBuilder_openStream(Builder *b, Stream **out) {
     if (!b || !out) return AAUDIO_ERROR_NULL;
-    if (b->direction == AAUDIO_DIRECTION_INPUT) return AAUDIO_ERROR_UNAVAILABLE;  // no capture yet
+    bool input = b->direction == AAUDIO_DIRECTION_INPUT;
+    if (input && !mic_allowed()) {
+        ndk_log(NDK_LOG_WARN, "AAudio: the app does not have the RECORD_AUDIO permission");
+        return AAUDIO_ERROR_INTERNAL;
+    }
     Stream *s = calloc(1, sizeof *s);
     if (!s) return AAUDIO_ERROR_NO_MEMORY;
     s->cfg = *b;
     if (s->cfg.rate == AAUDIO_UNSPECIFIED) s->cfg.rate = DEFAULT_RATE;
     if (s->cfg.channels == AAUDIO_UNSPECIFIED)
-        s->cfg.channels = s->cfg.channelMask ? mask_channels((uint32_t)s->cfg.channelMask) : 2;
+        s->cfg.channels = s->cfg.channelMask ? mask_channels((uint32_t)s->cfg.channelMask) : input ? 1 : 2;
     if (s->cfg.format == AAUDIO_FORMAT_UNSPECIFIED) s->cfg.format = AAUDIO_FORMAT_PCM_FLOAT;
     if (s->cfg.format == AAUDIO_FORMAT_PCM_I24_PACKED) {
         free(s);
@@ -206,6 +284,11 @@ NDK_EXPORT int32_t bionic_AAudioStreamBuilder_openStream(Builder *b, Stream **ou
     s->burst = s->cfg.cbFrames > 0 ? s->cfg.cbFrames : BURST_FRAMES;
     s->frameBytes = s->cfg.channels * bytes_per_sample(s->cfg.format);
     s->bufferSize = s->burst * 2;
+    s->stopping = dispatch_group_create();
+    if (input) {
+        s->converted = malloc((size_t)(s->burst * s->frameBytes));
+        goto common;
+    }
     AudioStreamBasicDescription f = {0};
     f.mSampleRate = s->cfg.rate;
     f.mFormatID = kAudioFormatLinearPCM;
@@ -219,14 +302,16 @@ NDK_EXPORT int32_t bionic_AAudioStreamBuilder_openStream(Builder *b, Stream **ou
     OSStatus e = AudioQueueNewOutput(&f, output_cb, s, NULL, NULL, 0, &s->queue);
     if (e != noErr) {
         ndk_log(NDK_LOG_WARN, "AAudio: AudioQueueNewOutput: %d", (int)e);
+        dispatch_release(s->stopping);
         free(s);
         return AAUDIO_ERROR_UNAVAILABLE;
     }
     for (int i = 0; i < NBUFFERS; i++)
         AudioQueueAllocateBuffer(s->queue, (UInt32)(s->burst * s->frameBytes), &s->bufs[i]);
+common:
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init(&s->cond, NULL);
-    if (!s->cfg.dataCb) {  // write mode: a ring of the buffer capacity
+    if (!s->cfg.dataCb) {  // read/write mode: a ring of the buffer capacity
         int32_t cap = s->cfg.capacity > s->burst * 4 ? s->cfg.capacity : s->burst * 8;
         s->cfg.capacity = cap;
         s->ringSize = (size_t)cap * (size_t)s->frameBytes;
@@ -235,8 +320,8 @@ NDK_EXPORT int32_t bionic_AAudioStreamBuilder_openStream(Builder *b, Stream **ou
         s->cfg.capacity = s->burst * NBUFFERS;
     }
     atomic_store(&s->state, AAUDIO_STREAM_STATE_OPEN);
-    ndk_log(NDK_LOG_INFO, "AAudio: stream %d Hz x%d fmt=%d %s, burst %d", s->cfg.rate, s->cfg.channels,
-            s->cfg.format, s->cfg.dataCb ? "callback" : "write", s->burst);
+    ndk_log(NDK_LOG_INFO, "AAudio: stream %d Hz x%d fmt=%d %s%s, burst %d", s->cfg.rate, s->cfg.channels,
+            s->cfg.format, input ? "input, " : "", s->cfg.dataCb ? "callback" : input ? "read" : "write", s->burst);
     *out = s;
     return AAUDIO_OK;
 }
@@ -247,6 +332,21 @@ NDK_EXPORT int32_t bionic_AAudioStream_requestStart(Stream *s) {
     int32_t st = atomic_load(&s->state);
     if (st == AAUDIO_STREAM_STATE_STARTED) return AAUDIO_OK;
     if (st == AAUDIO_STREAM_STATE_CLOSED || st == AAUDIO_STREAM_STATE_CLOSING) return AAUDIO_ERROR_INVALID_STATE;
+    if (s->cfg.direction == AAUDIO_DIRECTION_INPUT) {
+        pthread_mutex_lock(&s->lock);
+        s->ringFill = s->ringHead = 0;
+        pthread_mutex_unlock(&s->lock);
+        atomic_store(&s->state, AAUDIO_STREAM_STATE_STARTED);
+        void *mic = mic_open(s, input_cb);
+        if (!mic) {
+            atomic_store(&s->state, st);
+            return AAUDIO_ERROR_INTERNAL;
+        }
+        atomic_store(&s->mic, mic);
+        // (Its first callback may have stopped the stream already.)
+        if (atomic_load(&s->state) != AAUDIO_STREAM_STATE_STARTED) mic_close(s);
+        return AAUDIO_OK;
+    }
     atomic_store(&s->state, AAUDIO_STREAM_STATE_STARTED);
     if (st != AAUDIO_STREAM_STATE_PAUSED) {  // (prime the queue; a paused one still holds its buffers)
         for (int i = 0; i < NBUFFERS; i++) {
@@ -271,6 +371,7 @@ NDK_EXPORT int32_t bionic_AAudioStream_requestPause(Stream *s) {
 }
 NDK_EXPORT int32_t bionic_AAudioStream_requestFlush(Stream *s) {
     if (!s) return AAUDIO_ERROR_NULL;
+    if (s->cfg.direction == AAUDIO_DIRECTION_INPUT) return AAUDIO_ERROR_UNIMPLEMENTED;
     int32_t st = atomic_load(&s->state);
     if (st != AAUDIO_STREAM_STATE_PAUSED && st != AAUDIO_STREAM_STATE_OPEN && st != AAUDIO_STREAM_STATE_STOPPED)
         return AAUDIO_ERROR_INVALID_STATE;
@@ -285,9 +386,10 @@ NDK_EXPORT int32_t bionic_AAudioStream_requestFlush(Stream *s) {
 NDK_EXPORT int32_t bionic_AAudioStream_requestStop(Stream *s) {
     if (!s) return AAUDIO_ERROR_NULL;
     atomic_store(&s->state, AAUDIO_STREAM_STATE_STOPPING);
-    AudioQueueStop(s->queue, true);
+    if (s->cfg.direction == AAUDIO_DIRECTION_INPUT) mic_close(s);
+    else AudioQueueStop(s->queue, true);
     pthread_mutex_lock(&s->lock);
-    s->ringFill = s->ringHead = 0;
+    if (s->cfg.direction == AAUDIO_DIRECTION_OUTPUT) s->ringFill = s->ringHead = 0;
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->lock);
     atomic_store(&s->state, AAUDIO_STREAM_STATE_STOPPED);
@@ -301,21 +403,21 @@ NDK_EXPORT int32_t bionic_AAudioStream_release(Stream *s) {
 NDK_EXPORT int32_t bionic_AAudioStream_close(Stream *s) {
     if (!s) return AAUDIO_ERROR_NULL;
     atomic_store(&s->state, AAUDIO_STREAM_STATE_CLOSING);
-    AudioQueueStop(s->queue, true);
-    AudioQueueDispose(s->queue, true);
+    dispatch_group_wait(s->stopping, DISPATCH_TIME_FOREVER);
+    mic_close(s);
+    if (s->queue) {
+        AudioQueueStop(s->queue, true);
+        AudioQueueDispose(s->queue, true);
+    }
     pthread_mutex_lock(&s->lock);
     atomic_store(&s->state, AAUDIO_STREAM_STATE_CLOSED);
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->lock);
+    dispatch_release(s->stopping);
+    free(s->converted);
     free(s->ring);
     free(s);
     return AAUDIO_OK;
-}
-
-static int64_t now_ns(clockid_t c) {
-    struct timespec ts;
-    clock_gettime(c, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
 NDK_EXPORT int32_t bionic_AAudioStream_waitForStateChange(Stream *s, int32_t input, int32_t *next, int64_t timeout) {
@@ -337,7 +439,7 @@ NDK_EXPORT int32_t bionic_AAudioStream_waitForStateChange(Stream *s, int32_t inp
 // ---- data ----------------------------------------------------------------------------------
 NDK_EXPORT int32_t bionic_AAudioStream_write(Stream *s, const void *data, int32_t frames, int64_t timeoutNanos) {
     if (!s || !data) return AAUDIO_ERROR_NULL;
-    if (s->cfg.dataCb) return AAUDIO_ERROR_INVALID_STATE;
+    if (s->cfg.dataCb || s->cfg.direction == AAUDIO_DIRECTION_INPUT) return AAUDIO_ERROR_INVALID_STATE;
     if (frames <= 0) return frames == 0 ? 0 : AAUDIO_ERROR_ILLEGAL_ARGUMENT;
     int64_t end = now_ns(CLOCK_REALTIME) + timeoutNanos;
     size_t total = (size_t)frames * (size_t)s->frameBytes, done = 0;
@@ -365,17 +467,51 @@ NDK_EXPORT int32_t bionic_AAudioStream_write(Stream *s, const void *data, int32_
     return wrote;
 }
 NDK_EXPORT int32_t bionic_AAudioStream_read(Stream *s, void *data, int32_t frames, int64_t timeout) {
-    return AAUDIO_ERROR_UNIMPLEMENTED;  // (no input streams)
+    if (!s || !data) return AAUDIO_ERROR_NULL;
+    if (s->cfg.dataCb || s->cfg.direction != AAUDIO_DIRECTION_INPUT) return AAUDIO_ERROR_INVALID_STATE;
+    if (frames <= 0) return frames == 0 ? 0 : AAUDIO_ERROR_ILLEGAL_ARGUMENT;
+    int64_t end = now_ns(CLOCK_REALTIME) + timeout;
+    size_t total = (size_t)frames * (size_t)s->frameBytes, done = 0;
+    pthread_mutex_lock(&s->lock);
+    while (done < total) {
+        if (s->ringFill == 0) {
+            if (timeout <= 0 || atomic_load(&s->state) != AAUDIO_STREAM_STATE_STARTED) break;
+            struct timespec until = {(time_t)(end / 1000000000LL), (long)(end % 1000000000LL)};
+            if (pthread_cond_timedwait(&s->cond, &s->lock, &until) != 0) break;
+            continue;
+        }
+        size_t n = s->ringSize - s->ringHead;  // the ring wraps
+        if (n > s->ringFill) n = s->ringFill;
+        if (n > total - done) n = total - done;
+        memcpy((uint8_t *)data + done, s->ring + s->ringHead, n);
+        s->ringHead = (s->ringHead + n) % s->ringSize;
+        s->ringFill -= n;
+        done += n;
+    }
+    pthread_mutex_unlock(&s->lock);
+    int32_t got = (int32_t)(done / (size_t)s->frameBytes);
+    atomic_fetch_add(&s->read, got);
+    return got;
 }
 
 NDK_EXPORT int32_t bionic_AAudioStream_getTimestamp(Stream *s, int32_t clock, int64_t *frame, int64_t *time) {
     if (!s) return AAUDIO_ERROR_NULL;
     if (atomic_load(&s->state) != AAUDIO_STREAM_STATE_STARTED) return AAUDIO_ERROR_INVALID_STATE;
+    // Linux clock ids: 0 REALTIME, 1 MONOTONIC, 4 MONOTONIC_RAW, 7 BOOTTIME.
+    clockid_t c = clock == 0 ? CLOCK_REALTIME : clock == 4 ? CLOCK_MONOTONIC_RAW : CLOCK_MONOTONIC;
+    if (s->cfg.direction == AAUDIO_DIRECTION_INPUT) {
+        pthread_mutex_lock(&s->lock);
+        int64_t recorded = atomic_load(&s->written), at = s->capturedNs;
+        pthread_mutex_unlock(&s->lock);
+        if (recorded == 0) return AAUDIO_ERROR_INVALID_STATE;
+        if (frame) *frame = recorded;
+        if (time) *time = now_ns(c) - (now_ns(CLOCK_UPTIME_RAW) - at);
+        return AAUDIO_OK;
+    }
     // The frames handed to the queue, minus what it still holds (about one buffer in flight).
     int64_t played = atomic_load(&s->read) - (int64_t)s->burst * NBUFFERS;
     if (frame) *frame = played > 0 ? played : 0;
-    // Linux clock ids: 0 REALTIME, 1 MONOTONIC, 4 MONOTONIC_RAW, 7 BOOTTIME.
-    if (time) *time = now_ns(clock == 0 ? CLOCK_REALTIME : clock == 4 ? CLOCK_MONOTONIC_RAW : CLOCK_MONOTONIC);
+    if (time) *time = now_ns(c);
     return AAUDIO_OK;
 }
 

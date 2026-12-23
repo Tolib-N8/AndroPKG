@@ -119,7 +119,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   create, folders, access kept between launches.
 - ⏳ Sign-in pages that return through an `https` App Link; links from other iOS apps into a
   converted app; installing an APK that an app downloaded (`ACTION_VIEW`).
-- ⏳ Recording video: `MediaRecorder`, `CamcorderProfile` (needs the encoders below).
+- ✅ Recording: the microphone (`AudioRecord`, AAudio and OpenSL ES input) behind iOS's own
+  permission, `MediaRecorder` with sound, a Surface or the camera (pause, limits, next files),
+  and `MediaMuxer`: MP4, 3GP, Ogg, ADTS. (Voice "as AMR" is AAC: iOS has no AMR encoder.)
+- ✅ `Surface.lockHardwareCanvas` and `HardwareRenderer` on any Surface, through the GPU.
+- ✅ `MediaMetadataRetriever` frames (video thumbnails), rotation, location, date.
 - ⏳ `NsdManager` / service discovery, and Bluetooth basics.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
@@ -131,7 +135,8 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
 - ⏳ **A hardware renderer.** Record display lists on the UI thread and render them on a render
   thread on the GPU, as Android does.
-- ⏳ **An encoder side.** `MediaCodec` encoders (VideoToolbox) and `MediaRecorder`.
+- ✅ **An encoder side.** `MediaCodec` encoders: H.264 and HEVC (VideoToolbox) from buffers,
+  images or a Surface, AAC and Opus. Frames drawn with OpenGL are still copied through memory.
 
 ## ⏳ Delivery
 

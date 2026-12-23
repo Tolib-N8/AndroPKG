@@ -22,7 +22,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   # POSIX sh: "VAR=x run ..." assignments outlive the function call; reset them per test.
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
-        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST
+        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
 }
@@ -99,7 +99,8 @@ for want in "hello: n=42 d=2.50 hex=0x2a str=ok big=1099511627776" "callback: 36
     "direct: cap=16 sum=136 written=11223344 setjmp=42 count=2" \
     "stackargs: 1 2 3 4 5 6 7 8 9 10 -11 12 65 1.5 2.5" \
     "aaudio: open=0,0 start=0 callbacks>0=1 frames>0=1 state=STOPPED rate=48000 write=4800" \
-    "opensl: results=00000 callbacks>0=1 played>0=1 volume=-300 recorder=12" \
+    "opensl: results=00000 callbacks>0=1 played>0=1 volume=-300 recorder=2" \
+    "mic: aaudio open=0,0 start=0 callback=1000 read=1000 counted=1 opensl=0 heard=1000" \
     "net: opt=0 bind=0 connect=0 accept>0=1 peer=2 idle=0 events=3 recv=ping/4 eventfd=5 so_error=0 gai=0 127.0.0.1:443 fam=2" \
     "platform: asset=asset read by native code(25) density>0=1 looper=1 bitmap=4x3 fmt=1 pixel=ffff0000" "cpp: static-init caught=\[too big: 5\] threads=15 seen=5 sum=15" \
     "page4k: counter=8 table=6 bss=523776 names=alpha,beta fns=10,15 catch=Custom(42),logic_error(range)" \
@@ -195,6 +196,31 @@ for want in 135,480=ffffff 405,480=ff0000 405,840=00ff00 135,840=0000ff 810,600=
   grep -qF "test: pixel ${want%=*} = ${want#*=}" "$log/oldcamera.log" || fail "oldcamera: pixel $want" oldcamera
 done
 echo "ok   oldcamera checks"
+# Recording, on the test microphone (a 1 kHz tone) and the test camera: AudioRecord, the encoders from
+# buffers, a Canvas and OpenGL, MediaMuxer, MediaRecorder. Every file is read back.
+ANDROPKG_TEST_CAMERA=ask ANDROPKG_TEST_MIC=ask run recorder "\[rec\] done" $(apk recorder)
+aac="audio/mp4a-latm"; tone="tone=1000 peak=0.5"
+for want in "features mic=true touch=true tv=false listed=true" "without permission: state=0" \
+            "without permission: setAudioSource failed." "permissions [0, 0]" \
+            "audiorecord 44100x1 state=1 realtime=true $tone timestamp=true" \
+            "audiorecord 48000x2 state=1 realtime=true $tone timestamp=true" \
+            "audiorecord events marker=1 periods=true without waiting=true" \
+            "encoders c2.android.avc.encoder c2.android.hevc.encoder c2.android.aac.encoder c2.android.opus.encoder null encoder=true surface=true flexible=true 1080p=true" \
+            "avc buffers end=true packets=30 keys=true config=1 video/avc 320x240 rotation=90 location=null key first=true frames=ok seconds=ok top=R bottom=B" \
+            "hevc canvas end=true problem=none video/hevc 640x480 rotation=0 location=null key first=true frames=ok start=G later=B" \
+            "gl transcode end=true faster than real time=true $aac 44100x2 $tone seconds=ok top=R bottom=W" \
+            "opus end=true audio/opus 48000x1 $tone" "remux tracks=2 $aac 44100x2 $tone seconds=ok top=R" \
+            "voice voice.m4a amplitude=true $aac 44100x1 $tone seconds=ok" \
+            "voice voice.3gp amplitude=true $aac 8000x1 $tone seconds=ok" \
+            "voice voice.aac amplitude=true $aac 44100x1 $tone seconds=ok" \
+            "voice voice.ogg amplitude=true audio/opus 48000x1 $tone seconds=ok" \
+            "nothing recorded: stop failed: -1007" "limit told=true seconds=ok" \
+            "screen video/avc 640x360 rotation=0 location=+41.3111-069.2796/ key first=true frames=ok $aac 44100x1 $tone start=G end=R seconds=ok" \
+            "camera video/avc 720x480 rotation=90 location=null key first=true frames=ok $aac 48000x1 $tone quarters=W,R,G,B seconds=ok"; do
+  grep -qF "[rec] $want" "$log/recorder.log" || fail "recorder: $want" recorder
+done
+grep -qF "[rec] WRONG" "$log/recorder.log" && fail "recorder: $(grep -F "[rec] WRONG" "$log/recorder.log" | head -1)" recorder
+echo "ok   recorder checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.

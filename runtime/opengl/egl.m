@@ -67,6 +67,7 @@ static struct {
     int32_t (*lock)(void *, NdkWindowBuffer *, void *), (*unlockAndPost)(void *);
     int32_t (*setGeometry)(void *, int32_t, int32_t, int32_t);
     void (*setTimestamp)(void *, int64_t);
+    bool (*isConsumer)(void *);
 } W;
 static void *g_gl;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
@@ -77,6 +78,7 @@ static void init_once(void) {
     W.unlockAndPost = dlsym(RTLD_DEFAULT, "ANativeWindow_unlockAndPost");
     W.setGeometry = dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersGeometry");
     W.setTimestamp = dlsym(RTLD_DEFAULT, "andropkg_window_set_timestamp");
+    W.isConsumer = dlsym(RTLD_DEFAULT, "andropkg_window_is_consumer");
     g_gl = dlopen(GL_FRAMEWORK, RTLD_NOW | RTLD_GLOBAL);
     if (!g_gl) ndk_log(NDK_LOG_ERROR, "GLES: %s", dlerror());
 }
@@ -142,6 +144,7 @@ typedef struct Surface {
     Context *fbo_ctx;  // the context the framebuffer objects belong to (FBOs aren't shared)
     GLuint fbo, color, depth;
     int interval;
+    bool consumer;  // an ImageReader's or an encoder's: no display to wait for
     uint64_t next_frame_ns;
     uint8_t *readback;
     size_t readback_size;
@@ -419,6 +422,7 @@ NDK_EXPORT EGLSurface bionic_eglCreateWindowSurface(EGLDisplay d, EGLConfig conf
     // Frames go to the window as RGBA (the app's geometry kept; format per the config).
     W.setGeometry(win, W.getWidth(win), W.getHeight(win), c->a ? 1 : 2);
     Surface *s = new_surface(c, win, W.getWidth(win), W.getHeight(win));
+    s->consumer = W.isConsumer && W.isConsumer(win);
     ndk_log(NDK_LOG_INFO, "EGL: window surface %dx%d (config %d)", s->w, s->h, c->id);
     return (EGLSurface)s;
 }
@@ -630,7 +634,7 @@ NDK_EXPORT EGLBoolean bionic_eglSwapBuffers(EGLDisplay d, EGLSurface surface) {
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
     }
     // Pace to the display (60 Hz) like a real swap chain: games loop on eglSwapBuffers.
-    if (s->interval > 0) {
+    if (s->interval > 0 && !s->consumer) {
         uint64_t period = 16666667ull * (uint64_t)s->interval, now = now_ns();
         if (s->next_frame_ns > now) {
             uint64_t wait = s->next_frame_ns - now;
