@@ -121,6 +121,16 @@ final class HostBridge {
 
     private static android.os.Handler main;
 
+    /** The host's browser asks about a link of a sign-in page (SystemIntents). */
+    static String signInGoesTo(String url) {
+        try {
+            return SystemIntents.signInGoesTo(url);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "signInGoesTo", e);
+            return null;
+        }
+    }
+
     /** The host calls this when the picker (or another of its screens) finishes (null/empty = cancelled). */
     static void onMediaPicked(int requestId, String[] paths) {
         if (main == null) main = new android.os.Handler(android.os.Looper.getMainLooper());

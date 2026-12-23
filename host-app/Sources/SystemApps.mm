@@ -4,7 +4,7 @@
 //   a photo or video from the gallery   PHPickerViewController
 //   the camera app                      UIImagePickerController
 //   a web page                          an iOS app with that link, else SFSafariViewController
-//   a sign-in page                      ASWebAuthenticationSession
+//   a sign-in page                      ASWebAuthenticationSession, or AndropkgSignInBrowser
 //   sharing                             UIActivityViewController
 //   viewing a file                      QLPreviewController
 //   the Storage Access Framework        UIDocumentPickerViewController
@@ -22,6 +22,7 @@
 #import <objc/runtime.h>
 
 #import "Launcher.h"
+#import "SignInBrowser.h"
 
 // A request and what its screen needs. The screen holds it (Attach): however it goes away, the
 // request is answered, with nothing (cancelled) if no answer was given before.
@@ -228,6 +229,17 @@ static void Present(AndropkgRequest* request, UIViewController* screen) {
   });
 }
 
+// ...and one that comes back through a web link of the app's.
+- (void)signInWithWebLink:(NSURL*)url {
+  // (The browser holds the request, the block does not.)
+  __weak AndropkgRequest* weak = self;
+  UINavigationController* screen = [[UINavigationController alloc]
+      initWithRootViewController:[[AndropkgSignInBrowser alloc] initWithURL:url done:^(NSString* link) {
+        [weak answer:link ? @[ link ] : nil];
+      }]];
+  Present(self, screen);
+}
+
 // ---- files ----
 
 - (void)share:(NSArray*)items {
@@ -349,6 +361,8 @@ static void ShowRequest(int requestId, NSString* kind, NSDictionary<NSString*, N
     [r browse:url tab:args[@"tab"] != nil];
   } else if ([kind isEqualToString:@"auth"] && url) {
     [r signIn:url scheme:args[@"scheme"].firstObject];
+  } else if ([kind isEqualToString:@"signin"] && url) {
+    [r signInWithWebLink:url];
   } else if ([kind isEqualToString:@"open"] && url) {
     if ([url.scheme isEqualToString:@"app-settings"]) url = [NSURL URLWithString:UIApplicationOpenSettingsURLString];
     [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL opened) {

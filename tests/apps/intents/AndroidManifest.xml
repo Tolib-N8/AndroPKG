@@ -15,6 +15,13 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="dev.andropkg.test.intents" />
             </intent-filter>
+            <!-- An App Link: iOS gives it only to apps that the site names. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="app.example.com" android:pathPrefix="/signin" />
+            </intent-filter>
         </activity>
         <!-- Takes shared text itself, as messengers do: "Share" must not end up here. -->
         <activity android:name=".ReceiveActivity" android:exported="true">

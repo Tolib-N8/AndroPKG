@@ -192,9 +192,15 @@
 			</dict>
 		</dict>
 	</array>
-	<!-- MediaPlayer streams plain-http radio and podcasts (AVFoundation is subject to ATS). -->
+	<!-- MediaPlayer streams plain-http radio and podcasts (AVFoundation is subject to ATS). Web
+	     pages, too: whether an app may load http ones is Android's to decide (the app's network
+	     security config), as is a server of the app's own at localhost. -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
 		<key>NSAllowsArbitraryLoadsInMedia</key>
 		<true/>
 	</dict>

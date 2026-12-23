@@ -440,7 +440,10 @@ echo "ok   bluetooth checks"
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.
 docs="$log/docs"; mkdir -p "$docs/folder"; echo "chosen text" >"$docs/chosen.txt"; : >"$docs/notes.txt"; echo x >"$docs/folder/a.txt"
 rm -rf "$root/build/android-root/data/app/intents"
-host="can-open=tg;auth@1500=dev.andropkg.test.intents:/callback?code=42;open-documents=$docs/chosen.txt;create-document=$docs/notes.txt;open-tree=$docs/folder"
+host="can-open=tg;auth@1500=dev.andropkg.test.intents:/callback?code=42"
+# (A sign-in that returns through a web link: the pages that the browser goes to, up to the app's.)
+host="$host;signin=https://login.example.org/next,https://app.example.com/signin/other,https://app.example.com/signin/done?code=77"
+host="$host;open-documents=$docs/chosen.txt;create-document=$docs/notes.txt;open-tree=$docs/folder"
 ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_SCRIPT="wait 200; bg; wait 400; fg; wait 4500; exit" \
   run intents "test: script done" $(apk intents)
 for want in "[intents] browser full=true signatures=1 label=Safari icon=true" \
@@ -448,6 +451,11 @@ for want in "[intents] browser full=true signatures=1 label=Safari icon=true" \
             "[intents] no store: ActivityNotFoundException" "request browse url=https://example.com/page?a=1" \
             "request browse tab=1 url=https://example.com/page?a=1" "request auth scheme=dev.andropkg.test.intents url=" \
             "[intents] redirect android.intent.action.VIEW code=42" "[intents] signin result=0" \
+            "request signin url=https://login.example.org/authorize?client_id=x&redirect_uri=https%3A%2F%2Fapp.example.com%2Fsignin%2Fdone&state=1" \
+            "the browser at https://login.example.org/next: goes on" "the browser at https://app.example.com/signin/other: goes on" \
+            "the browser at https://app.example.com/signin/done?code=77: app" \
+            "[intents] redirect android.intent.action.VIEW code=77" "[intents] weblink result=0" \
+            "request browse url=https://login.example.org/shared?url=https%3A%2F%2Fapp.example.com%2Fsignin%2Fdone" \
             "request share text=Hello, мир 👋 subject=Тема" "/andropkg-shared/1/Отчёт 2.txt" \
             "[intents] provider read, on main=false" "/andropkg-shared/0/Отчёт 3.txt" \
             "request open url=mailto:a@example.com?subject=Hi%20%26%20bye&body=100%25" \

@@ -7,7 +7,8 @@
 // Tests, without a host:
 //   ANDROPKG_TEST_CAPTURE=<file>             a copy of that file is what the camera took
 //   ANDROPKG_TEST_HOST="<kind>=<a>,<b>;..."  the answers to requests by kind (none: closed), each
-//                                            logged with its arguments; documents get their bookmarks.
+//                                            logged with its arguments; documents get their bookmarks;
+//                                            for "signin", the pages that the browser would go to.
 //                                            "<kind>@<ms>=..." answers after a while;
 //                                            "can-open=<scheme>,...": the schemes iOS has apps for
 #include <dlfcn.h>
@@ -22,6 +23,7 @@
 #include "attached_env.h"
 
 extern "C" void andropkg_media_picked(int request_id, const char* const* answer, int count);
+extern "C" char* andropkg_sign_in_goes_to(const char* url);
 
 namespace {
 
@@ -29,6 +31,7 @@ JavaVM* gVm;
 std::mutex gLock;
 jclass gBridge;          // dev.andropkg.system.HostBridge (global)
 jmethodID gMediaPicked;  // static void onMediaPicked(int, String[])
+jmethodID gSignInGoesTo;  // static String signInGoesTo(String)
 
 template <typename F>
 F Host(const char* name) {
@@ -125,7 +128,16 @@ jboolean hb_request(JNIEnv* env, jclass, jint request_id, jstring jkind, jobject
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC),
                      dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                        std::vector<const char*> c;
-                       for (const std::string& a : answer) c.push_back(a.c_str());
+                       for (const std::string& a : answer) {
+                         if ([kind isEqualToString:@"signin"]) {
+                           char* to = andropkg_sign_in_goes_to(a.c_str());
+                           NSLog(@"andropkg: the browser at %s: %s", a.c_str(), to ?: "goes on");
+                           bool back = to != nullptr && strcmp(to, "app") == 0;
+                           free(to);
+                           if (!back) continue;
+                         }
+                         c.push_back(a.c_str());
+                       }
                        andropkg_media_picked(request_id, c.data(), static_cast<int>(c.size()));
                      });
       return JNI_TRUE;
@@ -205,6 +217,31 @@ void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
   std::lock_guard<std::mutex> g(gLock);
   gBridge = static_cast<jclass>(env->NewGlobalRef(c));
   gMediaPicked = env->GetStaticMethodID(c, "onMediaPicked", "(I[Ljava/lang/String;)V");
+  gSignInGoesTo = env->GetStaticMethodID(c, "signInGoesTo", "(Ljava/lang/String;)Ljava/lang/String;");
+}
+
+// The host's browser, not on the main thread: what to do with a link that a page goes to. NULL:
+// go there; "app": it is the app's, the sign-in is done; "none"; or another page. To be freed.
+extern "C" __attribute__((visibility("default"))) char* andropkg_sign_in_goes_to(const char* url) {
+  jclass bridge;
+  jmethodID method;
+  {
+    std::lock_guard<std::mutex> g(gLock);
+    bridge = gBridge;
+    method = gSignInGoesTo;
+  }
+  if (bridge == nullptr) return nullptr;
+  AttachedEnv env(gVm);
+  if (!env) return nullptr;
+  @autoreleasepool {
+    jstring link = JavaString(env.get(), @(url) ?: @"");
+    auto to = static_cast<jstring>(env->CallStaticObjectMethod(bridge, method, link));
+    env->DeleteLocalRef(link);
+    if (to == nullptr) return nullptr;
+    char* r = strdup(Str(env.get(), to).UTF8String ?: "");
+    env->DeleteLocalRef(to);
+    return r;
+  }
 }
 
 // The host: a request is answered (NULL/0: cancelled). For the photo picker and the camera, the

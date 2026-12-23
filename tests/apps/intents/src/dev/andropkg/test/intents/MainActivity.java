@@ -60,6 +60,10 @@ public class MainActivity extends Activity {
         step("tab", new Intent(Intent.ACTION_VIEW, page).putExtras(session));
         step("signin", new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com/auth?client_id=x&redirect_uri="
                 + Uri.encode("dev.andropkg.test.intents:/callback") + "&state=1")));
+        step("weblink", new Intent(Intent.ACTION_VIEW, Uri.parse(LoginPages.start() + "/authorize?client_id=x&redirect_uri="
+                + Uri.encode("https://app.example.com/signin/done") + "&state=1")));
+        step("unknown", new Intent(Intent.ACTION_VIEW, Uri.parse("https://login.example.org/shared?url="
+                + Uri.encode("https://app.example.com/signin/done"))));
         step("text", Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
                 .putExtra(Intent.EXTRA_SUBJECT, "Тема").putExtra(Intent.EXTRA_TEXT, "Hello, мир 👋"), "Share"));
         ArrayList<Uri> files = new ArrayList<>(Arrays.asList(Uri.parse(AUTHORITY + "1"), Uri.parse(AUTHORITY + "2")));
@@ -76,6 +80,12 @@ public class MainActivity extends Activity {
         step("create", new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("text/plain").putExtra(Intent.EXTRA_TITLE, "notes"));
         step("tree", new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE));
+        for (int i = steps.size() - 1; i >= 0 && System.getenv("ANDROPKG_TEST_SIGNIN") != null; i--) {
+            if (!names.get(i).equals("weblink")) {
+                names.remove(i);
+                steps.remove(i);
+            }
+        }
         for (int i = steps.size() - 1; i >= 0 && System.getenv("ANDROPKG_TEST_DISMISS_MS") != null; i--) {
             if (names.get(i).equals("mail") || names.get(i).equals("map")) {
                 names.remove(i);

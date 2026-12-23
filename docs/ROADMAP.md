@@ -133,7 +133,9 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Links from other iOS apps into a converted app: `scripts/convert-ipa.sh` puts the schemes of
   its intent filters into Info.plist. (`https` App Links need the website's owner: iOS opens
   them only in apps that the site names.)
-- ⏳ Sign-in pages that return through an `https` App Link.
+- ✅ Sign-in pages that return through an `https` App Link. iOS would not give such a link back to
+  the app, so these pages open in a browser of AndroPkg's own, which shows the site's name and
+  whether the connection is safe. (Google shows no sign-in page in browsers inside of apps.)
 - ✅ The iPhone's network as it is, instead of "Wi-Fi, connected" always: `ConnectivityManager`
   callbacks, broadcasts, addresses, DNS and router, metered networks, Low Data Mode as Data
   Saver, `WifiManager`. Jobs (WorkManager) wait for the network and the charger they ask for.
