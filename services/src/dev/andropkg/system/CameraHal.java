@@ -106,8 +106,12 @@ final class CameraHal {
 
     /**
      * In onFrame: the frame goes to `surface` as a stream of width x height, turned `rotation`
-     * degrees clockwise and then mirrored.
+     * degrees clockwise and then mirrored. With DEVICE_UPRIGHT, that is right for the device held
+     * upright, and a SurfaceView turns it further with the display (as Camera2's buffers say:
+     * NATIVE_WINDOW_TRANSFORM_INVERSE_DISPLAY; a SurfaceTexture's app does it itself).
      */
+    static final int DEVICE_UPRIGHT = 0x10000;  // ANDROPKG_FRAME_DEVICE_UPRIGHT (surface_consumer.h)
+
     void post(Surface surface, int width, int height, int rotation, boolean mirror, long timestampNs) {
         nativePost(handle, surface, width, height, rotation, mirror, timestampNs);
     }

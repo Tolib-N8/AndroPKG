@@ -465,7 +465,7 @@ public final class AndroPkgSystem {
 
         public void attachApplication(Object thread, long startSeq) {
             appThread = thread;
-            Configuration config = WindowManagerImpl.displayConfiguration(Resources.getSystem().getConfiguration());
+            Configuration config = WindowManagerImpl.displayConfiguration();
             Object compat = Hidden.getField(Hidden.cls("android.content.res.CompatibilityInfo"),
                     "DEFAULT_COMPATIBILITY_INFO");
             Hidden.call(thread, "bindApplication",
@@ -695,6 +695,10 @@ public final class AndroPkgSystem {
                 Hidden.call(callback, "requestFinish");
             }
         }
+
+        public void setRequestedOrientation(IBinder token, int orientation) { stack.setOrientation(token, orientation); }
+        public int getRequestedOrientation(IBinder token) { return stack.getOrientation(token); }
+        public void reportSizeConfigurations(IBinder token, Object buckets) { stack.setSizeBuckets(token, buckets); }
 
         public void activityDestroyed(IBinder token) {
             stack.destroyed(token);

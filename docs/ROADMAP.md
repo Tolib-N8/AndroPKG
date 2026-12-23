@@ -132,6 +132,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Face ID, Touch ID and the passcode as `BiometricPrompt`, `FingerprintManager` and the
   keyguard; location (`LocationManager` on Core Location, behind iOS's permission, precise or
   not) and the `Geocoder`.
+- ✅ The screen turns with the device and with what the app asks for (`screenOrientation`,
+  `setRequestedOrientation`): activities are created again with their state or get
+  `onConfigurationChanged`, and iOS's screen turns once the app has drawn itself for it. The
+  Dynamic Island is Android's display cutout; iOS's status bar and home indicator follow the
+  app's system bars (immersive mode, light or dark icons).
 - ⏳ `NsdManager` / service discovery, and Bluetooth basics.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 

@@ -12,6 +12,9 @@ final class HostApp {
 
     private HostApp() {}
 
+    /** The device is held another way (WindowManagerImpl.nativeDeviceRotation). */
+    static void deviceTurned() { AndroPkgSystem.stack.updateOrientation(); }
+
     static void setVisible(boolean v) {
         if (v == visible) return;
         visible = v;

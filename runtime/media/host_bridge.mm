@@ -167,6 +167,12 @@ jstring hb_open_bookmark(JNIEnv* env, jclass, jstring jbookmark) {
   }
 }
 
+// nativeSystemBars(status, navigation, darkIcons): what the app in front shows of the system bars.
+void hb_system_bars(JNIEnv*, jclass, jboolean status, jboolean navigation, jboolean dark_icons) {
+  auto set = Host<void (*)(bool, bool, bool)>("andropkg_host_system_bars");
+  if (set != nullptr) set(status == JNI_TRUE, navigation == JNI_TRUE, dark_icons == JNI_TRUE);
+}
+
 }  // namespace
 
 void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
@@ -178,6 +184,7 @@ void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
       M("nativeCaptureMedia", "(IZ)Z", hb_capture_media),
       M("nativeRequest", "(ILjava/lang/String;[Ljava/lang/String;)Z", hb_request),
       M("nativeCanOpen", "(Ljava/lang/String;)Z", hb_can_open),
+      M("nativeSystemBars", "(ZZZ)V", hb_system_bars),
       M("nativeOpenBookmark", "(Ljava/lang/String;)Ljava/lang/String;", hb_open_bookmark),
   };
 #undef M

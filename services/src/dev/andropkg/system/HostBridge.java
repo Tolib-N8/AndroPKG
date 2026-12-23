@@ -82,6 +82,24 @@ final class HostBridge {
         }
     }
 
+    private static native void nativeSystemBars(boolean status, boolean navigation, boolean darkIcons);
+
+    private static int bars = -1;
+
+    /** The status bar (with dark or light icons) and the home indicator show or hide with Android's bars. */
+    static void systemBars(boolean status, boolean navigation, boolean darkIcons) {
+        int now = (status ? 1 : 0) | (navigation ? 2 : 0) | (darkIcons ? 4 : 0);
+        if (now == bars) return;
+        try {
+            nativeSystemBars(status, navigation, darkIcons);
+            bars = now;
+            Log.i(TAG, "system bars: status " + (status ? darkIcons ? "dark" : "light" : "hidden")
+                    + ", navigation " + (navigation ? "shown" : "hidden"));
+        } catch (UnsatisfiedLinkError e) {
+            // (before the first window: told again then)
+        }
+    }
+
     private static android.os.Handler main;
 
     /** The host calls this when the picker (or another of its screens) finishes (null/empty = cancelled). */

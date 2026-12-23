@@ -22,6 +22,8 @@ static int g_exit_code = 1;
 // The screen the Android display maps to (read on the main thread before ART starts).
 static int g_screen_w = 1080, g_screen_h = 2400, g_screen_dpi = 420;
 static int g_inset_top = 0, g_inset_bottom = 0;  // safe area, pixels
+static int g_cutout = 0;             // the Dynamic Island or notch: that much of the inset
+static int g_landscape_bottom = 0;   // the inset of the home indicator, held sideways
 
 static void Log(NSString* s) {
   printf("[ART-RUNNER] %s\n", s.UTF8String);
@@ -76,7 +78,7 @@ static void (*g_inject_key)(int action, int keycode);
   }
   if (!finger) return;
   CGPoint p = [t locationInView:self];
-  // The view shows the Android display (g_screen_w x g_screen_h pixels) scaled to its bounds.
+  // The view shows the Android display (g_screen_w x g_screen_h pixels, as turned) scaled to its bounds.
   CGFloat sx = g_screen_w / self.bounds.size.width;
   CGFloat sy = g_screen_h / self.bounds.size.height;
   float x = static_cast<float>(p.x * sx), y = static_cast<float>(p.y * sy);
@@ -157,6 +159,121 @@ static void FrameSink(const void* rgba, int w, int h, int stride, void*) {
     g_status_label.hidden = YES;  // windows may be translucent: no "starting ART…" behind them
   });
   }
+}
+
+// ---- The screen's orientation ----------------------------------------------------------------
+// The runtime decides which way up the Android display is, from what the app in front asks for
+// and how the device is held (UIDevice: unchanged while iOS's portrait lock is on). Once the app
+// has drawn itself for it, it has this controller turn the iOS screen, and shows the picture
+// when that begins. iOS's status bar and home indicator follow Android's system bars.
+static int g_rotation;  // Surface.ROTATION_*: 1: the device's top is to the left
+static bool g_status_hidden, g_home_hidden, g_dark_icons;
+
+static UIInterfaceOrientationMask OrientationMask() {
+  switch (g_rotation) {
+    case 1: return UIInterfaceOrientationMaskLandscapeRight;  // (named after the home button's side)
+    case 2: return UIInterfaceOrientationMaskPortraitUpsideDown;
+    case 3: return UIInterfaceOrientationMaskLandscapeLeft;
+    default: return UIInterfaceOrientationMaskPortrait;
+  }
+}
+
+static void ScreenTurned() {
+  if (auto f = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_display_turned"))) f();
+}
+
+@interface AndroidViewController : UIViewController
+@end
+@implementation AndroidViewController
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+  return OrientationMask();
+}
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+  [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+  [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext>) {
+    ScreenTurned();
+    [NSNotificationCenter.defaultCenter postNotificationName:AndropkgScreenTurned object:nil];
+  } completion:^(id<UIViewControllerTransitionCoordinatorContext>) {
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGSize size = self.view.bounds.size;
+    Log([NSString stringWithFormat:@"screen turned: %.0fx%.0f, interface %ld, safe area %.0f,%.0f,%.0f,%.0f, drawable %.0fx%.0f",
+                                   size.width, size.height,
+                                   (long)self.view.window.windowScene.effectiveGeometry.interfaceOrientation, safe.left,
+                                   safe.top, safe.right, safe.bottom, g_metal_layer.drawableSize.width,
+                                   g_metal_layer.drawableSize.height]);
+  }];
+}
+- (BOOL)prefersStatusBarHidden {
+  return g_status_hidden;
+}
+- (UIStatusBarStyle)preferredStatusBarStyle {
+  return g_dark_icons ? UIStatusBarStyleDarkContent : UIStatusBarStyleLightContent;
+}
+- (BOOL)prefersHomeIndicatorAutoHidden {
+  return g_home_hidden;
+}
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+  return g_home_hidden ? UIRectEdgeBottom | UIRectEdgeTop : UIRectEdgeNone;  // (a game's edges are its own)
+}
+@end
+static AndroidViewController* g_android_controller;
+
+// The runtime (any thread): the display has this rotation and size now.
+static void DisplayTurned(int rotation, int w, int h) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    g_rotation = rotation;
+    g_screen_w = w;
+    g_screen_h = h;
+    AndroidViewController* vc = g_android_controller;
+    UIWindowScene* scene = vc.viewIfLoaded.window.windowScene;
+    CGSize size = vc.viewIfLoaded.bounds.size;
+    BOOL resized = scene && (size.width > size.height) != (w > h);
+    Log([NSString stringWithFormat:@"display turned to %d: %dx%d", rotation * 90, w, h]);
+    [vc setNeedsUpdateOfSupportedInterfaceOrientations];
+    [scene requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc]
+                                                    initWithInterfaceOrientations:OrientationMask()]
+                                   errorHandler:^(NSError* error) {
+                                     Log([NSString stringWithFormat:@"the screen is not turned: %@", error]);
+                                   }];
+    if (!resized) ScreenTurned();  // nothing to wait for
+  });
+}
+
+// (runtime/media/host_bridge.mm) What the app in front shows of Android's system bars.
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_system_bars(bool status, bool navigation,
+                                                                                        bool dark_icons) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    g_status_hidden = !status;
+    g_home_hidden = !navigation;
+    g_dark_icons = dark_icons;
+    [g_android_controller setNeedsStatusBarAppearanceUpdate];
+    [g_android_controller setNeedsUpdateOfHomeIndicatorAutoHidden];
+    [g_android_controller setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+  });
+}
+
+static void DeviceTurned() {  // (main thread; again when the runtime is there)
+  static int rotation = 0;
+  switch (UIDevice.currentDevice.orientation) {
+    case UIDeviceOrientationPortrait: rotation = 0; break;
+    case UIDeviceOrientationLandscapeLeft: rotation = 1; break;
+    case UIDeviceOrientationLandscapeRight: rotation = 3; break;
+    default: break;  // lying flat, upside down: as before
+  }
+  if (auto f = reinterpret_cast<void (*)(int)>(dlsym(RTLD_DEFAULT, "andropkg_device_turned"))) f(rotation);
+}
+
+static void InstallRotation() {
+  auto set = reinterpret_cast<void (*)(void (*)(int, int, int))>(dlsym(RTLD_DEFAULT, "andropkg_set_turn_listener"));
+  if (!set) return;
+  set(DisplayTurned);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [UIDevice.currentDevice beginGeneratingDeviceOrientationNotifications];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceOrientationDidChangeNotification object:nil
+                                                     queue:nil usingBlock:^(NSNotification*) { DeviceTurned(); }];
+    DeviceTurned();
+  });
 }
 
 // ---- Sensors: CoreMotion -> android.hardware.SensorManager ----------------------------------
@@ -270,6 +387,9 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
       "-Dandropkg.display.dpi=" + std::to_string(g_screen_dpi),
       "-Dandropkg.display.insetTop=" + std::to_string(g_inset_top),
       "-Dandropkg.display.insetBottom=" + std::to_string(g_inset_bottom),
+      "-Dandropkg.display.landscapeInsetTop=0",  // (an iPhone has no status bar then)
+      "-Dandropkg.display.landscapeInsetBottom=" + std::to_string(g_landscape_bottom),
+      "-Dandropkg.display.cutout=" + std::to_string(g_cutout),
   };
   if (getenv("ANDROPKG_AUTOFINISH")) opts.push_back("-Dandropkg.test.autofinish=1");
   for (const auto& o : g_extra_vm_options) opts.push_back(o);
@@ -317,6 +437,7 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
   }
 
   InstallSensors();
+  InstallRotation();
 
   jclass cls = env->FindClass(main_class);
   jmethodID main = cls ? env->GetStaticMethodID(cls, "main", "([Ljava/lang/String;)V") : nullptr;
@@ -421,7 +542,8 @@ static void SetAppVisible(int visible) {
   label.textAlignment = NSTextAlignmentCenter;
   label.text = g_status;
   g_status_label = label;
-  UIViewController* vc = [UIViewController new];
+  AndroidViewController* vc = [AndroidViewController new];
+  g_android_controller = vc;
   UIView* root = [UIView new];
   root.backgroundColor = UIColor.blackColor;  // what shows through translucent windows
   label.frame = root.bounds;
@@ -458,6 +580,7 @@ static void SetAppVisible(int visible) {
     self.window.rootViewController = AndropkgLauncherController(^(NSString* apk) {
       g_chosen_apk = apk;
       window.rootViewController = vc;
+      [vc setNeedsUpdateOfSupportedInterfaceOrientations];
       AndropkgAddHomeButton(window);  // over everything the app shows
       StartVM();
     });
@@ -490,6 +613,21 @@ static void SetAppVisible(int visible) {
 }
 @end
 
+// An upright screen's safe area: status bar with the notch or Dynamic Island, home indicator.
+static UIEdgeInsets SafeArea(CGSize screen) {
+  if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) return UIEdgeInsetsMake(24, 0, 20, 0);
+  if (screen.height < screen.width * 2) return UIEdgeInsetsMake(20, 0, 0, 0);  // with a home button
+  CGFloat top = 59;
+  switch (static_cast<int>(screen.height)) {
+    case 812: top = 50; break;
+    case 844: case 926: top = 47; break;
+    case 896: top = 48; break;
+    case 874: case 956: top = 62; break;
+    case 912: top = 68; break;
+  }
+  return UIEdgeInsetsMake(top, 0, 34, 0);
+}
+
 @interface AppDelegate : UIResponder <UIApplicationDelegate, UNUserNotificationCenterDelegate>
 @end
 @implementation AppDelegate
@@ -519,16 +657,18 @@ static void SetAppVisible(int visible) {
   if (const char* env = getenv("ANDROPKG_RENDER_SCALE")) {
     if (atof(env) >= 1.0) scale = MIN(atof(env), screen.nativeScale);
   }
-  g_screen_w = static_cast<int>(lround(screen.bounds.size.width * scale));
-  g_screen_h = static_cast<int>(lround(screen.bounds.size.height * scale));
+  // (fixedCoordinateSpace: held upright, however the device is held now)
+  CGSize upright = screen.fixedCoordinateSpace.bounds.size;
+  g_screen_w = static_cast<int>(lround(upright.width * scale));
+  g_screen_h = static_cast<int>(lround(upright.height * scale));
   g_screen_dpi = static_cast<int>(160 * scale);  // Android dp == iOS point
-  // Safe area isn't known before a window exists; the key window of a fresh launch has it
-  // after the first layout. iPhones with a Dynamic Island: 59 pt top, 34 pt bottom.
-  UIWindow* probe = [[UIWindow alloc] initWithFrame:screen.bounds];
-  UIEdgeInsets safe = probe.safeAreaInsets;
-  if (safe.top == 0) safe = UIEdgeInsetsMake(59, 0, 34, 0);
+  // The safe area isn't known before a window exists, which is after ART starts: by the screen's
+  // height, in points.
+  UIEdgeInsets safe = SafeArea(upright);
   g_inset_top = static_cast<int>(safe.top * scale);
   g_inset_bottom = static_cast<int>(safe.bottom * scale);
+  g_landscape_bottom = safe.bottom > 0 ? static_cast<int>(21 * scale) : 0;
+  g_cutout = safe.top > 24 ? g_inset_top : 0;
   if (getenv("ANDROPKG_LOG_MEMORY")) {  // the app's footprint (what jetsam counts) every 2 s
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));

@@ -48,7 +48,9 @@ void andropkg_surface_post_pixel_buffer(int64_t surface, void* pixel_buffer, int
 // A camera frame (32BGRA) for a stream of stream_w x stream_h: the centre of the frame with the
 // stream's aspect ratio. On a window or SurfaceTexture it is turned `rotation` degrees clockwise,
 // then mirrored, as the camera service's buffer transform does; an ImageReader gets it as the
-// sensor sees it.
+// sensor sees it. With ANDROPKG_FRAME_DEVICE_UPRIGHT in `rotation`, that is right for the device
+// held upright: a SurfaceView's layer takes the display's own rotation out of it.
+#define ANDROPKG_FRAME_DEVICE_UPRIGHT 0x10000
 void andropkg_surface_post_camera_frame(int64_t surface, void* pixel_buffer, int stream_w, int stream_h, int rotation,
                                         bool mirror, int64_t timestamp_ns);
 void andropkg_surface_post_blob(int64_t surface, const void* data, size_t size, int64_t timestamp_ns);

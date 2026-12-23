@@ -66,7 +66,7 @@ the memory of a native app.
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
 
-A corpus of 22 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
+A corpus of 23 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
 media, video, camera, recording, system intents, NDK, GLES, WebView and GPU memory. It runs on every change.
 
 ## How it works
@@ -228,7 +228,7 @@ The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In s
 - 🔜 **Next:**
   - AOT compilation (dex2oat output signed like `.so` files) and a boot image for instant start;
   - wider app compatibility from a corpus of popular APKs;
-  - landscape, notifications on iOS, Bluetooth.
+  - richer notifications, links into converted apps, Bluetooth.
 
 ## Limitations
 

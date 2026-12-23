@@ -72,6 +72,13 @@ sk_sp<SkSurface> MakeSurface(int width, int height) {
 
 bool PresentsToLayer() { return S().layer != nil; }
 
+// The layer's drawables have the display's size in pixels, scaled to the screen.
+static void SizeLayer(int width, int height) {
+  CGSize size = CGSizeMake(width, height);
+  CAMetalLayer* layer = S().layer;
+  if (!CGSizeEqualToSize(layer.drawableSize, size)) layer.drawableSize = size;
+}
+
 SkCanvas* BeginFrame(int width, int height, bool readback) {
   @autoreleasepool {
   State& s = S();
@@ -80,8 +87,7 @@ SkCanvas* BeginFrame(int width, int height, bool readback) {
   // A frame to keep is composed offscreen: drawables can't be read back (iOS); EndFrame then
   // copies it to the layer.
   if (s.layer != nil && !readback) {
-    CGSize size = CGSizeMake(width, height);
-    if (!CGSizeEqualToSize(s.layer.drawableSize, size)) s.layer.drawableSize = size;
+    SizeLayer(width, height);
     s.frame = SkSurface::MakeFromCAMetalLayer(s.context.get(), (__bridge GrMTLHandle)s.layer,
                                               kTopLeft_GrSurfaceOrigin, 1, kBGRA_8888_SkColorType,
                                               SkColorSpace::MakeSRGB(), nullptr, &s.drawable);
@@ -108,6 +114,7 @@ void EndFrame(uint32_t* readback) {
     s.frame->readPixels(info, readback, static_cast<size_t>(s.frame->width()) * 4, 0, 0);
     if (s.layer != nil && s.frame == s.offscreen) {  // now show it
       sk_sp<SkImage> image = s.offscreen->makeImageSnapshot();
+      SizeLayer(image->width(), image->height());
       s.frame = SkSurface::MakeFromCAMetalLayer(s.context.get(), (__bridge GrMTLHandle)s.layer,
                                                 kTopLeft_GrSurfaceOrigin, 1, kBGRA_8888_SkColorType,
                                                 SkColorSpace::MakeSRGB(), nullptr, &s.drawable);

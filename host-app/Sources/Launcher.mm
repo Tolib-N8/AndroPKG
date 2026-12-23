@@ -457,6 +457,8 @@ void AndropkgSuspendAndExit(void) {
 
 NSString* const AndropkgOpenNextKey = @"andropkg.openNext";
 
+NSString* const AndropkgScreenTurned = @"andropkg.screenTurned";
+
 void AndropkgAddHomeButton(UIView* root) {
   AndropkgHomeButton* b = [AndropkgHomeButton new];
   __weak AndropkgHomeButton* weak = b;
@@ -466,6 +468,8 @@ void AndropkgAddHomeButton(UIView* root) {
   };
   [root addSubview:b];
   dispatch_async(dispatch_get_main_queue(), ^{ [b layoutInSuperview]; });
+  [NSNotificationCenter.defaultCenter addObserverForName:AndropkgScreenTurned object:nil queue:nil
+                                              usingBlock:^(NSNotification*) { [weak layoutInSuperview]; }];
   b.autoresizingMask = UIViewAutoresizingNone;
 }
 

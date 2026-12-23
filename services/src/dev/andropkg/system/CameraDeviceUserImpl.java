@@ -479,7 +479,8 @@ final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.
         addResults(result, state, timestampNs, exposureNs, iso, info);
         for (Target t : r.targets) {
             if (t.stream.format == CameraServiceImpl.FORMAT_BLOB) takePicture(r, t, frame, timestampNs);
-            else hal.post(t.surface, t.stream.width, t.stream.height, info.orientation, info.front, timestampNs);
+            else hal.post(t.surface, t.stream.width, t.stream.height,
+                    info.orientation | CameraHal.DEVICE_UPRIGHT, info.front, timestampNs);
         }
         callback("onResultReceived", result.object, extras(r.requestId, r.index, frame, -1),
                 java.lang.reflect.Array.newInstance(

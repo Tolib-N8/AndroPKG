@@ -82,7 +82,25 @@ void InjectEnter();
 void SetImeListener(void (*listener)(int visible));
 void InjectKey(int action, int keycode);
 void SetHostVisible(bool visible);
+void SetDeviceRotation(int rotation);
+void HostTurned();
 }  // namespace
+
+// The display's rotation (Surface.ROTATION_*): the runtime decides, the host turns its screen.
+static std::atomic<void (*)(int rotation, int width, int height)> gTurnListener{nullptr};
+
+/// `listener(rotation, width, height)` when the display is to be shown another way up (its size
+/// in pixels, turned): called on any thread. The next frame, drawn for that size, waits until
+/// the host's screen has turned: andropkg_display_turned().
+extern "C" __attribute__((visibility("default"))) void andropkg_set_turn_listener(void (*listener)(int, int, int)) {
+  gTurnListener = listener;
+}
+extern "C" __attribute__((visibility("default"))) void andropkg_display_turned() { HostTurned(); }
+
+/// The device is held another way: 0 upright, 1 its top to the left, 2 upside down, 3 to the right.
+extern "C" __attribute__((visibility("default"))) void andropkg_device_turned(int rotation) {
+  SetDeviceRotation(rotation);
+}
 
 /// The host app moved to the background (0) or foreground (1).
 extern "C" __attribute__((visibility("default"))) void andropkg_app_visibility(int visible) {
@@ -186,6 +204,7 @@ struct WindowSurface {
     SkRect src = SkRect::MakeEmpty();  // empty: all of it
     int rotation = 0;
     bool mirror = false;
+    bool device = false;  // upright as the device is held: in a layer, the display's rotation is taken out
   } placement;
   void Drawn() {  // a frame drawn by the app, all of it shown (locked)
     placement = {};
@@ -627,7 +646,8 @@ extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_cam
     s->gpuFrame = std::move(image);
     s->SetVideoBuffer(pb);
     s->timestampNs = timestamp_ns;
-    s->placement = {SkRect::MakeXYWH((w - sw) / 2, (h - sh) / 2, sw, sh), rotation, mirror};
+    s->placement = {SkRect::MakeXYWH((w - sw) / 2, (h - sh) / 2, sw, sh), rotation & 0xffff, mirror,
+                    (rotation & ANDROPKG_FRAME_DEVICE_UPRIGHT) != 0};
     // The layer scales the surface's own size to its place on screen.
     s->drawnW = s->width > 0 ? s->width : stream_w;
     s->drawnH = s->height > 0 ? s->height : stream_h;
@@ -961,7 +981,7 @@ struct {
 
 // Host input for the focused window, delivered on its Looper: a touch, or keyboard text.
 struct TouchEvent {
-  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility } kind = kTouch;
+  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned } kind = kTouch;
   int keycode = 0;
   int action = 0;
   float x = 0, y = 0;    // display coordinates
@@ -992,7 +1012,7 @@ void ime_setKeyboardVisible(JNIEnv*, jclass, jboolean visible) {
 // dev.andropkg.system.HostApp: the host app's foreground/background state.
 struct {
   jclass clazz;
-  jmethodID setVisible;
+  jmethodID setVisible, deviceTurned;
 } gHostApp;
 
 jclass LoadServicesClass(JNIEnv* env, const char* name) {
@@ -1014,6 +1034,7 @@ bool InitHostApp(JNIEnv* env) {
   jclass c = LoadServicesClass(env, "dev.andropkg.system.HostApp");
   if (c == nullptr) return false;
   gHostApp.setVisible = env->GetStaticMethodID(c, "setVisible", "(Z)V");
+  gHostApp.deviceTurned = env->GetStaticMethodID(c, "deviceTurned", "()V");
   gHostApp.clazz = static_cast<jclass>(env->NewGlobalRef(c));
   return true;
 }
@@ -1068,6 +1089,11 @@ class InputReceiver : public android::MessageHandler {
           env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.setVisible, static_cast<jboolean>(e.action != 0));
         }
         queue_->raiseAndClearException(env, "HostApp.setVisible");
+        continue;
+      }
+      if (e.kind == TouchEvent::kTurned) {
+        if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.deviceTurned);
+        queue_->raiseAndClearException(env, "HostApp.deviceTurned");
         continue;
       }
       if (e.kind == TouchEvent::kFocus) {  // what InputDispatcher sends a newly focused window
@@ -1242,14 +1268,25 @@ struct HostWindow {
   float dim = 0;
   bool visible = false;
   bool placed = false;  // nativeSetWindow called at least once
+  int turn = 0;         // gTurn when it was last placed
 };
 
 std::map<int, HostWindow> gWindows;            // by window id (InputChannel.mPtr)
 std::vector<InputReceiver*> gOrphanReceivers;  // windows not added through WindowManagerImpl
 InputReceiver* gFocused = nullptr;
 int gTouchTarget = -1;  // the window that owns the current gesture
-int gDisplayW = 0, gDisplayH = 0;
 std::vector<uint32_t> gScreen;
+
+// The display: as the windows are laid out for it, and as it is shown. When it is turned, the
+// last picture stays until every window shown has been drawn for the new size (gTurning), and
+// then until the host's screen has turned (gHostTurning).
+struct DisplaySize {
+  int w = 0, h = 0, rotation = 0;
+} gDisplay, gShown;
+int gTurn = 0;
+bool gTurning = false, gHostTurning = false;
+std::atomic<int> gDeviceRotation{0};
+std::vector<TouchEvent> gHostEvents;  // about the host, for the next window there is (none now)
 
 std::vector<HostWindow*> VisibleTopDownLocked() {
   std::vector<HostWindow*> v;
@@ -1355,11 +1392,56 @@ void DrawChildLocked(SkCanvas* canvas, const ChildLayer& c, int ox, int oy) {
   if (c.cropped) canvas->clipRect(c.clip);
   SkPaint paint;
   paint.setAlphaf(c.alpha);
-  DrawPlaced(canvas, image, s->placement, SkRect::MakeXYWH(c.x, c.y, w, h), &paint);
+  WindowSurface::Placement p = s->placement;
+  if (p.device) p.rotation = (p.rotation + (p.mirror ? 90 : 270) * gShown.rotation) % 360;
+  DrawPlaced(canvas, image, p, SkRect::MakeXYWH(c.x, c.y, w, h), &paint);
   canvas->restore();
 }
 
+void ComposeLocked();
+
+void ShowTurnedLocked() {
+  gTurning = false;
+  gShown = gDisplay;
+  auto listener = gTurnListener.load();
+  if (listener == nullptr) return ComposeLocked();
+  gHostTurning = true;
+  listener(gShown.rotation, gShown.w, gShown.h);
+  std::thread([turn = gTurn] {  // a host that does not turn must not stop the picture
+    usleep(700 * 1000);
+    std::lock_guard<std::mutex> g(gWmLock);
+    if (!gHostTurning || turn != gTurn) return;
+    gHostTurning = false;
+    ComposeLocked();
+  }).detach();
+}
+
+bool DrawnForTurnLocked() {
+  bool any = false;
+  for (HostWindow* w : VisibleTopDownLocked()) {
+    WindowSurface* s = w->layer ? w->layer->surface : nullptr;
+    if (s == nullptr || w->turn != gTurn) return false;
+    std::lock_guard<std::mutex> g(s->lock);
+    if (s->frames == 0 || s->drawnW != s->width || s->drawnH != s->height) return false;
+    any = true;
+  }
+  return any;
+}
+
+void HostTurned() {
+  std::lock_guard<std::mutex> g(gWmLock);
+  if (!gHostTurning) return;
+  gHostTurning = false;
+  ComposeLocked();
+}
+
 void ComposeLocked() {
+  if (gTurning) {
+    if (DrawnForTurnLocked()) ShowTurnedLocked();
+    return;
+  }
+  if (gHostTurning) return;
+  const int gDisplayW = gShown.w, gDisplayH = gShown.h;
   std::vector<HostWindow*> drawn;
   for (HostWindow* w : VisibleTopDownLocked()) {
     if (w->layer && w->layer->surface && w->layer->surface->frames > 0) drawn.push_back(w);
@@ -1494,7 +1576,7 @@ void PostFrame(WindowSurface* s) {
 
 // WindowManagerImpl.nativeSetWindow(...): a window's frame, surface, z-order and flags.
 void wm_setWindow(JNIEnv*, jclass, jint id, jlong sc, jint fx, jint fy, jint fw, jint fh, jint sx, jint sy,
-                  jint sw, jint sh, jint z, jint flags, jfloat dim, jboolean visible, jint dw, jint dh) {
+                  jint sw, jint sh, jint z, jint flags, jfloat dim, jboolean visible) {
   std::lock_guard<std::mutex> g(gWmLock);
   HostWindow& w = gWindows[id];
   w.id = id;
@@ -1514,11 +1596,35 @@ void wm_setWindow(JNIEnv*, jclass, jint id, jlong sc, jint fx, jint fy, jint fw,
   w.dim = (flags & kFlagDimBehind) ? dim : 0;
   w.visible = visible;
   w.placed = true;
-  gDisplayW = dw;
-  gDisplayH = dh;
+  w.turn = gTurn;
   UpdateFocusLocked();
   if (wasShown || visible) ComposeLocked();
 }
+
+// WindowManagerImpl.nativeSetDisplay: the display has this size and rotation now.
+void wm_setDisplay(JNIEnv*, jclass, jint w, jint h, jint rotation) {
+  std::lock_guard<std::mutex> g(gWmLock);
+  bool first = gShown.w == 0, flipped = gShown.w == w && gShown.h == h;
+  gDisplay = {w, h, rotation};
+  gTurn++;
+  if (first && rotation == 0) {
+    gShown = gDisplay;
+  } else if (first || (flipped && !gTurning)) {  // nothing has another size
+    ShowTurnedLocked();
+  } else {
+    gTurning = true;
+  }
+}
+
+// nativeDisplayDrawn: long enough waited for the windows.
+void wm_displayDrawn(JNIEnv*, jclass) {
+  std::lock_guard<std::mutex> g(gWmLock);
+  if (!gTurning) return;
+  ALOGW("andropkg: a window was not drawn for the turned display");
+  ShowTurnedLocked();
+}
+
+jint wm_deviceRotation(JNIEnv*, jclass) { return gDeviceRotation.load(); }
 
 void wm_removeWindow(JNIEnv*, jclass, jint id) {
   std::lock_guard<std::mutex> g(gWmLock);
@@ -1543,10 +1649,13 @@ void EnsureWmNatives(JNIEnv* env) {
   jclass c = LoadServicesClass(env, "dev.andropkg.system.WindowManagerImpl");
   if (c == nullptr) return;  // not running under andropkg's services
   static const JNINativeMethod kMethods[] = {
-      {"nativeSetWindow", "(IJIIIIIIIIIIFZII)V", reinterpret_cast<void*>(wm_setWindow)},
+      {"nativeSetWindow", "(IJIIIIIIIIIIFZ)V", reinterpret_cast<void*>(wm_setWindow)},
       {"nativeRemoveWindow", "(I)V", reinterpret_cast<void*>(wm_removeWindow)},
+      {"nativeSetDisplay", "(III)V", reinterpret_cast<void*>(wm_setDisplay)},
+      {"nativeDisplayDrawn", "()V", reinterpret_cast<void*>(wm_displayDrawn)},
+      {"nativeDeviceRotation", "()I", reinterpret_cast<void*>(wm_deviceRotation)},
   };
-  if (env->RegisterNatives(c, kMethods, 2) == JNI_OK) {
+  if (env->RegisterNatives(c, kMethods, sizeof kMethods / sizeof *kMethods) == JNI_OK) {
     gWmNativesRegistered = true;
   } else {
     env->ExceptionClear();
@@ -1575,6 +1684,8 @@ jlong ier_init(JNIEnv* env, jclass, jobject receiverWeak, jobject inputChannel, 
   } else {
     gOrphanReceivers.push_back(r);
   }
+  for (const TouchEvent& e : gHostEvents) r->Post(e);
+  gHostEvents.clear();
   UpdateFocusLocked();
   return reinterpret_cast<jlong>(r);
 }
@@ -1702,16 +1813,32 @@ void InjectKey(int action, int keycode) {
   PostToFocused(e);
 }
 
-void SetHostVisible(bool visible) {
-  TouchEvent e;
-  e.kind = TouchEvent::kVisibility;
-  e.action = visible ? 1 : 0;
+// Something about the host, for the app's main thread.
+void PostHostEvent(const TouchEvent& e) {
   std::lock_guard<std::mutex> g(gWmLock);
   InputReceiver* r = gFocused;  // any window: all share the main Looper
   for (auto& [id, w] : gWindows) {
     if (!r && w.receiver) r = w.receiver;
   }
-  if (r) r->Post(e);
+  if (r) {
+    r->Post(e);
+  } else {
+    gHostEvents.push_back(e);  // (between two activities, or before the first)
+  }
+}
+
+void SetHostVisible(bool visible) {
+  TouchEvent e;
+  e.kind = TouchEvent::kVisibility;
+  e.action = visible ? 1 : 0;
+  PostHostEvent(e);
+}
+
+void SetDeviceRotation(int rotation) {
+  if (gDeviceRotation.exchange(rotation) == rotation) return;
+  TouchEvent e;
+  e.kind = TouchEvent::kTurned;
+  PostHostEvent(e);
 }
 
 void InjectText(const char* utf8) { InjectKeyboard(TouchEvent::kText, utf8); }
@@ -1728,7 +1855,7 @@ void SetImeListener(void (*listener)(int visible)) { gImeListener = listener; }
 //     wait MS | tap X,Y | swipe X1,Y1,X2,Y2 | type TEXT | del | enter | key CODE | back |
 //     accel X,Y,Z | shake (accelerometer samples) | mediacmd play|pause|toggle|next|previous|seek MS |
 //     pinch CX,CY,D0,D1 (two fingers from D0 to D1 pixels apart) |
-//     bg | fg |
+//     bg | fg | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
 //     shot PATH (the screen as shown now, as PNG) | log TEXT
 
 void Tap(float x, float y) {
@@ -1819,6 +1946,8 @@ void RunTestScript(std::string script) {
       andropkg_media_command(c.c_str(), sp2 == std::string::npos ? 0 : atoll(arg.c_str() + sp2 + 1));
     } else if (op == "shake") {
       PushAccel(0, 0, 9.81f, 800, true);
+    } else if (op == "turn") {  // the device is held another way: 0, 90, 180 or 270 degrees
+      SetDeviceRotation(atoi(arg.c_str()) / 90);
     } else if (op == "bg" || op == "fg") {
       SetHostVisible(op == "fg");
     } else if (op == "shot") {

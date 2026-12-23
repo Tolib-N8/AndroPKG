@@ -256,6 +256,31 @@ for l in device0 device device2 device3; do
   grep -qF "[device] WRONG" "$log/$l.log" && fail "device: $(grep -F "[device] WRONG" "$log/$l.log" | head -1)" $l
 done
 echo "ok   device checks"
+# The display turned: by the device, by what activities ask for; created again or told, with state,
+# results, a SurfaceView, the whole screen and a dialog; then with an iPhone's cutout.
+ANDROPKG_TEST_SCRIPT="wait 800; turn 90; wait 1200; pixel 50,1030; pixel 2350,1030; tap 2300,1000; wait 1200; pixel 1200,600; turn 270; wait 700; turn 0; wait 1000; pixel 540,1200; tap 100,1200; wait 1200; pixel 50,50; pixel 1200,600; tap 100,500; wait 1200; tap 1800,620; wait 800; tap 100,500; wait 1500; tap 500,1200; wait 1200; tap 1200,500; wait 1200; turn 90; wait 1200; tap 1200,500; wait 1200; turn 0; wait 600; turn 90; wait 600; tap 500,1200; wait 1200; tap 1200,500" \
+  run rotation "\[rotation\] main destroyed for good" $(apk rotation)
+for want in "main created 0 portrait upright rotation=0 real=1080x2400 size=1080x2400 window=1080x2400 metrics=1080 dp=411x890 sw=411 app=portrait" \
+    "main created 1 landscape sideways rotation=1 real=2400x1080 size=2400x1080 window=2400x1080 metrics=2400 dp=914x387 sw=411 app=landscape" \
+    "main drawn 2400x1017 at 0,63" "display changed: rotation 1" "display changed: rotation 3" "display changed: rotation 0" \
+    "pixel 50,1030 = 0000ff" "pixel 2350,1030 = ffff00" "main touched 2300,937" "surface 1800x417" "pixel 1200,600 = ff00ff" \
+    "player told portrait upright rotation=0" "surface 480x1737" "pixel 540,1200 = 00ffff" "player asks for 0" \
+    "player told landscape sideways rotation=1" "system bars: status hidden, navigation hidden" \
+    "player drawn 2400x1080 at 0,0 bars=0,0,0,0 status=false" "pixel 50,50 = ff0000" "dialog answered" \
+    "main created 2 portrait" "main result 1 played" "landscape created landscape" "main result 2 sideways" \
+    "main created 3 landscape" "portrait created portrait" "main result 3 upright"; do
+  grep -qF -- "$want" "$log/rotation.log" || fail "rotation: $want" rotation
+done
+grep -qE "created AGAIN|main created 4|was not drawn" "$log/rotation.log" && fail "rotation: created or waited for too often" rotation
+ANDROPKG_TEST_SCRIPT="wait 800; turn 90; wait 1200; tap 1200,500; wait 1000; tap 800,500; wait 1000; tap 800,500; wait 1200; tap 1810,560; wait 700; tap 800,500; wait 1200; tap 800,500; wait 1200; exit" \
+  run rotation-cutout "test: script done" -Dandropkg.display.insetTop=155 -Dandropkg.display.insetBottom=89 -Dandropkg.display.cutout=155 \
+    -Dandropkg.display.landscapeInsetTop=0 -Dandropkg.display.landscapeInsetBottom=55 $(apk rotation)
+for want in "size=1080x2156 window=1080x2400 metrics=1080 dp=411x821" "main drawn 1080x2156 at 0,155 bars=0,155,0,89 status=true cutout=0,155,0,0" \
+    "size=2245x1025 window=2400x1080 metrics=2245 dp=855x390" "main drawn 2245x1025 at 155,0 bars=0,0,0,55 status=false cutout=none" \
+    "landscape drawn 2400x1080 at 0,0 bars=0,0,0,55 status=false cutout=155,0,0,0"; do
+  grep -qF -- "$want" "$log/rotation-cutout.log" || fail "rotation: $want" rotation-cutout
+done
+echo "ok   rotation checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.
