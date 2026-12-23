@@ -68,8 +68,8 @@ the memory of a native app.
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
 
-A corpus of 28 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
-media, video, camera, recording, system intents, notifications, settings, the network, downloads, NDK, GLES, WebView and GPU memory. It runs on every change.
+A corpus of 29 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
+media, video, camera, recording, system intents, notifications, settings, the network, downloads, service discovery, NDK, GLES, WebView and GPU memory. It runs on every change.
 
 ## How it works
 

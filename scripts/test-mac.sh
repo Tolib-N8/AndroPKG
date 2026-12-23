@@ -22,7 +22,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   # POSIX sh: "VAR=x run ..." assignments outlive the function call; reset them per test.
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
-        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD \
+        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD \
         ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_LINK
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
@@ -407,6 +407,15 @@ for want in "shown: kind=text corrects=1 caps=sentences action=next label=Next" 
 done
 [ "$(grep -c "\[keyboard\] back$" "$log/keyboard.log")" = 1 ] || fail "keyboard: back went to the app" keyboard
 echo "ok   keyboard checks"
+# NsdManager on Bonjour, within this Mac only: a service announced, found, resolved, connected to,
+# followed, a second one of the same name, and both gone.
+ANDROPKG_TEST_NSD=local ANDROPKG_TEST_SCRIPT="wait 6000; exit" run nearby "\[nearby\] done" $(apk nearby)
+for want in "resolver resolved .* attributes={empty=, path=/a b, raw=..ф} host=true network=true" "connected: hello from the service" \
+    "second announced Тест 1 – кухня \(2\)" "follower lost" "bad start failed http error=6" "patient stopped" "\[nearby\] quiet"; do
+  grep -qE -- "$want" "$log/nearby.log" || fail "nearby: $want" nearby
+done
+grep -qE "\[nearby\] (WRONG|FAILED)" "$log/nearby.log" && fail "nearby: see WRONG/FAILED" nearby
+echo "ok   nearby checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.

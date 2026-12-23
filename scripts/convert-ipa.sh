@@ -94,6 +94,13 @@ if [ -n "$schemes" ]; then
   done
   log "links: $(echo $schemes)"
 fi
+# Services in the local network that its code names: iOS looks only for those in Info.plist.
+i=$(/usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$plist" | grep -c '\._')
+for s in $(find "$dst" -name '*.apk' -exec unzip -p {} '*.dex' '*.so' \; 2>/dev/null | LC_ALL=C grep -aoE '_[a-zA-Z0-9][a-zA-Z0-9-]{0,20}\._(tcp|udp)' | sort -u); do
+  grep -qF ">$s<" "$plist" && continue
+  /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:$i string $s" "$plist"; i=$((i + 1))
+  log "local network: $s"
+done
 
 # 6. Build and sign.
 log "building"

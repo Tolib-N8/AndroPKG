@@ -166,7 +166,12 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   `onConfigurationChanged`, and iOS's screen turns once the app has drawn itself for it. The
   Dynamic Island is Android's display cutout; iOS's status bar and home indicator follow the
   app's system bars (immersive mode, light or dark icons).
-- ⏳ `NsdManager` / service discovery, and Bluetooth basics.
+- ✅ `NsdManager` on Bonjour: printers, speakers and other devices in the local network found,
+  resolved and followed, the app's own services announced. iOS asks the user first, and looks only
+  for the kinds of services in Info.plist: common ones, and for a converted app those its code
+  names. (Apps with an mDNS stack of their own need multicast sockets, which iOS keeps for apps
+  with an entitlement.)
+- ⏳ Bluetooth basics.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
 ## ⏳ M6: Performance, phase 2
