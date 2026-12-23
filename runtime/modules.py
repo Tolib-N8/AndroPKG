@@ -230,6 +230,7 @@ TARGETS = [
          andropkg_srcs=[f"{ANDROPKG}/runtime/android_runtime/android_runtime_onload.cc",
                         f"{ANDROPKG}/runtime/android_runtime/binder_stubs.cc",
                         f"{ANDROPKG}/runtime/android_runtime/sensor_jni.cc",
+                        f"{ANDROPKG}/runtime/android_runtime/camera_metadata.cc",
                         f"{ANDROPKG}/runtime/android_runtime/ndk_android.cc",
                         f"{ANDROPKG}/runtime/android_runtime/native_activity.cc",
                         f"{ANDROPKG}/runtime/android_runtime/system_properties.cc",

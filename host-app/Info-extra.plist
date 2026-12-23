@@ -7,6 +7,11 @@
 	     the Files app. (Xcode does not generate this key from INFOPLIST_KEY_UIFileSharingEnabled.) -->
 	<key>UIFileSharingEnabled</key>
 	<true/>
+	<!-- Asked when an Android app asks for its CAMERA permission, or opens the camera. -->
+	<key>NSCameraUsageDescription</key>
+	<string>The Android app wants to take pictures.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The Android app wants to record video with sound.</string>
 	<!-- Android music apps keep playing from a service while the app is in the background. -->
 	<key>UIBackgroundModes</key>
 	<array>

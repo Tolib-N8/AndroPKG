@@ -1,0 +1,54 @@
+// andropkg: surfaces as seen from outside the window system (window_jni.cc): frames in from
+// video decoders and the camera, frames out to an ImageReader.
+//
+// A surface is the native object behind android.view.Surface. Surfaces are never freed (a
+// producer may outlive the window or reader that showed it), so an id stays valid.
+#pragma once
+
+#include <jni.h>
+#include <stdint.h>
+
+extern "C" {
+
+struct andropkg_surface_info {
+  int width, height;  // the size its producer should draw at
+  int format;         // HAL pixel format: RGBA_8888 (1), YCBCR_420_888 (0x23), BLOB (0x21), ...
+  int dataspace;
+  uint64_t usage;     // HardwareBuffer.USAGE_*: what the consumer does with the frames
+  bool consumer;      // an ImageReader's
+};
+
+// A frame for a consumer: exactly one of the three is set. Valid during the call only.
+struct andropkg_surface_frame {
+  void* pixel_buffer;    // CVPixelBufferRef, 32BGRA
+  const uint32_t* rgba;  // drawn on the CPU: width * height RGBA8888 pixels
+  const void* blob;      // a JPEG
+  size_t blob_size;
+  int width, height;
+  int64_t timestamp_ns;
+};
+typedef void (*andropkg_surface_consumer_fn)(void* ctx, const andropkg_surface_frame* frame);
+
+// The id behind an android.view.Surface (0: null or released).
+int64_t andropkg_surface_of(JNIEnv* env, jobject surface);
+bool andropkg_surface_get_info(int64_t surface, andropkg_surface_info* info);
+
+// A surface whose frames go to `fn` instead of a window, called without locks held (it may call
+// Java). A call may still be running when detach returns, so `ctx` must stay valid.
+int64_t andropkg_surface_create_consumer(int width, int height, int format, int dataspace, uint64_t usage,
+                                         andropkg_surface_consumer_fn fn, void* ctx);
+void andropkg_surface_detach_consumer(int64_t surface);
+// A new android.view.Surface for it.
+jobject andropkg_surface_to_java(JNIEnv* env, int64_t surface);
+
+// A decoded video frame (32BGRA CVPixelBufferRef): shown as it is.
+void andropkg_surface_post_pixel_buffer(int64_t surface, void* pixel_buffer);
+// A camera frame (32BGRA) for a stream of stream_w x stream_h: the centre of the frame with the
+// stream's aspect ratio. On a window or SurfaceTexture it is turned `rotation` degrees clockwise,
+// then mirrored, as the camera service's buffer transform does; an ImageReader gets it as the
+// sensor sees it.
+void andropkg_surface_post_camera_frame(int64_t surface, void* pixel_buffer, int stream_w, int stream_h, int rotation,
+                                        bool mirror, int64_t timestamp_ns);
+void andropkg_surface_post_blob(int64_t surface, const void* data, size_t size, int64_t timestamp_ns);
+
+}  // extern "C"

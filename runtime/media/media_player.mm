@@ -1081,6 +1081,7 @@ const JNINativeMethod kRetriever[] = {
 
 namespace andropkg_media {
 void RegisterCodecs(JNIEnv* env);  // media_codec.mm
+void RegisterImageReader(JNIEnv* env);  // image_reader.mm
 }
 
 extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM* vm, void*) {
@@ -1107,6 +1108,7 @@ extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM* vm, vo
   }
   andropkg_media::RegisterDeclared(env, "android/media/MediaPlayer", kMediaPlayer, sizeof kMediaPlayer / sizeof kMediaPlayer[0]);
   andropkg_media::RegisterCodecs(env);  // MediaCodec, MediaCodecList, MediaExtractor (media_codec.mm)
+  andropkg_media::RegisterImageReader(env);  // (image_reader.mm)
   if (jclass mr = env->FindClass("android/media/MediaMetadataRetriever")) {
     gRetrieverClass = static_cast<jclass>(env->NewGlobalRef(mr));
     env->DeleteLocalRef(mr);

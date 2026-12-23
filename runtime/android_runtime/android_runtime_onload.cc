@@ -65,6 +65,7 @@ extern int register_andropkg_framework_stubs(JNIEnv* env);
 extern int register_andropkg_parcel(JNIEnv* env);
 extern int register_andropkg_window(JNIEnv* env);
 extern int register_andropkg_sensors(JNIEnv* env);
+extern int register_andropkg_camera_metadata(JNIEnv* env);
 extern int register_andropkg_audio(JNIEnv* env);
 extern int register_android_view_InputQueue(JNIEnv* env);
 extern int register_andropkg_native_activity(JNIEnv* env);
@@ -151,6 +152,7 @@ static const RegJni kRegistrations[] = {
     {"android.graphics (hwui)", register_hwui_graphics},
     {"window system (andropkg)", register_andropkg_window},
     {"sensors (andropkg)", register_andropkg_sensors},
+    {"camera metadata (andropkg)", register_andropkg_camera_metadata},
     {"audio (andropkg)", register_andropkg_audio},
     {"InputQueue", register_android_view_InputQueue},
     {"NativeActivity (andropkg)", register_andropkg_native_activity},

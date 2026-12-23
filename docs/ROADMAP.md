@@ -108,7 +108,10 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ⏳ Hardware keyboards and mouse/trackpad pointers.
 - 🔄 Notifications delivered as iOS notifications, and playback controls on the lock screen
   and in Control Center (MediaSession → Now Playing).
-- ⏳ Camera (Camera2 on AVCaptureSession) and the photo picker.
+- ✅ Camera: Camera2 on AVCaptureSession (previews, YUV analysis, photos, focus, zoom, torch),
+  "take a photo" intents on the iOS camera screen, saving to the gallery, and the photo picker.
+- ⏳ The old `android.hardware.Camera` API, camera and video frames for OpenGL (`SurfaceTexture`),
+  and recording video (needs the encoders below).
 - ⏳ `NsdManager` / service discovery, and Bluetooth basics.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 

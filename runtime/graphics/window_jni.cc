@@ -29,6 +29,7 @@
 
 #include "android_os_MessageQueue.h"
 #include "gpu_metal.h"
+#include "surface_consumer.h"
 #include <CoreVideo/CoreVideo.h>
 #include "include/core/SkSurface.h"
 #include "include/core/SkBitmap.h"
@@ -176,9 +177,54 @@ struct WindowSurface {
     videoBuffer = pb;
   }
   ~WindowSurface() { SetVideoBuffer(nullptr); }
+  // How the last frame is placed (camera frames; others as they are): the part of the image
+  // shown, turned `rotation` degrees clockwise, then mirrored.
+  struct Placement {
+    SkRect src = SkRect::MakeEmpty();  // empty: all of it
+    int rotation = 0;
+    bool mirror = false;
+  } placement;
   // A SurfaceTexture's buffer: frames posted here notify it instead of a window.
   struct Texture* texture = nullptr;
+  // An ImageReader's surface (surface_consumer.h): frames go to `consumer`; no window shows them.
+  bool isConsumer = false;
+  int format = 1 /* RGBA_8888 */, dataspace = 0;
+  uint64_t usage = 0;
+  std::mutex consumerLock;
+  andropkg_surface_consumer_fn consumer = nullptr;
+  void* consumerCtx = nullptr;
+  void Consume(andropkg_surface_frame f) {
+    andropkg_surface_consumer_fn fn;
+    void* ctx;
+    {
+      std::lock_guard<std::mutex> g(consumerLock);
+      fn = consumer;
+      ctx = consumerCtx;
+    }
+    if (f.timestamp_ns == 0) f.timestamp_ns = systemTime(SYSTEM_TIME_MONOTONIC);
+    if (fn) fn(ctx, &f);
+  }
 };
+
+// Draws a surface's frame over `dst`, placed as its producer asked.
+void DrawPlaced(SkCanvas* canvas, const sk_sp<SkImage>& image, const WindowSurface::Placement& p, const SkRect& dst,
+                const SkPaint* paint) {
+  SkRect src = p.src.isEmpty() ? SkRect::MakeIWH(image->width(), image->height()) : p.src;
+  SkSamplingOptions sampling(SkFilterMode::kLinear);
+  if (p.rotation == 0 && !p.mirror) {
+    canvas->drawImageRect(image, src, dst, sampling, paint, SkCanvas::kFast_SrcRectConstraint);
+    return;
+  }
+  canvas->save();
+  canvas->translate(dst.centerX(), dst.centerY());
+  if (p.mirror) canvas->scale(-1, 1);
+  canvas->rotate(static_cast<float>(p.rotation));
+  float w = dst.width(), h = dst.height();
+  if (p.rotation % 180 != 0) std::swap(w, h);
+  canvas->drawImageRect(image, src, SkRect::MakeXYWH(-w / 2, -h / 2, w, h), sampling, paint,
+                        SkCanvas::kFast_SrcRectConstraint);
+  canvas->restore();
+}
 
 // android.graphics.SurfaceTexture: a consumer with its own buffer (WindowSurface, the producer
 // side a Surface(SurfaceTexture) draws into: lockCanvas, MediaCodec, the NDK). Each new frame
@@ -362,7 +408,7 @@ jlong s_lockCanvas(JNIEnv* env, jclass, jlong ptr, jobject canvasObj, jobject di
     jniThrowException(env, "java/lang/IllegalArgumentException", "surface has no size");
     return 0;
   }
-  if (andropkg_gpu::Enabled()) {
+  if (andropkg_gpu::Enabled() && !s->isConsumer) {  // (an ImageReader wants the pixels in memory)
     // Held until unlockCanvasAndPost (same thread).
     andropkg_gpu::Mutex().lock();
     s->lock.lock();
@@ -434,6 +480,7 @@ void s_unlockCanvasAndPost(JNIEnv* env, jclass, jlong ptr, jobject canvasObj) {
   if (s->gpu && andropkg_gpu::Enabled()) {
     android::andropkg_bind_skcanvas(env, canvasObj, nullptr);
     s->gpuFrame = s->gpu->Swap();
+    s->placement = {};
     s->frames++;
     s->lock.unlock();
     // Before composing: PostFrame takes the window manager's lock, then the GPU's.
@@ -443,6 +490,7 @@ void s_unlockCanvasAndPost(JNIEnv* env, jclass, jlong ptr, jobject canvasObj) {
   }
   android::graphics::Canvas canvas(env, canvasObj);
   canvas.setBuffer(nullptr, ADATASPACE_UNKNOWN);
+  s->placement = {};
   s->frames++;
   s->lock.unlock();
   PostFrame(s);
@@ -457,6 +505,10 @@ extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_pix
   auto pb = static_cast<CVPixelBufferRef>(pixel_buffer);
   if (s == nullptr || pb == nullptr) return;
   int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
+  if (s->isConsumer) {
+    s->Consume({pb, nullptr, nullptr, 0, w, h, 0});
+    return;
+  }
   sk_sp<SkImage> image = andropkg_gpu::Enabled() ? andropkg_gpu::ImageFromPixelBuffer(pb) : nullptr;
   {
     std::lock_guard<std::mutex> g(s->lock);
@@ -478,11 +530,84 @@ extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_pix
       CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
       s->gpuFrame.reset();
     }
+    s->placement = {};
     s->drawnW = w;
     s->drawnH = h;
     s->frames++;
   }
   PostFrame(s);
+}
+
+// ---- camera frames and ImageReader (surface_consumer.h) -------------------------------------
+sk_sp<SkImage> RasterCopyOf(CVPixelBufferRef pb);
+
+extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_camera_frame(
+    int64_t surface, void* pixel_buffer, int stream_w, int stream_h, int rotation, bool mirror, int64_t timestamp_ns) {
+  auto* s = reinterpret_cast<WindowSurface*>(surface);
+  auto pb = static_cast<CVPixelBufferRef>(pixel_buffer);
+  if (s == nullptr || pb == nullptr || stream_w <= 0 || stream_h <= 0) return;
+  float w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb);
+  if (s->isConsumer) {
+    s->Consume({pb, nullptr, nullptr, 0, (int)w, (int)h, timestamp_ns});
+    return;
+  }
+  float sw = std::min(w, h * stream_w / stream_h), sh = std::min(h, w * stream_h / stream_w);
+  sk_sp<SkImage> image = andropkg_gpu::Enabled() ? andropkg_gpu::ImageFromPixelBuffer(pb) : nullptr;
+  bool onGpu = image != nullptr;
+  if (!image) image = RasterCopyOf(pb);
+  if (!image) return;
+  {
+    std::lock_guard<std::mutex> g(s->lock);
+    s->gpuFrame = image;
+    s->videoImage = onGpu ? image : nullptr;
+    s->SetVideoBuffer(onGpu ? pb : nullptr);
+    s->placement = {SkRect::MakeXYWH((w - sw) / 2, (h - sh) / 2, sw, sh), rotation, mirror};
+    // The layer scales the surface's own size to its place on screen.
+    s->drawnW = s->width > 0 ? s->width : stream_w;
+    s->drawnH = s->height > 0 ? s->height : stream_h;
+    s->frames++;
+  }
+  PostFrame(s);
+}
+
+extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_blob(int64_t surface, const void* data,
+                                                                                size_t size, int64_t timestamp_ns) {
+  auto* s = reinterpret_cast<WindowSurface*>(surface);
+  if (s && s->isConsumer) s->Consume({nullptr, nullptr, data, size, s->width, s->height, timestamp_ns});
+}
+
+extern "C" __attribute__((visibility("default"))) int64_t andropkg_surface_create_consumer(
+    int width, int height, int format, int dataspace, uint64_t usage, andropkg_surface_consumer_fn fn, void* ctx) {
+  auto* s = new WindowSurface;
+  s->isConsumer = true;
+  s->width = width;
+  s->height = height;
+  s->format = format;
+  s->dataspace = dataspace;
+  s->usage = usage;
+  s->consumer = fn;
+  s->consumerCtx = ctx;
+  return reinterpret_cast<int64_t>(s);
+}
+
+extern "C" __attribute__((visibility("default"))) void andropkg_surface_detach_consumer(int64_t surface) {
+  auto* s = reinterpret_cast<WindowSurface*>(surface);
+  if (s == nullptr) return;
+  std::lock_guard<std::mutex> g(s->consumerLock);
+  s->consumer = nullptr;
+  s->consumerCtx = nullptr;
+}
+
+extern "C" __attribute__((visibility("default"))) bool andropkg_surface_get_info(int64_t surface,
+                                                                               andropkg_surface_info* info) {
+  auto* s = reinterpret_cast<WindowSurface*>(surface);
+  if (s == nullptr) return false;
+  // What a window's or a SurfaceTexture's consumer asks for: the compositor, or the GPU.
+  constexpr uint64_t kGpuSampled = 1 << 8, kComposer = 1 << 11;
+  std::lock_guard<std::mutex> g(s->lock);
+  *info = {s->width, s->height, s->format, s->dataspace,
+           s->isConsumer ? s->usage : s->texture ? kGpuSampled : kGpuSampled | kComposer, s->isConsumer};
+  return true;
 }
 
 // ---- NDK ANativeWindow (libandroid / libnativewindow) -------------------------------------
@@ -513,6 +638,12 @@ NDK_EXPORT ANativeWindow* ANativeWindow_fromSurface(JNIEnv* env, jobject surface
 }
 NDK_EXPORT jobject ANativeWindow_toSurface(JNIEnv* env, ANativeWindow* w) {
   return env->NewObject(gJni.surfaceClass, gJni.surfaceCtor, reinterpret_cast<jlong>(w));
+}
+NDK_EXPORT int64_t andropkg_surface_of(JNIEnv* env, jobject surface) {
+  return reinterpret_cast<int64_t>(ANativeWindow_fromSurface(env, surface));
+}
+NDK_EXPORT jobject andropkg_surface_to_java(JNIEnv* env, int64_t surface) {
+  return ANativeWindow_toSurface(env, reinterpret_cast<ANativeWindow*>(surface));
 }
 NDK_EXPORT void ANativeWindow_acquire(ANativeWindow*) {}  // lives as long as its window
 NDK_EXPORT void ANativeWindow_release(ANativeWindow*) {}
@@ -606,6 +737,7 @@ NDK_EXPORT int32_t ANativeWindow_unlockAndPost(ANativeWindow* w) {
     }
   }
   s->gpuFrame.reset();  // drawn on the CPU this time
+  s->placement = {};
   s->frames++;
   s->lock.unlock();
   PostFrame(s);
@@ -1064,7 +1196,7 @@ void UpdateFocusLocked() {
 // surface and the z of its top-level ancestor under the window.
 struct ChildLayer {
   Layer* layer;
-  float x, y, alpha;
+  float x, y, scaleX, scaleY, alpha;
   int z, depth;
   bool cropped;
   SkRect clip;  // in window-surface coordinates
@@ -1073,7 +1205,7 @@ std::vector<ChildLayer> ChildLayersLocked(Layer* window) {
   std::vector<ChildLayer> out;
   for (Layer* l : gLayers) {
     if (l == window || l->surface == nullptr || l->surface->frames == 0) continue;
-    float x = 0, y = 0, alpha = 1;
+    float x = 0, y = 0, sx = 1, sy = 1, alpha = 1;
     int z = 0, depth = 0;
     bool shown = true, cropped = false, zFixed = false;
     SkRect clip = SkRect::MakeEmpty();
@@ -1087,9 +1219,16 @@ std::vector<ChildLayer> ChildLayersLocked(Layer* window) {
         clip = cropped ? (clip.intersect(c) ? clip : SkRect::MakeEmpty()) : c;
         cropped = true;
       }
-      x += p->x;
-      y += p->y;
-      if (cropped) clip.offset(p->x, p->y);
+      // Into the parent's coordinates. (SurfaceView.setFixedSize: the buffer's layer has the fixed
+      // size, its parent scales that to the view.)
+      x = x * p->scaleX + p->x;
+      y = y * p->scaleY + p->y;
+      sx *= p->scaleX;
+      sy *= p->scaleY;
+      if (cropped) {
+        clip = SkRect::MakeLTRB(clip.fLeft * p->scaleX + p->x, clip.fTop * p->scaleY + p->y,
+                                clip.fRight * p->scaleX + p->x, clip.fBottom * p->scaleY + p->y);
+      }
       if (!zFixed) {  // the z of the ancestor right under the window, unless one is relative
         z = p->z;
         zFixed = p->relativeZ;
@@ -1097,7 +1236,7 @@ std::vector<ChildLayer> ChildLayersLocked(Layer* window) {
       if (depth > 32) break;
     }
     if (p != window || !shown || alpha <= 0) continue;
-    out.push_back({l, x, y, alpha, z, depth, cropped, clip});
+    out.push_back({l, x, y, sx, sy, alpha, z, depth, cropped, clip});
   }
   std::sort(out.begin(), out.end(), [](const ChildLayer& a, const ChildLayer& b) {
     return a.z != b.z ? a.z < b.z : a.depth < b.depth;
@@ -1117,15 +1256,14 @@ void DrawChildLocked(SkCanvas* canvas, const ChildLayer& c, int ox, int oy) {
     bm.setImmutable();
     image = bm.asImage();
   }
-  float w = c.layer->destW > 0 ? c.layer->destW : s->drawnW * c.layer->scaleX;
-  float h = c.layer->destH > 0 ? c.layer->destH : s->drawnH * c.layer->scaleY;
+  float w = (c.layer->destW > 0 ? c.layer->destW : s->drawnW) * c.scaleX;
+  float h = (c.layer->destH > 0 ? c.layer->destH : s->drawnH) * c.scaleY;
   canvas->save();
   canvas->translate(ox, oy);
   if (c.cropped) canvas->clipRect(c.clip);
   SkPaint paint;
   paint.setAlphaf(c.alpha);
-  canvas->drawImageRect(image, SkRect::MakeXYWH(c.x, c.y, w, h), SkSamplingOptions(SkFilterMode::kLinear),
-                        &paint);
+  DrawPlaced(canvas, image, s->placement, SkRect::MakeXYWH(c.x, c.y, w, h), &paint);
   canvas->restore();
 }
 
@@ -1218,6 +1356,20 @@ void ComposeLocked() {
 void NotifyTexture(WindowSurface* s);
 
 void PostFrame(WindowSurface* s) {
+  if (s->isConsumer) {  // an ImageReader's, drawn on the CPU (lockCanvas, ANativeWindow)
+    std::vector<uint32_t> pixels;
+    int w, h;
+    {
+      std::lock_guard<std::mutex> g(s->lock);
+      pixels = s->pixels;
+      w = s->drawnW;
+      h = s->drawnH;
+    }
+    if (w > 0 && h > 0 && pixels.size() >= static_cast<size_t>(w) * h) {
+      s->Consume({nullptr, pixels.data(), nullptr, 0, w, h, 0});
+    }
+    return;
+  }
   if (s->texture) {  // a SurfaceTexture's buffer: no window shows it
     NotifyTexture(s);
     return;
@@ -1894,10 +2046,12 @@ void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
   SkCanvas* sk = android::andropkg_skcanvas_of(env, canvas);
   if (!t || !sk) return;
   sk_sp<SkImage> image;
+  WindowSurface::Placement placement;
   bool inMemory = sk->recordingContext() == nullptr;
   {
     std::lock_guard<std::mutex> g(t->surface->lock);
     WindowSurface* s = t->surface;
+    placement = s->placement;
     if (s->gpuFrame && inMemory && s->gpuFrame == s->videoImage && s->videoBuffer) {
       image = RasterCopyOf(s->videoBuffer);  // a video frame: its pixels are in memory already
     } else if (s->gpuFrame) {
@@ -1919,7 +2073,7 @@ void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
     if (auto* m = reinterpret_cast<SkMatrix*>(env->GetLongField(matrix, gTex.matrixNative))) sk->concat(*m);
     env->DeleteLocalRef(matrix);
   }
-  sk->drawImageRect(image, SkRect::MakeWH(w, h), SkSamplingOptions(SkFilterMode::kLinear), nullptr);
+  DrawPlaced(sk, image, placement, SkRect::MakeWH(w, h), nullptr);
   sk->restore();
 }
 

@@ -164,8 +164,12 @@ final class MediaStoreProvider {
     private void index(File f) {
         String path = f.getPath();
         long modified = f.lastModified() / 1000;
-        try (Cursor c = db.rawQuery("SELECT date_modified FROM files WHERE _data=?", new String[] {path})) {
-            if (c.moveToFirst() && c.getLong(0) == modified) return;  // unchanged
+        long id = 0;
+        try (Cursor c = db.rawQuery("SELECT _id, date_modified, _size FROM files WHERE _data=?", new String[] {path})) {
+            if (c.moveToFirst()) {
+                if (c.getLong(1) == modified && c.getLong(2) == f.length()) return;  // unchanged
+                id = c.getLong(0);  // (apps hold on to it)
+            }
         }
         String name = f.getName();
         String mime = mime(name);
@@ -173,6 +177,7 @@ final class MediaStoreProvider {
         String parent = f.getParent();
         String rel = parent.length() > ROOT.length() ? parent.substring(ROOT.length() + 1) + "/" : "";
         ContentValues v = new ContentValues();
+        if (id != 0) v.put("_id", id);
         v.put("_data", path);
         v.put("_display_name", name);
         v.put("_size", f.length());
@@ -197,9 +202,24 @@ final class MediaStoreProvider {
             if (o.outWidth > 0) {
                 v.put("width", o.outWidth);
                 v.put("height", o.outHeight);
+                if ("image/jpeg".equals(mime)) v.put("orientation", exifRotation(path));
             }
         }
         db.insertWithOnConflict("files", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    /** Clockwise degrees that turn the photo upright. */
+    private static int exifRotation(String path) {
+        try {
+            switch (new android.media.ExifInterface(path).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 0)) {
+                case android.media.ExifInterface.ORIENTATION_ROTATE_90: return 90;
+                case android.media.ExifInterface.ORIENTATION_ROTATE_180: return 180;
+                case android.media.ExifInterface.ORIENTATION_ROTATE_270: return 270;
+                default: return 0;
+            }
+        } catch (java.io.IOException | RuntimeException e) {
+            return 0;
+        }
     }
 
     private static void audioTags(File f, ContentValues v) {
@@ -329,6 +349,8 @@ final class MediaStoreProvider {
         if (r[1] != null) qb.appendWhere(r[1]);
         synchronized (this) {
             try {
+                db();
+                for (File f : written) if (f.isFile()) index(f);
                 return qb.query(db(), projection, selection, selArgs, null, null, sort, limit);
             } catch (RuntimeException e) {
                 Log.w(TAG, "media store: query " + uri + " failed: " + e);
@@ -368,7 +390,135 @@ final class MediaStoreProvider {
 
     public ParcelFileDescriptor openFile(Object attribution, Uri uri, String mode, Object cancel)
             throws FileNotFoundException {
-        return ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.parseMode(mode));
+        File f = fileFor(uri);
+        if (!mode.equals("r")) {
+            synchronized (this) {
+                written.add(f);
+            }
+        }
+        return ParcelFileDescriptor.open(f, ParcelFileDescriptor.parseMode(mode));
+    }
+
+    // ---- new items (a camera app saving its photo) -----------------------------------------------
+    // The app inserts a row, writes the file through its URI and, if it marked the row pending,
+    // updates it. A file opened for writing is indexed again (size, dimensions) before each query.
+    private final java.util.Set<File> written = new java.util.LinkedHashSet<>();  // guarded by this
+
+    private static final java.util.Set<String> CALLER_COLUMNS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "title", "datetaken", "date_added", "date_modified", "is_pending", "is_favorite", "is_trashed", "width",
+            "height", "orientation", "duration", "artist", "album", "composer", "genre", "year", "track", "is_music",
+            "is_alarm", "is_notification", "is_ringtone", "is_podcast"));
+
+    public Uri insert(Object attribution, Uri uri, ContentValues values, Bundle extras) {
+        String[] r = route(uri);
+        String table = r == null ? "" : r[0], dir, mime = values == null ? null : values.getAsString("mime_type");
+        String name = values == null ? null : values.getAsString("_display_name");
+        String path = values == null ? null : values.getAsString("_data");
+        if (mime == null && (name != null || path != null)) mime = mime(name != null ? name : path);
+        switch (table) {
+            case "images_media": dir = "Pictures"; if (mime == null) mime = "image/jpeg"; break;
+            case "video_media": dir = "Movies"; if (mime == null) mime = "video/mp4"; break;
+            case "audio_media": dir = "Music"; if (mime == null) mime = "audio/mpeg"; break;
+            case "downloads": dir = "Download"; break;
+            case "files": dir = "Documents"; break;
+            default:
+                Log.w(TAG, "media store: unsupported insert " + uri);
+                return null;
+        }
+        synchronized (this) {
+            db();
+            try {
+                File f;
+                if (path != null) {
+                    f = inStorage(new File(path));
+                } else {
+                    String rel = values != null ? values.getAsString("relative_path") : null;
+                    if (name == null) name = Long.toString(System.currentTimeMillis());
+                    f = freeName(new File(ROOT, rel != null ? rel : dir), name, mime);
+                }
+                f.getParentFile().mkdirs();
+                if (!f.isFile() && !f.createNewFile()) throw new java.io.IOException("cannot create " + f);
+                generation++;
+                index(f);
+                written.add(f);
+                setColumns(f, values);
+                try (Cursor c = db.rawQuery("SELECT _id FROM files WHERE _data=?", new String[] {f.getPath()})) {
+                    c.moveToFirst();
+                    return android.content.ContentUris.withAppendedId(
+                            uri.buildUpon().clearQuery().build(), c.getLong(0));
+                }
+            } catch (java.io.IOException e) {
+                Log.w(TAG, "media store: insert " + uri, e);
+                return null;
+            }
+        }
+    }
+
+    public int update(Object attribution, Uri uri, ContentValues values, Bundle args) {
+        try {
+            File f = fileFor(uri);
+            synchronized (this) {
+                String name = values.getAsString("_display_name"), rel = values.getAsString("relative_path");
+                if (name != null && !name.equals(f.getName()) || rel != null) {
+                    File dir = rel != null ? new File(ROOT, rel) : f.getParentFile();
+                    if (name == null) name = f.getName();
+                    if (!inStorage(new File(dir, name)).equals(f)) {
+                        File to = freeName(dir, name, mime(f.getName()));
+                        to.getParentFile().mkdirs();
+                        if (!f.renameTo(to)) return 0;
+                        ContentValues v = new ContentValues();
+                        v.put("_data", to.getPath());
+                        v.put("date_modified", 0);  // (indexed again below, with the same id)
+                        db().update("files", v, "_data=?", new String[] {f.getPath()});
+                        if (written.remove(f)) written.add(to);
+                        f = to;
+                    }
+                }
+                generation++;
+                index(f);
+                setColumns(f, values);
+            }
+            return 1;
+        } catch (java.io.IOException e) {
+            return 0;
+        }
+    }
+
+    /** What the caller says about the item, on top of what its file does. */
+    private void setColumns(File f, ContentValues values) {
+        ContentValues v = new ContentValues();
+        if (values != null) {
+            for (String k : values.keySet()) if (CALLER_COLUMNS.contains(k)) v.put(k, values.getAsString(k));
+        }
+        v.remove("date_modified");  // (the file's: index() compares it)
+        v.put("owner_package_name", AndroPkgSystem.appInfo.packageName);
+        db.update("files", v, "_data=?", new String[] {f.getPath()});
+    }
+
+    /** `name` in `dir` with an extension for `mime`; "name (1).jpg" if it is taken. */
+    private static File freeName(File dir, String name, String mime) throws java.io.IOException {
+        int dot = name.lastIndexOf('.');
+        String base = name, ext = "";
+        if (dot > 0 && (mime == null || mime.equals(mime(name)) || mime(name) != null && mime.endsWith("/*"))) {
+            base = name.substring(0, dot);
+            ext = name.substring(dot);
+        } else if (mime != null) {
+            String e = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+            if (e != null) ext = "." + e;
+        }
+        File f = inStorage(new File(dir, base + ext));
+        for (int i = 1; f.exists(); i++) f = inStorage(new File(dir, base + " (" + i + ")" + ext));
+        return f;
+    }
+
+    /** The file, which must be in shared storage (no "../" out of it). */
+    private static File inStorage(File f) throws java.io.IOException {
+        String path = f.toPath().normalize().toString();
+        for (String alias : new String[] {"/sdcard/", "/storage/self/primary/"}) {
+            if (path.startsWith(alias)) path = ROOT + "/" + path.substring(alias.length());
+        }
+        if (!path.startsWith(ROOT + "/")) throw new FileNotFoundException(f + " is not in shared storage");
+        return new File(path);
     }
 
     public AssetFileDescriptor openAssetFile(Object attribution, Uri uri, String mode, Object cancel)

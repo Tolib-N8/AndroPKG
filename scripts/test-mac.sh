@@ -21,7 +21,8 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   ANDROPKG_BCP=full timeout 300 scripts/run-dalvikvm-mac.sh "$@" >"$log/$name.log" 2>&1 || true
   # POSIX sh: "VAR=x run ..." assignments outlive the function call; reset them per test.
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
-        ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE
+        ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
+        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_CAPTURE
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
 }
@@ -137,7 +138,7 @@ echo "ok   surfaceview checks"
 # Video: MediaCodec (VideoToolbox) H.264 with B-frames and HEVC onto two SurfaceViews, H.264
 # through a TextureView's SurfaceTexture, an MP4 (H.264 + AAC) demuxed by MediaExtractor, and
 # an MP4 played by MediaPlayer in a VideoView (which keeps 4:3, at the left).
-ANDROPKG_TEST_SCRIPT="wait 3500; pixel 540,300; pixel 540,690; pixel 540,1080; pixel 540,1850; pixel 200,2150" \
+ANDROPKG_TEST_SCRIPT="wait 3500; pixel 540,300; pixel 540,690; pixel 540,1080; pixel 540,1850; pixel 200,2150; exit" \
   run video "test: script done" $(apk video)
 for want in "video/avc units=30 rendered=30 format=320x240" "video/hevc units=30 rendered=30 format=320x240" \
             "video/avc (texture) units=30 rendered=30 format=320x240" "backpressure bounded=true" \
@@ -153,6 +154,30 @@ grep -qE "test: pixel 540,1080 = 0[0-9a-f]0[0-9a-f]f[0-9a-f]" "$log/video.log" |
 grep -qE "test: pixel 540,1850 = f[0-9a-f]f[0-9a-f]0[0-9a-f]" "$log/video.log" || fail "video: MP4 frame not yellow" video
 grep -qE "test: pixel 200,2150 = f[0-9a-f]0[0-9a-f]f[0-9a-f]" "$log/video.log" || fail "video: VideoView frame not magenta" video
 echo "ok   video checks"
+# Camera2 on the test camera (red, green, blue, white quarters clockwise from the sensor's top
+# left): the permission, the camera app's intents, a preview on a TextureView (left) and a scaled
+# SurfaceView (right), YUV frames, focus, a JPEG saved to the gallery; a tap switches to the front
+# camera, whose preview is mirrored.
+ANDROPKG_TEST_CAMERA=ask ANDROPKG_TEST_CAPTURE="$frame" \
+ANDROPKG_TEST_SCRIPT="wait 4000; pixel 135,480; pixel 405,480; pixel 405,840; pixel 135,840; pixel 675,480; pixel 945,480; pixel 945,840; pixel 675,840; tap 540,1300; wait 2500; pixel 136,480; pixel 406,480; pixel 406,840; pixel 136,840; exit" \
+  run camera "test: script done" $(apk camera)
+for want in "features back=true any=true front=true nfc=false" "camera app=true" "allowed before=false" \
+            "permissions code=7 [android.permission.CAMERA, android.permission.RECORD_AUDIO]=[0, 0] allowed after=true" \
+            "capture result=-1 thumbnail=" "capture result=-1 output=1080x" "ids=[0, 1]" \
+            "camera 0 facing=1 orientation=90 level=0 array=Rect(0, 0 - 4032, 3024) flash=true preview=15 yuv=15 jpeg=20" \
+            "camera 1 facing=0 orientation=270" "torch 0 on=true" "0 yuv 640x480 planes=3 R G B RGB" \
+            "0 preview 10 frames monotonic=true ae=2" "focus states=[2, 3, 4]" "photo completed orientation=90" \
+            "photo sequence completed" "photo 1920x1440 decoded 1920x1440 exif=6 R G B RGB" \
+            "saved updated=1 found=true DCIM/AndropkgTest/andropkg-camera-test.jpg complete=true 1920x1440 pending=0 orientation=90 deleted=1" \
+            "closed 0" "opened 1" "1 preview 10 frames monotonic=true ae=2"; do
+  grep -qF "[camera] $want" "$log/camera.log" || fail "camera: $want" camera
+done
+for want in 135,480=ffffff 405,480=ff0000 405,840=00ff00 135,840=0000ff \
+            675,480=ffffff 945,480=ff0000 945,840=00ff00 675,840=0000ff \
+            136,480=0000ff 406,480=00ff00 406,840=ff0000 136,840=ffffff; do
+  grep -qF "test: pixel ${want%=*} = ${want#*=}" "$log/camera.log" || fail "camera: pixel $want" camera
+done
+echo "ok   camera checks"
 # Multi-touch: a two-finger pinch (POINTER_DOWN/UP, moves with both fingers, ScaleGestureDetector).
 ANDROPKG_TEST_SCRIPT="wait 1500; pinch 540,1200,200,700; wait 500; exit" run touch \
   "TouchTest.*pointers=2 pointerDown=1 pointerUp=1 twoFingerMoves=true zoomed=true" $(apk touch)

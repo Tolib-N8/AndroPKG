@@ -153,12 +153,32 @@ static jboolean hb_pick_media(JNIEnv*, jclass, jint request_id, jboolean multipl
   return JNI_TRUE;
 }
 
+extern "C" void andropkg_media_picked(int request_id, const char* const* paths, int count);
+
+// nativeCaptureMedia: the iOS camera screen, for a photo or a video; answered in the same way.
+// ANDROPKG_TEST_CAPTURE=<file>: a copy of that file is what was taken (tests).
+static jboolean hb_capture_media(JNIEnv*, jclass, jint request_id, jboolean video) {
+  if (const char* taken = getenv("ANDROPKG_TEST_CAPTURE")) {
+    NSString* file = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@(taken).pathExtension]];
+    [NSFileManager.defaultManager copyItemAtPath:@(taken) toPath:file error:nil];
+    const char* path = file.fileSystemRepresentation;
+    andropkg_media_picked(request_id, &path, 1);
+    return JNI_TRUE;
+  }
+  auto capture = reinterpret_cast<void (*)(int, bool)>(dlsym(RTLD_DEFAULT, "andropkg_host_capture_media"));
+  if (capture == nullptr) return JNI_FALSE;
+  capture(static_cast<int>(request_id), video == JNI_TRUE);
+  return JNI_TRUE;
+}
+
 void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
   static const JNINativeMethod kMethods[] = {
       {const_cast<char*>("nativeOpenApp"), const_cast<char*>("(Ljava/lang/String;)V"), reinterpret_cast<void*>(hb_open_app)},
       {const_cast<char*>("nativePickMedia"), const_cast<char*>("(IZZ)Z"), reinterpret_cast<void*>(hb_pick_media)},
+      {const_cast<char*>("nativeCaptureMedia"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(hb_capture_media)},
   };
-  if (env->RegisterNatives(c, kMethods, 2) != JNI_OK) {
+  if (env->RegisterNatives(c, kMethods, 3) != JNI_OK) {
     env->ExceptionClear();
     return;
   }

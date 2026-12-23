@@ -380,6 +380,7 @@ public final class AndroPkgSystem {
         services.put("mount", LocalService.create("android.os.storage.IStorageManager", new StorageManagerImpl()));
         services.put("connectivity", LocalService.create("android.net.IConnectivityManager", new ConnectivityManagerImpl()));
         services.put("audio", LocalService.create("android.media.IAudioService", new AudioServiceImpl()));
+        services.put("media.camera", LocalService.create("android.hardware.ICameraService", new CameraServiceImpl()));
         services.put("media_session", LocalService.create("android.media.session.ISessionManager", mediaSessions));
         services.put("media_router", LocalService.create("android.media.IMediaRouterService", new MediaRouterImpl()));
         services.put("media_metrics", LocalService.create("android.media.metrics.IMediaMetricsManager", new MediaMetricsImpl()));
@@ -423,6 +424,8 @@ public final class AndroPkgSystem {
         private Object settingsHolder;
         private final MediaStoreProvider mediaStore = new MediaStoreProvider();
         private Object mediaStoreHolder;
+
+        public int checkPermission(String name, int pid, int uid) { return CameraHal.checkPermission(name); }
 
         // getContentProvider(IApplicationThread, String callingPackage, String name, int userId,
         //                    boolean stable): only platform providers live outside the app.
@@ -574,10 +577,17 @@ public final class AndroPkgSystem {
         public int startActivity(Object caller, String callingPackage, String callingFeatureId, Intent intent,
                 String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flags,
                 Object profilerInfo, Bundle options) {
+            intent = PhotoPicker.unwrapChooser(intent);
             ActivityInfo info = ActivityStack.resolve(intent);
             if (info == null && PhotoPicker.isPickIntent(intent)) {
                 // Choose a photo/video from the gallery -> the iOS photo picker.
                 return stack.startPicker(intent, resultTo, resultWho, requestCode) ? 0 : -92;
+            }
+            if (info == null && PhotoPicker.isCaptureIntent(intent)) {
+                return stack.startCapture(intent, resultTo, resultWho, requestCode) ? 0 : -92;
+            }
+            if (info == null && "android.content.pm.action.REQUEST_PERMISSIONS".equals(intent.getAction())) {
+                return stack.requestPermissions(intent, resultTo, resultWho, requestCode) ? 0 : -92;
             }
             if (info == null) {
                 // A system settings screen (android.settings.*): Android always has the Settings
@@ -737,6 +747,7 @@ public final class AndroPkgSystem {
         public android.content.pm.ResolveInfo resolveIntent(Intent intent, String type, long flags, int userId) {
             ActivityInfo ai = ActivityStack.resolve(intent);
             if (ai == null) ai = otherAppLauncher(intent);
+            if (ai == null) ai = PhotoPicker.systemApp(intent);
             if (ai == null) return null;
             android.content.pm.ResolveInfo ri = new android.content.pm.ResolveInfo();
             ri.activityInfo = ai;
@@ -795,7 +806,10 @@ public final class AndroPkgSystem {
             return null;
         }
 
-        public boolean hasSystemFeature(String name, int version) { return false; }
+        public int checkPermission(String name, String pkg, int userId) { return CameraHal.checkPermission(name); }
+        public int checkUidPermission(String name, int uid) { return CameraHal.checkPermission(name); }
+
+        public boolean hasSystemFeature(String name, int version) { return CameraServiceImpl.hasFeature(name); }
 
         public boolean isSafeMode() { return false; }
     }

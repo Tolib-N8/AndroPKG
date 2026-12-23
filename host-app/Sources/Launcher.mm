@@ -10,6 +10,7 @@
 // An APK with native libraries needs them converted and signed: on a computer
 // (android-root/native/<name>, scripts/convert-ipa.sh) or here, the first time it opens, with
 // the signing certificate imported once (Sources/NativeInstaller.swift).
+#include <dlfcn.h>
 #import <UIKit/UIKit.h>
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -506,7 +507,11 @@ extern "C" __attribute__((visibility("default"), used)) void andropkg_host_open_
 // Chosen images are written as JPEG into shared storage (so any Android app can decode them,
 // not HEIC), and their paths go back to the runtime, which returns content:// URIs.
 
-extern "C" void andropkg_media_picked(int requestId, const char* const* paths, int count);
+// (libandroid_runtime's, which the app loads at run time.)
+static void MediaPicked(int requestId, const char* const* paths, int count) {
+  auto picked = reinterpret_cast<void (*)(int, const char* const*, int)>(dlsym(RTLD_DEFAULT, "andropkg_media_picked"));
+  if (picked) picked(requestId, paths, count);
+}
 
 @interface AndropkgPickerDelegate : NSObject <PHPickerViewControllerDelegate>
 @property(nonatomic) int requestId;
@@ -518,7 +523,7 @@ extern "C" void andropkg_media_picked(int requestId, const char* const* paths, i
   NSUInteger n = paths.count;
   const char** c = (const char**)calloc(n ? n : 1, sizeof(char*));
   for (NSUInteger i = 0; i < n; i++) c[i] = paths[i].fileSystemRepresentation;
-  andropkg_media_picked(self.requestId, c, (int)n);
+  MediaPicked(self.requestId, c, (int)n);
   free(c);
   self.selfRef = nil;  // release
 }
@@ -572,6 +577,68 @@ extern "C" void andropkg_media_picked(int requestId, const char* const* paths, i
 }
 @end
 
+static UIViewController* TopViewController() {
+  UIWindow* window = nil;
+  for (UIScene* sc in UIApplication.sharedApplication.connectedScenes) {
+    if ([sc isKindOfClass:UIWindowScene.class]) window = ((UIWindowScene*)sc).windows.firstObject;
+  }
+  UIViewController* top = window.rootViewController;
+  while (top.presentedViewController) top = top.presentedViewController;
+  return top;
+}
+
+// The camera screen for ACTION_IMAGE_CAPTURE / ACTION_VIDEO_CAPTURE (nativeCaptureMedia). The
+// file is a temporary one: the runtime moves it where the app wants it.
+@interface AndropkgCameraDelegate : NSObject <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
+@property(nonatomic) int requestId;
+@property(nonatomic, strong) AndropkgCameraDelegate* selfRef;
+@end
+
+@implementation AndropkgCameraDelegate
+- (void)finish:(UIImagePickerController*)picker path:(NSString*)path {
+  int requestId = self.requestId;
+  [picker dismissViewControllerAnimated:YES completion:nil];
+  const char* c = path.fileSystemRepresentation;
+  MediaPicked(requestId, &c, path ? 1 : 0);
+  self.selfRef = nil;
+}
+- (void)imagePickerController:(UIImagePickerController*)picker didFinishPickingMediaWithInfo:(NSDictionary<NSString*, id>*)info {
+  NSString* base = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+  NSString* path = nil;
+  if (NSURL* movie = info[UIImagePickerControllerMediaURL]) {
+    NSString* p = [base stringByAppendingString:@".mp4"];
+    if ([NSFileManager.defaultManager moveItemAtPath:movie.path toPath:p error:nil]) path = p;
+  } else if (UIImage* image = info[UIImagePickerControllerOriginalImage]) {
+    NSString* p = [base stringByAppendingString:@".jpg"];
+    if ([UIImageJPEGRepresentation(image, 0.92) writeToFile:p atomically:YES]) path = p;
+  }
+  [self finish:picker path:path];
+}
+- (void)imagePickerControllerDidCancel:(UIImagePickerController*)picker {
+  [self finish:picker path:nil];
+}
+@end
+
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_capture_media(int requestId, bool video) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    UIViewController* top = TopViewController();
+    if (!top || ![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypeCamera]) {
+      MediaPicked(requestId, NULL, 0);  // (the Simulator has no camera)
+      return;
+    }
+    UIImagePickerController* camera = [UIImagePickerController new];
+    camera.sourceType = UIImagePickerControllerSourceTypeCamera;
+    camera.mediaTypes = @[ video ? UTTypeMovie.identifier : UTTypeImage.identifier ];
+    camera.videoQuality = UIImagePickerControllerQualityTypeHigh;
+    camera.modalPresentationStyle = UIModalPresentationFullScreen;
+    AndropkgCameraDelegate* d = [AndropkgCameraDelegate new];
+    d.requestId = requestId;
+    d.selfRef = d;
+    camera.delegate = d;
+    [top presentViewController:camera animated:YES completion:nil];
+  });
+}
+
 extern "C" __attribute__((visibility("default"), used)) void andropkg_host_pick_media(int requestId, bool multiple,
                                                                                       bool imagesOnly) {
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -585,16 +652,11 @@ extern "C" __attribute__((visibility("default"), used)) void andropkg_host_pick_
     d.requestId = requestId;
     d.selfRef = d;
     picker.delegate = d;
-    UIWindow* window = nil;
-    for (UIScene* sc in UIApplication.sharedApplication.connectedScenes) {
-      if ([sc isKindOfClass:UIWindowScene.class]) window = ((UIWindowScene*)sc).windows.firstObject;
-    }
-    UIViewController* top = window.rootViewController;
-    while (top.presentedViewController) top = top.presentedViewController;
+    UIViewController* top = TopViewController();
     if (top) {
       [top presentViewController:picker animated:YES completion:nil];
     } else {
-      andropkg_media_picked(requestId, NULL, 0);
+      MediaPicked(requestId, NULL, 0);
       d.selfRef = nil;
     }
   });

@@ -303,13 +303,12 @@ final class ActivityStack {
      * and gets its onActivityResult when the picker returns (content:// URIs, or CANCELED).
      */
     synchronized boolean startPicker(Intent intent, IBinder resultTo, String resultWho, int requestCode) {
-        final Record caller = resultTo != null ? find(resultTo) : null;
+        final Record caller = pauseForResult(resultTo);
         final boolean images = PhotoPicker.imagesOnly(intent);
         final boolean multiple = PhotoPicker.allowsMultiple(intent);
         final String who = resultWho;
         final int code = requestCode;
         int reqId = PhotoPicker.register(paths -> onPicked(caller, who, code, images, multiple, paths));
-        if (caller != null) AndroPkgSystem.schedule(caller.token, null, pauseItem(false));
         if (!HostBridge.pickMedia(reqId, multiple, images)) PhotoPicker.deliver(reqId, null);  // no host: cancel
         return true;
     }
@@ -340,13 +339,118 @@ final class ActivityStack {
                 }
             }
             Log.i(TAG, "picker result " + (resultCode == -1 ? "OK " + (data != null ? data.getData() : null) : "CANCELED"));
-            if (caller != null && requestCode >= 0 && stack.contains(caller)) {
-                caller.stopped = false;
-                caller.pendingResults.add(Hidden.newInstance(Hidden.cls("android.app.ResultInfo"),
-                        resultWho, requestCode, resultCode, data));
-                AndroPkgSystem.schedule(caller.token, takeResults(caller), resumeItem(false));
-            }
+            deliverResult(caller, resultWho, requestCode, resultCode, data);
         }
+    }
+
+    /** The activity that asks for something shown outside the app, paused meanwhile (null: none asks). */
+    private Record pauseForResult(IBinder resultTo) {  // (locked)
+        Record caller = resultTo != null ? find(resultTo) : null;
+        if (caller != null) AndroPkgSystem.schedule(caller.token, null, pauseItem(false));
+        return caller;
+    }
+
+    /** ... and resumed with the answer. */
+    private void deliverResult(Record caller, String resultWho, int requestCode, int resultCode, Intent data) {  // (locked)
+        if (caller == null || !stack.contains(caller)) return;
+        if (requestCode >= 0) {
+            caller.pendingResults.add(Hidden.newInstance(Hidden.cls("android.app.ResultInfo"),
+                    resultWho, requestCode, resultCode, data));
+        }
+        if (caller != top()) return;  // another activity was started meanwhile: delivered on return
+        caller.stopped = false;
+        AndroPkgSystem.schedule(caller.token, takeResults(caller), resumeItem(false));
+    }
+
+    /**
+     * ACTION_IMAGE_CAPTURE / ACTION_VIDEO_CAPTURE: the iOS camera screen. The photo or video goes
+     * where EXTRA_OUTPUT says; without it, a photo comes back as a small bitmap ("data") and a
+     * video is kept in the gallery.
+     */
+    synchronized boolean startCapture(Intent intent, IBinder resultTo, String resultWho, int requestCode) {
+        final Record caller = pauseForResult(resultTo);
+        final boolean video = PhotoPicker.isVideoCapture(intent);
+        final Object output = intent.getParcelableExtra("output");  // MediaStore.EXTRA_OUTPUT
+        int reqId = PhotoPicker.register(paths -> {
+            Intent data = paths != null && paths.length > 0
+                    ? captured(new java.io.File(paths[0]), video, (android.net.Uri) output) : null;
+            Log.i(TAG, "camera result " + (data != null ? "OK" : "CANCELED"));
+            synchronized (this) {
+                deliverResult(caller, resultWho, requestCode, data != null ? -1 : 0, data);
+            }
+        });
+        if (!HostBridge.captureMedia(reqId, video)) PhotoPicker.deliver(reqId, null);  // no host: cancel
+        return true;
+    }
+
+    /** Hands the captured file over as the camera app does; null if it cannot be written. */
+    private static Intent captured(java.io.File file, boolean video, android.net.Uri output) {
+        Intent data = new Intent();
+        if (output == null && video) {
+            MediaStoreProvider ms = MediaStoreProvider.instance();
+            java.io.File kept = new java.io.File("/storage/emulated/0/DCIM/Camera", file.getName());
+            kept.getParentFile().mkdirs();
+            android.net.Uri uri = copy(file, kept) && ms != null ? ms.addPicked(kept) : null;
+            file.delete();
+            if (uri == null) return null;
+            return data.setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        }
+        boolean ok = true;
+        if (output == null) {
+            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeFile(file.getPath(), o);
+            o.inJustDecodeBounds = false;
+            o.inSampleSize = Math.max(1, Math.max(o.outWidth, o.outHeight) / 256);
+            android.graphics.Bitmap thumbnail = android.graphics.BitmapFactory.decodeFile(file.getPath(), o);
+            ok = thumbnail != null;
+            data.setAction("inline-data").putExtra("data", thumbnail);
+        } else {
+            android.app.Application app = (android.app.Application) Hidden.callStatic(
+                    Hidden.cls("android.app.ActivityThread"), "currentApplication");
+            try (java.io.OutputStream out = app.getContentResolver().openOutputStream(output)) {
+                java.nio.file.Files.copy(file.toPath(), out);
+            } catch (Exception e) {
+                Log.w(TAG, "the camera's result cannot be written to " + output, e);
+                ok = false;
+            }
+            if (video) data.setData(output);
+        }
+        file.delete();
+        return ok ? data : null;
+    }
+
+    private static boolean copy(java.io.File from, java.io.File to) {
+        try {
+            java.nio.file.Files.copy(from.toPath(), to.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return true;
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "copy to " + to, e);
+            return false;
+        }
+    }
+
+    /**
+     * Activity.requestPermissions: Android shows its permission dialogs over the activity. Here
+     * everything is granted, except that the camera is iOS's to allow: it asks the user (once;
+     * later answers are the same).
+     */
+    synchronized boolean requestPermissions(Intent intent, IBinder resultTo, String resultWho, int requestCode) {
+        final Record caller = pauseForResult(resultTo);
+        final String[] names = intent.getStringArrayExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES");
+        Runnable answer = () -> {
+            int[] results = new int[names == null ? 0 : names.length];
+            for (int i = 0; i < results.length; i++) results[i] = CameraHal.checkPermission(names[i]);
+            Intent data = new Intent(intent.getAction())
+                    .putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", names)
+                    .putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", results);
+            synchronized (this) {
+                deliverResult(caller, resultWho, requestCode, -1, data);
+            }
+        };
+        if (names != null && java.util.Arrays.asList(names).contains(CameraHal.PERMISSION)) CameraHal.requestPermission(answer);
+        else answer.run();
+        return true;
     }
 
     /** ActivityInfo.isTranslucentOrFloating, from the activity's theme. */

@@ -28,6 +28,7 @@ targets:
         # dev apps share one bundle id / slot (installing one replaces the other).
         PRODUCT_BUNDLE_IDENTIFIER: $(ANDROPKG_BUNDLE_PREFIX).spikes
         PRODUCT_NAME: AndroPkgRunner
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""  # (convert-ipa.sh passes AppIcon with its catalog)
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Info-extra.plist
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

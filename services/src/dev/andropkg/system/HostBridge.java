@@ -15,6 +15,8 @@ final class HostBridge {
 
     private static native boolean nativePickMedia(int requestId, boolean multiple, boolean imagesOnly);
 
+    private static native boolean nativeCaptureMedia(int requestId, boolean video);
+
     /**
      * Opens another installed app (its APK, or a split install's directory): one ART per
      * process, so the host asks the user, then relaunches into it. False where the host can't.
@@ -38,9 +40,18 @@ final class HostBridge {
         }
     }
 
+    /** Shows the host's camera screen, which answers as the picker does. */
+    static boolean captureMedia(int requestId, boolean video) {
+        try {
+            return nativeCaptureMedia(requestId, video);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
+
     private static android.os.Handler main;
 
-    /** The host calls this when the picker finishes (paths null/empty = cancelled). On the main thread. */
+    /** The host calls this when the picker (or camera) finishes (paths null/empty = cancelled). On the main thread. */
     static void onMediaPicked(int requestId, String[] paths) {
         if (main == null) main = new android.os.Handler(android.os.Looper.getMainLooper());
         main.post(() -> {

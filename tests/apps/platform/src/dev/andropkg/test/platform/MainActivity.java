@@ -206,10 +206,37 @@ public class MainActivity extends Activity {
         Log.i(TAG, "[platform] accelerometer " + (a != null ? a.getName() : "missing"));
         if (a != null) sensors.registerListener(accel, a, SensorManager.SENSOR_DELAY_GAME);
 
+        if (System.getenv("ANDROPKG_TEST_PICKER") != null) {  // device-only: the iOS photo picker
+            getWindow().getDecorView().postDelayed(() -> {
+                Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+                pick.setType("image/*");
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                startActivityForResult(pick, 4242);
+            }, 2000);
+        }
         getWindow().getDecorView().postDelayed(() -> startActivities(new Intent[] {
             new Intent(this, SecondActivity.class).putExtra("n", 1),
             new Intent(this, SecondActivity.class).putExtra("n", 2),
         }), 1500);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != 4242) return;
+        android.net.Uri u = data != null ? data.getData() : null;
+        if (resultCode != RESULT_OK || u == null) {
+            Log.i(TAG, "[platform] picked canceled");
+            return;
+        }
+        try (java.io.InputStream in = getContentResolver().openInputStream(u)) {
+            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeStream(in, null, o);
+            Log.i(TAG, "[platform] picked " + u + " decoded=" + o.outWidth + "x" + o.outHeight);
+        } catch (Exception e) {
+            Log.e(TAG, "[platform] picked open failed", e);
+        }
     }
 
     @Override
