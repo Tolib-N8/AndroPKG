@@ -9,6 +9,16 @@ int register_android_opengl_jni_EGL14(JNIEnv* env);
 int register_android_opengl_jni_EGLExt(JNIEnv* env);
 int register_android_opengl_jni_GLES20(JNIEnv* env);
 int register_android_opengl_jni_GLES30(JNIEnv* env);
+int register_android_opengl_jni_GLES10(JNIEnv* env);
+int register_android_opengl_jni_GLES10Ext(JNIEnv* env);
+int register_android_opengl_jni_GLES11(JNIEnv* env);
+int register_android_opengl_jni_GLES11Ext(JNIEnv* env);
+int register_android_opengl_jni_GLES31(JNIEnv* env);
+int register_android_opengl_jni_GLES31Ext(JNIEnv* env);
+int register_android_opengl_jni_GLES32(JNIEnv* env);
+namespace android {
+int register_android_opengl_classes(JNIEnv* env);  // GLUtils, ETC1, Visibility
+}
 int register_com_google_android_gles_jni_EGLImpl(JNIEnv* env);
 int register_com_google_android_gles_jni_GLImpl(JNIEnv* env);
 
@@ -19,6 +29,12 @@ extern "C" __attribute__((visibility("default"))) int andropkg_register_opengl(J
   } regs[] = {
       {"EGL14", register_android_opengl_jni_EGL14},   {"EGLExt", register_android_opengl_jni_EGLExt},
       {"GLES20", register_android_opengl_jni_GLES20}, {"GLES30", register_android_opengl_jni_GLES30},
+      {"GLES10", register_android_opengl_jni_GLES10}, {"GLES10Ext", register_android_opengl_jni_GLES10Ext},
+      {"GLES11", register_android_opengl_jni_GLES11}, {"GLES11Ext", register_android_opengl_jni_GLES11Ext},
+      // (GLES 3.1 and 3.2: no context offers them; the classes load, as on a device without.)
+      {"GLES31", register_android_opengl_jni_GLES31}, {"GLES31Ext", register_android_opengl_jni_GLES31Ext},
+      {"GLES32", register_android_opengl_jni_GLES32},
+      {"GLUtils", android::register_android_opengl_classes},
       {"EGLImpl", register_com_google_android_gles_jni_EGLImpl},
       {"GLImpl", register_com_google_android_gles_jni_GLImpl},
   };

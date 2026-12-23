@@ -29,6 +29,7 @@
 void andropkg_bind_notifications(JNIEnv* env, jclass c);  // notifications.mm
 void andropkg_bind_host_bridge(JNIEnv* env, jclass c);    // host_bridge.mm
 void andropkg_bind_camera(JNIEnv* env, jclass c);  // camera.mm
+void andropkg_bind_legacy_camera(JNIEnv* env, jclass c);  // legacy_camera.cc
 
 namespace {
 
@@ -775,6 +776,10 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
   if (jclass h = LoadServicesClass(env, "dev.andropkg.system.CameraHal")) {
     andropkg_bind_camera(env, h);  // (camera.mm)
     env->DeleteLocalRef(h);
+  }
+  if (jclass l = LoadServicesClass(env, "dev.andropkg.system.LegacyCamera")) {
+    andropkg_bind_legacy_camera(env, l);  // (legacy_camera.cc)
+    env->DeleteLocalRef(l);
   }
   InstallRemoteCommands();
   env->CallStaticVoidMethod(c, env->GetStaticMethodID(c, "onHostReady", "()V"));

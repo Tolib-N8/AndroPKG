@@ -10,19 +10,19 @@
 //   * PRIVATE: counted, but opaque (getPlanes() is empty on Android too).
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
-#import <VideoToolbox/VideoToolbox.h>
 
-#include <arm_neon.h>
 #include <dlfcn.h>
 #include <jni.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <vector>
 
 #include "../graphics/surface_consumer.h"
+#include "frame_convert.h"
 #include "jni_defaults.h"
 
 namespace {
@@ -61,8 +61,7 @@ struct Reader {
   std::vector<Frame*> pool;   // released, to be reused
   int acquired = 0;
   std::mutex producing;  // one frame at a time; taken before `lock`
-  VTPixelTransferSessionRef transfer = nullptr;
-  CVPixelBufferRef scratch = nullptr;
+  std::unique_ptr<FrameConverter> converter = std::make_unique<FrameConverter>();
 
   void Close(JNIEnv* env) {
     std::scoped_lock g(producing, lock);
@@ -73,13 +72,7 @@ struct Reader {
     for (Frame* f : pool) delete f;
     queue.clear();
     pool.clear();
-    if (transfer) {
-      VTPixelTransferSessionInvalidate(transfer);
-      CFRelease(transfer);
-      transfer = nullptr;
-    }
-    if (scratch) CVPixelBufferRelease(scratch);
-    scratch = nullptr;
+    converter.reset();
   }
 
   Frame* Take() {
@@ -94,51 +87,9 @@ struct Reader {
     else delete f;
   }
 
-  // The frame at the reader's size (its centre, if the aspect ratio differs) as `type`.
-  CVPixelBufferRef Convert(CVPixelBufferRef in, OSType type) {
-    if (!scratch || CVPixelBufferGetPixelFormatType(scratch) != type) {
-      if (scratch) CVPixelBufferRelease(scratch);
-      scratch = nullptr;
-      NSDictionary* attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
-      if (CVPixelBufferCreate(nullptr, width, height, type, (__bridge CFDictionaryRef)attrs, &scratch) != kCVReturnSuccess) {
-        return nullptr;
-      }
-    }
-    if (!transfer) {
-      if (VTPixelTransferSessionCreate(nullptr, &transfer) != noErr) return nullptr;
-      VTSessionSetProperty(transfer, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Trim);
-      VTSessionSetProperty(transfer, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
-    }
-    OSStatus st = VTPixelTransferSessionTransferImage(transfer, in, scratch);
-    if (st != noErr) {
-      NSLog(@"andropkg: ImageReader: frame conversion failed (%d)", (int)st);
-      return nullptr;
-    }
-    return scratch;
-  }
-
   bool FillYuv(Frame* f, CVPixelBufferRef in) {
-    CVPixelBufferRef pb = Convert(in, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-    if (!pb || CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return false;
-    int cw = (width + 1) / 2, ch = (height + 1) / 2;
-    f->data.resize(static_cast<size_t>(width) * height + static_cast<size_t>(cw) * 2 * ch);
-    uint8_t* dst = f->data.data();
-    const auto* y = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
-    size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
-    for (int r = 0; r < height; r++, dst += width) memcpy(dst, y + r * ys, width);
-    const auto* uv = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
-    size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-    for (int r = 0; r < ch; r++, dst += cw * 2) {  // UV -> VU
-      const uint8_t* src = uv + r * uvs;
-      int x = 0;
-      for (; x + 16 <= cw * 2; x += 16) vst1q_u8(dst + x, vrev16q_u8(vld1q_u8(src + x)));
-      for (; x < cw * 2; x += 2) {
-        dst[x] = src[x + 1];
-        dst[x + 1] = src[x];
-      }
-    }
-    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    return true;
+    f->data.resize(FrameConverter::Nv21Size(width, height));
+    return converter->Nv21(in, width, height, f->data.data());
   }
 
   bool FillRgba(Frame* f, const andropkg_surface_frame& in) {
@@ -148,7 +99,8 @@ struct Reader {
       memcpy(f->data.data(), in.rgba, f->data.size());
       return true;
     }
-    CVPixelBufferRef pb = Convert(static_cast<CVPixelBufferRef>(in.pixel_buffer), kCVPixelFormatType_32BGRA);
+    CVPixelBufferRef pb = converter->Convert(static_cast<CVPixelBufferRef>(in.pixel_buffer), width, height,
+                                             kCVPixelFormatType_32BGRA);
     if (!pb || CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return false;
     const auto* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pb));
     size_t stride = CVPixelBufferGetBytesPerRow(pb);

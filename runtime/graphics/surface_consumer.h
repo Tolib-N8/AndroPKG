@@ -41,8 +41,8 @@ void andropkg_surface_detach_consumer(int64_t surface);
 // A new android.view.Surface for it.
 jobject andropkg_surface_to_java(JNIEnv* env, int64_t surface);
 
-// A decoded video frame (32BGRA CVPixelBufferRef): shown as it is.
-void andropkg_surface_post_pixel_buffer(int64_t surface, void* pixel_buffer);
+// A decoded video frame (32BGRA CVPixelBufferRef): shown as it is. timestamp_ns < 0: now.
+void andropkg_surface_post_pixel_buffer(int64_t surface, void* pixel_buffer, int64_t timestamp_ns);
 // A camera frame (32BGRA) for a stream of stream_w x stream_h: the centre of the frame with the
 // stream's aspect ratio. On a window or SurfaceTexture it is turned `rotation` degrees clockwise,
 // then mirrored, as the camera service's buffer transform does; an ImageReader gets it as the

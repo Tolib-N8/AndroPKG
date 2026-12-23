@@ -7,6 +7,7 @@
 // by name, ndk_gl_proc) except where the calling conventions differ (below).
 // macOS (development loop): OpenGL 2.1 (legacy CGL profile) stands in for GLES 2.0 — GLSL ES
 // 1.00 shaders are rewritten to GLSL 1.20, the few ES-only entry points are emulated.
+// Both: external textures (GL_TEXTURE_EXTERNAL_OES) are emulated with 2D ones (external.mm).
 //
 // A window surface is an offscreen framebuffer (color + depth/stencil renderbuffers): the app's
 // framebuffer 0 is mapped onto it (glBindFramebuffer), and eglSwapBuffers reads it back into the
@@ -39,6 +40,8 @@
 
 #include <android/log.h>
 
+#include "external.h"
+
 #define NDK_EXPORT __attribute__((visibility("default")))
 #define NDK_LOG_INFO ANDROID_LOG_INFO
 #define NDK_LOG_WARN ANDROID_LOG_WARN
@@ -63,6 +66,7 @@ static struct {
     int32_t (*getWidth)(void *), (*getHeight)(void *);
     int32_t (*lock)(void *, NdkWindowBuffer *, void *), (*unlockAndPost)(void *);
     int32_t (*setGeometry)(void *, int32_t, int32_t, int32_t);
+    void (*setTimestamp)(void *, int64_t);
 } W;
 static void *g_gl;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
@@ -72,6 +76,7 @@ static void init_once(void) {
     W.lock = dlsym(RTLD_DEFAULT, "ANativeWindow_lock");
     W.unlockAndPost = dlsym(RTLD_DEFAULT, "ANativeWindow_unlockAndPost");
     W.setGeometry = dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersGeometry");
+    W.setTimestamp = dlsym(RTLD_DEFAULT, "andropkg_window_set_timestamp");
     g_gl = dlopen(GL_FRAMEWORK, RTLD_NOW | RTLD_GLOBAL);
     if (!g_gl) ndk_log(NDK_LOG_ERROR, "GLES: %s", dlerror());
 }
@@ -127,6 +132,7 @@ typedef struct Context {
     CGLContextObj cgl;
 #endif
     bool viewport_set;
+    External *external;
 } Context;
 
 typedef struct Surface {
@@ -360,6 +366,7 @@ NDK_EXPORT EGLContext bionic_eglCreateContext(EGLDisplay d, EGLConfig config, EG
     }
     CGLDestroyPixelFormat(pf);
 #endif
+    ctx->external = external_new(sh ? sh->external : NULL, version);
     ndk_log(NDK_LOG_INFO, "EGL: context GLES %d (config %d)", version, c ? c->id : 0);
     return (EGLContext)ctx;
 }
@@ -374,6 +381,7 @@ NDK_EXPORT EGLBoolean bionic_eglDestroyContext(EGLDisplay d, EGLContext context)
 #else
     CGLDestroyContext(ctx->cgl);
 #endif
+    external_free(ctx->external);
     free(ctx);
     return EGL_TRUE;
 }
@@ -540,6 +548,8 @@ NDK_EXPORT EGLBoolean bionic_eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSu
     return EGL_TRUE;
 }
 
+External *external_current(void) { return t_ctx ? t_ctx->external : NULL; }
+NDK_EXPORT void *andropkg_gl_current_context(void) { return t_ctx; }
 NDK_EXPORT EGLContext bionic_eglGetCurrentContext(void) { return t_ctx ? (EGLContext)t_ctx : EGL_NO_CONTEXT; }
 NDK_EXPORT EGLDisplay bionic_eglGetCurrentDisplay(void) { return t_ctx ? DPY : EGL_NO_DISPLAY; }
 NDK_EXPORT EGLSurface bionic_eglGetCurrentSurface(EGLint which) {
@@ -640,7 +650,11 @@ NDK_EXPORT EGLBoolean bionic_eglSwapInterval(EGLDisplay d, EGLint interval) {
     if (t_draw) t_draw->interval = interval < 0 ? 0 : interval;
     return EGL_TRUE;
 }
-NDK_EXPORT EGLBoolean bionic_eglPresentationTimeANDROID(EGLDisplay d, EGLSurface s, EGLnsecsANDROID t) {
+NDK_EXPORT EGLBoolean bionic_eglPresentationTimeANDROID(EGLDisplay d, EGLSurface surface, EGLnsecsANDROID t) {
+    if (!dpy_ok(d)) return EGL_FALSE;
+    Surface *s = (Surface *)surface;
+    if (!s) return fail(EGL_BAD_SURFACE);
+    if (s->window && W.setTimestamp) W.setTimestamp(s->window, t);
     return EGL_TRUE;
 }
 NDK_EXPORT EGLBoolean bionic_eglWaitGL(void) { if (t_ctx) glFinish(); return EGL_TRUE; }
@@ -737,11 +751,13 @@ NDK_EXPORT const GLubyte *bionic_glGetString(GLenum name) {
     case GL_EXTENSIONS:
         return (const GLubyte *)"GL_OES_vertex_array_object GL_OES_standard_derivatives GL_OES_texture_npot "
                                 "GL_OES_depth24 GL_OES_packed_depth_stencil GL_OES_rgb8_rgba8 "
-                                "GL_OES_element_index_uint GL_EXT_texture_format_BGRA8888";
+                                "GL_OES_element_index_uint GL_EXT_texture_format_BGRA8888 "
+                                "GL_OES_EGL_image_external GL_OES_EGL_image_external_essl3";
     }
     return glGetString(name);
 }
 NDK_EXPORT void bionic_glGetIntegerv(GLenum name, GLint *v) {
+    if (external_get_integer(name, v)) return;
     switch (name) {
     case 0x8DFB: glGetIntegerv(GL_MAX_VERTEX_UNIFORM_COMPONENTS, v); *v /= 4; return;   // MAX_VERTEX_UNIFORM_VECTORS
     case 0x8DFD: glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_COMPONENTS, v); *v /= 4; return; // MAX_FRAGMENT_UNIFORM_VECTORS
@@ -785,6 +801,7 @@ NDK_EXPORT void bionic_glShaderSource(GLuint shader, GLsizei count, const GLchar
         p += n;
     }
     *p = 0;
+    external_shader_source(shader, src);
     if (strstr(src, "#version 300") || strstr(src, "#version 310") || strstr(src, "#version 320"))
         ndk_log(NDK_LOG_WARN, "GLES: GLSL ES 3.x shader on the macOS GLES 2.0 stand-in");
     static const char kHeader[] = "#version 120\n#define lowp\n#define mediump\n#define highp\n";

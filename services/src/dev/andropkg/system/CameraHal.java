@@ -7,7 +7,8 @@ import android.view.Surface;
 
 /**
  * One open camera of the host (runtime/media/camera.mm registers the natives): frames as the
- * sensor sees them, and photos. CameraDeviceUserImpl speaks Camera2 on top of it.
+ * sensor sees them, and photos. CameraDeviceUserImpl speaks Camera2 on top of it, LegacyCamera
+ * the old android.hardware.Camera.
  */
 final class CameraHal {
     private static final String TAG = "andropkg-camera";
@@ -24,7 +25,11 @@ final class CameraHal {
         /** On the camera's frame thread; the frame may be posted to surfaces (post) until it returns. */
         void onFrame(long timestampNs, boolean focusing, long exposureNs, int iso);
 
+        /** A photo for a surface is there. */
         void onPicture(int id, boolean ok);
+
+        /** A photo taken without a surface; null if it failed. */
+        default void onJpeg(int id, byte[] jpeg) {}
 
         void onError(boolean notAllowed);
     }
@@ -140,12 +145,23 @@ final class CameraHal {
     /** Focuses (and exposes) at a point, 0..1 in the sensor's picture: once, or from now on. */
     void focus(float x, float y, boolean continuous) { nativeFocus(handle, x, y, continuous); }
 
-    /** In onFrame: the frame goes to `surface` as a stream of width x height. */
-    void post(Surface surface, int width, int height, long timestampNs) {
-        nativePost(handle, surface, width, height, timestampNs);
+    /**
+     * In onFrame: the frame goes to `surface` as a stream of width x height, turned `rotation`
+     * degrees clockwise and then mirrored.
+     */
+    void post(Surface surface, int width, int height, int rotation, boolean mirror, long timestampNs) {
+        nativePost(handle, surface, width, height, rotation, mirror, timestampNs);
     }
 
-    /** A JPEG for `surface`; onPicture(id) follows once it is there. False if it cannot be taken. */
+    /** In onFrame: the frame as the sensor sees it, as NV21 or YV12. False if `to` is too small. */
+    boolean copy(byte[] to, int width, int height, boolean yv12) {
+        return nativeCopy(handle, to, width, height, yv12);
+    }
+
+    /**
+     * A JPEG for `surface`; onPicture(id) follows once it is there. Without a surface, onJpeg(id)
+     * has it. False if it cannot be taken.
+     */
     boolean takePicture(int id, Surface surface, int width, int height, int quality, int orientation, int flash,
             long timestampNs) {
         return nativeTakePicture(handle, id, surface, width, height, quality, orientation, flash, timestampNs);
@@ -160,6 +176,8 @@ final class CameraHal {
 
     private void onPicture(int id, boolean ok) { client.onPicture(id, ok); }
 
+    private void onJpeg(int id, byte[] jpeg) { client.onJpeg(id, jpeg); }
+
     private void onError(boolean notAllowed) { client.onError(notAllowed); }
 
     private static native int[] nativeList();
@@ -171,7 +189,9 @@ final class CameraHal {
     private static native void nativeStop(long handle);
     private static native void nativeControls(long handle, float zoom, float ev, boolean torch, boolean aeLock);
     private static native void nativeFocus(long handle, float x, float y, boolean continuous);
-    private static native void nativePost(long handle, Surface surface, int width, int height, long timestampNs);
+    private static native void nativePost(long handle, Surface surface, int width, int height, int rotation,
+            boolean mirror, long timestampNs);
+    private static native boolean nativeCopy(long handle, byte[] to, int width, int height, boolean yv12);
     private static native boolean nativeTakePicture(long handle, int id, Surface surface, int width, int height,
             int quality, int orientation, int flash, long timestampNs);
     private static native boolean nativeTorch(int index, boolean on);

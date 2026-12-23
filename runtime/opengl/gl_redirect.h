@@ -1,8 +1,8 @@
 // andropkg: force-included into the framework's GL JNI (android.opengl.*, gles_jni.*).
 // EGL is ours (egl.m, bionic_egl*); the GL entry points are the platform's, except the ones egl.m
-// wraps: framebuffer 0 is the current surface's FBO, and on macOS the GLES 2.0 stand-in
-// (OpenGL 2.1) needs its emulated entry points. (The AAPCS64 stack-slot wrappers are for
-// Android callers only and are not redirected.)
+// and external.mm wrap: framebuffer 0 is the current surface's FBO, external textures are
+// emulated, and on macOS the GLES 2.0 stand-in (OpenGL 2.1) needs its emulated entry points.
+// (The AAPCS64 stack-slot wrappers are for Android callers only and are not redirected.)
 #pragma once
 #include <TargetConditionals.h>
 
@@ -44,17 +44,33 @@
 #define eglWaitNative bionic_eglWaitNative
 
 #define glBindFramebuffer bionic_glBindFramebuffer
+#define glBindTexture bionic_glBindTexture
+#define glDeleteTextures bionic_glDeleteTextures
+#define glDrawArrays bionic_glDrawArrays
+#define glDrawElements bionic_glDrawElements
+#define glGetActiveUniform bionic_glGetActiveUniform
+#define glGetIntegerv bionic_glGetIntegerv
+#define glGetString bionic_glGetString
+#define glGetTexParameterfv bionic_glGetTexParameterfv
+#define glGetTexParameteriv bionic_glGetTexParameteriv
+#define glLinkProgram bionic_glLinkProgram
+#define glShaderSource bionic_glShaderSource
+#define glTexParameterf bionic_glTexParameterf
+#define glTexParameterfv bionic_glTexParameterfv
+#define glTexParameteri bionic_glTexParameteri
+#define glTexParameteriv bionic_glTexParameteriv
 #if TARGET_OS_IPHONE
+#define glDrawArraysInstanced bionic_glDrawArraysInstanced
+#define glDrawElementsInstanced bionic_glDrawElementsInstanced
+#define glDrawRangeElements bionic_glDrawRangeElements
+#define glGetStringi bionic_glGetStringi
 #define glInvalidateFramebuffer bionic_glInvalidateFramebuffer
 #define glDiscardFramebufferEXT bionic_glDiscardFramebufferEXT
 #else
-#define glGetString bionic_glGetString
-#define glGetIntegerv bionic_glGetIntegerv
 #define glClearDepthf bionic_glClearDepthf
 #define glDepthRangef bionic_glDepthRangef
 #define glReleaseShaderCompiler bionic_glReleaseShaderCompiler
 #define glShaderBinary bionic_glShaderBinary
 #define glGetShaderPrecisionFormat bionic_glGetShaderPrecisionFormat
-#define glShaderSource bionic_glShaderSource
 #define glTexImage2D bionic_glTexImage2D
 #endif

@@ -296,9 +296,9 @@ class PcmBackend {
 
 // window_jni.cc (libandroid_runtime): shows a decoded frame on a Surface (its mNativeObject).
 static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
-  using Post = void (*)(int64_t, void*);
+  using Post = void (*)(int64_t, void*, int64_t);
   static Post post = reinterpret_cast<Post>(dlsym(RTLD_DEFAULT, "andropkg_surface_post_pixel_buffer"));
-  if (post) post(surface, frame);
+  if (post) post(surface, frame, -1);
 }
 
 @interface AndropkgPlayer : NSObject {

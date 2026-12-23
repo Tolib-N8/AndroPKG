@@ -49,9 +49,9 @@ the memory of a native app.
 | **Runtime** | Android 14 ART + libcore on iOS. nterp assembly interpreter, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
 | **Framework** | `framework.jar` and `framework-res` in one process. Activities, fragments, services, broadcasts, content providers, settings, accounts, keystore, notifications. |
 | **UI** | Views and Jetpack Compose. Multi-touch with batched history, the iOS keyboard as the IME, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur. |
-| **Graphics** | hwui draws through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`. GLES 2/3 for NDK and `GLSurfaceView`. `SurfaceView`, `TextureView`, `SurfaceTexture`. |
+| **Graphics** | hwui draws through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`. GLES 2/3 for NDK and `GLSurfaceView`. `SurfaceView`, `TextureView`, and `SurfaceTexture` as an external texture. |
 | **Native code** | Unmodified NDK `.so` files: ELF in Mach-O, bionic ABI on Darwin, TLS, syscall trampolines, libraries built for 4 KB pages relaid out for 16 KB pages. |
-| **Media** | `MediaCodec`:<br>• AAC, MP3, Opus, Vorbis.<br>• **H.264 and HEVC through VideoToolbox**, zero-copy to the GPU.<br><br>`MediaExtractor` for MP4/Ogg, and `MediaPlayer`/`VideoView`.<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** on AVCaptureSession: previews, YUV analysis, photos. |
+| **Media** | `MediaCodec`:<br>• AAC, MP3, Opus, Vorbis.<br>• **H.264 and HEVC through VideoToolbox**, zero-copy to the GPU.<br><br>`MediaExtractor` for MP4/Ogg, and `MediaPlayer`/`VideoView`.<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** and the old `Camera` API on AVCaptureSession: previews (also as OpenGL textures), YUV analysis, photos. |
 | **Web** | `android.webview.WebView` on WKWebView: JavaScript bridge, cookies, navigation callbacks. |
 | **System apps** | Intents for Android's system apps open iOS's screens: links in Safari, browser sign-in (AppAuth, Custom Tabs), the share sheet, Quick Look, Photos, Camera, and the Storage Access Framework on Files. |
 | **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets, TLS (Conscrypt/BoringSSL). |
@@ -227,7 +227,7 @@ The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In s
 - 🔜 **Next:**
   - AOT compilation (dex2oat output signed like `.so` files) and a boot image for instant start;
   - wider app compatibility from a corpus of popular APKs;
-  - the old camera API and OpenGL previews, notifications on iOS.
+  - recording video, notifications on iOS.
 
 ## Limitations
 

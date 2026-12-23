@@ -178,6 +178,23 @@ for want in 135,480=ffffff 405,480=ff0000 405,840=00ff00 135,840=0000ff \
   grep -qF "test: pixel ${want%=*} = ${want#*=}" "$log/camera.log" || fail "camera: pixel $want" camera
 done
 echo "ok   camera checks"
+# android.hardware.Camera on the test camera: the back camera's preview in an OpenGL texture (left;
+# right: a bitmap's), preview callbacks, focus, a photo; then the front camera's on a SurfaceView.
+ANDROPKG_TEST_CAMERA=ask ANDROPKG_TEST_SCRIPT="wait 5000; pixel 135,480; pixel 405,480; pixel 405,840; pixel 135,840; pixel 810,600; tap 540,2000; wait 2500; pixel 135,1280; pixel 405,1280; pixel 405,1640; pixel 135,1640; exit" \
+  run oldcamera "test: script done" $(apk oldcamera)
+for want in "cameras=2" "0 facing=0 orientation=90" "1 facing=1 orientation=270" "without permission: Fail to connect" \
+            "bad size: setParameters failed" "set 640x480 area=Rect(-100, -100 - 100, 100) format=17" \
+            "external extension=true" "bindings apart=true" "nv21 460800 RGBW" "texture WRGB error=0" "texture fps=" \
+            "focused=true" "shutter" "photo 1920x1440 orientation=6 RGBW" "back camera done" "after release: Camera is being used" \
+            "yv12 460800 RGBW"; do
+  grep -qF "[oldcam] $want" "$log/oldcamera.log" || fail "oldcamera: $want" oldcamera
+done
+grep -qF "[oldcam] WRONG" "$log/oldcamera.log" && fail "oldcamera: $(grep -F "[oldcam] WRONG" "$log/oldcamera.log" | head -1)" oldcamera
+for want in 135,480=ffffff 405,480=ff0000 405,840=00ff00 135,840=0000ff 810,600=ffff00 \
+            135,1280=0000ff 405,1280=00ff00 405,1640=ff0000 135,1640=ffffff; do
+  grep -qF "test: pixel ${want%=*} = ${want#*=}" "$log/oldcamera.log" || fail "oldcamera: pixel $want" oldcamera
+done
+echo "ok   oldcamera checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.
@@ -231,9 +248,16 @@ ANDROPKG_VDEX_CACHE=1 ANDROPKG_VDEX_DELAY_MS=200 ANDROPKG_TEST_SCRIPT="wait 4000
 ANDROPKG_VDEX_CACHE=1 ANDROPKG_TEST_SCRIPT="exit" run vdex-read "test: script done" -verbose:oat $(roapk)
 grep -qE "Successfully loaded .*test-readonly@hello.apk@classes.vdex" "$log/vdex-read.log" || fail "vdex-read: cache not used" vdex-read
 echo "ok   verification cache used"
-ANDROPKG_TEST_SCRIPT="wait 3000; pixel 540,1200; pixel 30,1200" run glsurface "test: script done" $(apk glsurface)
+# Then textures off screen: GLUtils, ETC1, and SurfaceTexture (a canvas, a video) as external ones.
+ANDROPKG_TEST_SCRIPT="wait 5000; pixel 540,1200; pixel 30,1200" run glsurface "test: script done" $(apk glsurface)
 for want in "\[glsv\] center=ff00ff error=0" "\[glsv\] fps=(5[5-9]|6[0-5])" "test: pixel 540,1200 = ff00ff" \
-    "test: pixel 30,1200 = 00ff00"; do
+    "test: pixel 30,1200 = 00ff00" "\[gltex\] no context: Unable to update" \
+    "\[gltex\] bitmap ARGB_8888 RGBW part=RGYW format=true" "\[gltex\] bitmap RGB_565 RGBW part=RGYW format=true" \
+    "\[gltex\] etc1 bytes=320 close=true header=true 30x18" \
+    "\[gltex\] canvas 100x60 RGBW 2d=YYYY again=RGBW upside down=WBGR bound=true" "\[gltex\] uniform external=true" \
+    "\[gltex\] deleted=true" "\[gltex\] attached MMMM" "\[gltex\] rendered RGBW at 12345678" \
+    "\[gltex\] video frames=30 timestamps=30 yellow=30" \
+    "\[gltex\] done error=0"; do
   grep -qE "$want" "$log/glsurface.log" || fail "glsurface: $want" glsurface
 done
 echo "ok   glsurface checks"

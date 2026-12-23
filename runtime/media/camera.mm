@@ -31,12 +31,14 @@
 #include <vector>
 
 #include "../graphics/surface_consumer.h"
+#include "frame_convert.h"
 
 namespace {
 
 JavaVM* gVm;
 jmethodID gOnFrame;    // CameraHal: void onFrame(long timestampNs, boolean focusing, long exposureNs, int iso)
 jmethodID gOnPicture;  // void onPicture(int id, boolean ok)
+jmethodID gOnJpeg;     // void onJpeg(int id, byte[] jpeg)
 jmethodID gOnError;    // void onError(boolean notAllowed)
 jclass gHalClass;
 jmethodID gOnPermission;  // static void onPermission()
@@ -550,10 +552,15 @@ class Camera : public std::enable_shared_from_this<Camera> {
   }
 
   // On the frame thread, inside onFrame: the frame being handled goes to a surface.
-  void Post(int64_t surface, int w, int h, int64_t ts) {
-    if (current_) {
-      andropkg_surface_post_camera_frame(surface, current_, w, h, info_.orientation, info_.front, ts);
-    }
+  void Post(int64_t surface, int w, int h, int rotation, bool mirror, int64_t ts) {
+    if (current_) andropkg_surface_post_camera_frame(surface, current_, w, h, rotation, mirror, ts);
+  }
+
+  // Likewise, as the sensor sees it, into an app's NV21 or YV12 buffer. False: too small.
+  bool Copy(uint8_t* dst, size_t size, int w, int h, bool yv12) {
+    if (!current_ || size < (yv12 ? FrameConverter::Yv12Size(w, h) : FrameConverter::Nv21Size(w, h))) return false;
+    if (!converter_) converter_ = std::make_unique<FrameConverter>();
+    return yv12 ? converter_->Yv12(current_, w, h, dst) : converter_->Nv21(current_, w, h, dst);
   }
 
   void TakePicture(int id, int64_t surface, int w, int h, int quality, int orientation, int flash, int64_t ts) {
@@ -569,8 +576,18 @@ class Camera : public std::enable_shared_from_this<Camera> {
         }
         Attached a("CameraPicture");
         if (!a.env) return;
-        if (jpeg) andropkg_surface_post_blob(surface, jpeg.bytes, jpeg.length, ts);
-        a.env->CallVoidMethod(self->callback_, gOnPicture, id, static_cast<jboolean>(jpeg != nil));
+        if (surface == 0) {
+          jbyteArray bytes = jpeg ? a.env->NewByteArray(static_cast<jsize>(jpeg.length)) : nullptr;
+          if (bytes) {
+            a.env->SetByteArrayRegion(bytes, 0, static_cast<jsize>(jpeg.length), static_cast<const jbyte*>(jpeg.bytes));
+          }
+          a.env->ExceptionClear();
+          a.env->CallVoidMethod(self->callback_, gOnJpeg, id, bytes);
+          if (bytes) a.env->DeleteLocalRef(bytes);
+        } else {
+          if (jpeg) andropkg_surface_post_blob(surface, jpeg.bytes, jpeg.length, ts);
+          a.env->CallVoidMethod(self->callback_, gOnPicture, id, static_cast<jboolean>(jpeg != nil));
+        }
         ReportException(a.env);
       }
     };
@@ -660,6 +677,7 @@ class Camera : public std::enable_shared_from_this<Camera> {
   CVPixelBufferRef next_ = nullptr;
   int64_t nextTimestamp_ = 0;
   CVPixelBufferRef current_ = nullptr;  // the frame thread's
+  std::unique_ptr<FrameConverter> converter_;
   int testRun_ = 0;  // the test camera's frames are those of the latest Start
   bool closed_ = false;
 };
@@ -720,14 +738,23 @@ void c_controls(JNIEnv*, jclass, jlong handle, jfloat zoom, jfloat ev, jboolean 
 void c_focus(JNIEnv*, jclass, jlong handle, jfloat x, jfloat y, jboolean continuous) {
   if (auto c = Get(handle)) c->Focus(x, y, continuous);
 }
-void c_post(JNIEnv* env, jclass, jlong handle, jobject surface, jint w, jint h, jlong ts) {
-  if (auto c = Get(handle)) c->Post(andropkg_surface_of(env, surface), w, h, ts);
+void c_post(JNIEnv* env, jclass, jlong handle, jobject surface, jint w, jint h, jint rotation, jboolean mirror, jlong ts) {
+  if (auto c = Get(handle)) c->Post(andropkg_surface_of(env, surface), w, h, rotation, mirror, ts);
+}
+jboolean c_copy(JNIEnv* env, jclass, jlong handle, jbyteArray to, jint w, jint h, jboolean yv12) {
+  auto c = Get(handle);
+  if (!c || w <= 0 || h <= 0) return JNI_FALSE;
+  jbyte* bytes = env->GetByteArrayElements(to, nullptr);
+  if (!bytes) return JNI_FALSE;
+  bool ok = c->Copy(reinterpret_cast<uint8_t*>(bytes), static_cast<size_t>(env->GetArrayLength(to)), w, h, yv12);
+  env->ReleaseByteArrayElements(to, bytes, ok ? 0 : JNI_ABORT);
+  return ok;
 }
 jboolean c_takePicture(JNIEnv* env, jclass, jlong handle, jint id, jobject surface, jint w, jint h, jint quality,
                        jint orientation, jint flash, jlong ts) {
   auto c = Get(handle);
   int64_t s = andropkg_surface_of(env, surface);
-  if (!c || s == 0) return JNI_FALSE;
+  if (!c || (surface && s == 0)) return JNI_FALSE;
   c->TakePicture(id, s, w, h, quality, orientation, flash, ts);
   return JNI_TRUE;
 }
@@ -793,7 +820,8 @@ void andropkg_bind_camera(JNIEnv* env, jclass c) {
       M("nativeStop", "(J)V", c_stop),
       M("nativeControls", "(JFFZZ)V", c_controls),
       M("nativeFocus", "(JFFZ)V", c_focus),
-      M("nativePost", "(JLandroid/view/Surface;IIJ)V", c_post),
+      M("nativePost", "(JLandroid/view/Surface;IIIZJ)V", c_post),
+      M("nativeCopy", "(J[BIIZ)Z", c_copy),
       M("nativeTakePicture", "(JILandroid/view/Surface;IIIIIJ)Z", c_takePicture),
       M("nativeTorch", "(IZ)Z", c_torch),
   };
@@ -806,6 +834,7 @@ void andropkg_bind_camera(JNIEnv* env, jclass c) {
   env->GetJavaVM(&gVm);
   gOnFrame = env->GetMethodID(c, "onFrame", "(JZJI)V");
   gOnPicture = env->GetMethodID(c, "onPicture", "(IZ)V");
+  gOnJpeg = env->GetMethodID(c, "onJpeg", "(I[B)V");
   gOnError = env->GetMethodID(c, "onError", "(Z)V");
   gHalClass = static_cast<jclass>(env->NewGlobalRef(c));
   gOnPermission = env->GetStaticMethodID(c, "onPermission", "()V");

@@ -714,10 +714,10 @@ class VideoDecoder {
 
 // window_jni.cc (libandroid_runtime, loaded first): shows a decoded frame on a Surface (its
 // mNativeObject).
-void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
-  using Post = void (*)(int64_t, void*);
+void PostToSurface(int64_t surface, CVPixelBufferRef frame, int64_t timestampNs) {
+  using Post = void (*)(int64_t, void*, int64_t);
   static Post post = reinterpret_cast<Post>(dlsym(RTLD_DEFAULT, "andropkg_surface_post_pixel_buffer"));
-  if (post) post(surface, frame);
+  if (post) post(surface, frame, timestampNs);
 }
 jfieldID gSurfaceNative;  // android.view.Surface.mNativeObject
 
@@ -758,6 +758,7 @@ struct Codec {
   std::unique_ptr<VideoDecoder> vdec;
   int64_t surface = 0;
   CVPixelBufferRef frame[kNumOutput] = {};
+  int64_t framePts[kNumOutput] = {};
   void DropFrames() {
     for (auto& f : frame) {
       if (f) CVPixelBufferRelease(f);
@@ -902,6 +903,7 @@ std::vector<Codec::Ready> FillVideoOutputs(Codec* c) {
     size_t size = f ? (size_t)c->vdec->width * c->vdec->height * 3 / 2 : 0;
     c->outSize[idx] = 0;
     if (f) c->pendingPts = pts;
+    c->framePts[idx] = pts;
     Codec::Ready r{idx, size, pts, flags};
     c->ready.push_back(r);
     made.push_back(r);
@@ -1172,13 +1174,13 @@ jint cs_dequeueOutput(JNIEnv* env, jobject thiz, jobject info, jlong timeoutUs) 
   return r.index;
 }
 
-void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jboolean, jlong) {
+void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jboolean atTime, jlong timeNs) {
   Codec* c = GetCodec(env, thiz);
   if (!c) return;
   std::vector<Codec::Ready> made;
   std::vector<int> resumed;  // held input buffers given back
   CVPixelBufferRef show = nullptr;
-  int64_t surface = 0;
+  int64_t surface = 0, timestampNs = 0;
   {
     std::lock_guard<std::mutex> g(c->lock);
     if (index < 0 || index >= kNumOutput) return;
@@ -1187,6 +1189,7 @@ void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jb
       if (render && c->surface && c->frame[index]) {
         show = c->frame[index];
         surface = c->surface;
+        timestampNs = atTime ? timeNs : c->framePts[index] * 1000;
       } else if (c->frame[index]) {
         CVPixelBufferRelease(c->frame[index]);
       }
@@ -1205,7 +1208,7 @@ void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jb
     }
   }
   if (show) {
-    PostToSurface(surface, show);
+    PostToSurface(surface, show, timestampNs);
     CVPixelBufferRelease(show);
   }
   if (c->async) {

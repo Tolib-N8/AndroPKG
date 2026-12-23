@@ -11,7 +11,10 @@ import java.nio.FloatBuffer;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
-/** GLSurfaceView (EGL10 via gles_jni, GLES20 via android.opengl): a triangle over a green clear. */
+/**
+ * GLSurfaceView (EGL10 via gles_jni, GLES20 via android.opengl): a triangle over a green clear. Then
+ * textures, off screen (Textures).
+ */
 public class MainActivity extends Activity {
     static final String TAG = "GlSurfaceTest";
     GLSurfaceView view;
@@ -20,7 +23,7 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         view = new GLSurfaceView(this);
         view.setEGLContextClientVersion(2);
-        view.setRenderer(new Renderer());
+        view.setRenderer(new Renderer(getApplicationContext()));
         if (System.getProperty("andropkg.test.autofinish") != null) {  // after the pixel checks
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(this::finish, 6000);
         }
@@ -34,6 +37,9 @@ public class MainActivity extends Activity {
         int program, aPos, frames, w, h;
         long t1;
         FloatBuffer tri;
+        final android.content.Context context;
+
+        Renderer(android.content.Context context) { this.context = context; }
 
         static int shader(int type, String src) {
             int s = GLES20.glCreateShader(type);
@@ -79,7 +85,10 @@ public class MainActivity extends Activity {
                         px.get(2) & 0xff, GLES20.glGetError()));
             }
             if (++frames == 1) t1 = System.nanoTime();
-            if (frames == 61) Log.i(TAG, "[glsv] fps=" + Math.round(60e9 / (System.nanoTime() - t1)));
+            if (frames == 61) {
+                Log.i(TAG, "[glsv] fps=" + Math.round(60e9 / (System.nanoTime() - t1)));
+                new Thread(new Textures(context)::run, "textures").start();
+            }
         }
     }
 }

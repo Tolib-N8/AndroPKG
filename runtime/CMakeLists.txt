@@ -216,7 +216,8 @@ target_include_directories(libinput PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen/inpu
 # headers, so the Linux compat include setup does not apply to them).
 add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/notifications.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/host_bridge.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/camera.mm)
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/camera.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/image_reader.mm)
@@ -295,10 +296,14 @@ target_link_libraries(andropkg_ndk PRIVATE andropkg_art libandroid_runtime_dylib
 # ---- EGL + GLES (runtime/opengl): libandropkg_gl -----------------------------------------------
 # EGL 1.4 (egl.m: OpenGL ES/EAGL on iOS, OpenGL 2.1 as a GLES 2.0 stand-in on macOS) for NDK code
 # (libandropkg_ndk resolves bionic_egl*/bionic_gl* here) and the framework's GL JNI (EGL14, EGL10,
-# GLES20/30, GL10), which libandroid_runtime registers at startup through andropkg_register_opengl.
+# GLES10-32, GL10, GLUtils), which libandroid_runtime registers at startup through andropkg_register_opengl.
 set(_gljni ${ANDROPKG_AOSP}/frameworks/base/core/jni)
 add_library(andropkg_gljni OBJECT ${_gljni}/android_opengl_EGL14.cpp ${_gljni}/android_opengl_EGLExt.cpp
+  ${_gljni}/android_opengl_GLES10.cpp ${_gljni}/android_opengl_GLES10Ext.cpp
+  ${_gljni}/android_opengl_GLES11.cpp ${_gljni}/android_opengl_GLES11Ext.cpp
   ${_gljni}/android_opengl_GLES20.cpp ${_gljni}/android_opengl_GLES30.cpp
+  ${_gljni}/android_opengl_GLES31.cpp ${_gljni}/android_opengl_GLES31Ext.cpp ${_gljni}/android_opengl_GLES32.cpp
+  ${_gljni}/android/opengl/util.cpp ${_gljni}/android/opengl/poly_clip.cpp ${CMAKE_CURRENT_SOURCE_DIR}/opengl/etc1.cc
   ${_gljni}/com_google_android_gles_jni_EGLImpl.cpp ${_gljni}/com_google_android_gles_jni_GLImpl.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/opengl/register_opengl.cc)
 target_include_directories(andropkg_gljni BEFORE PRIVATE ${ANDROPKG_AOSP}/frameworks/native/opengl/include)
@@ -307,14 +312,18 @@ target_compile_options(andropkg_gljni PRIVATE $<TARGET_PROPERTY:libandroid_runti
   "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/opengl/gl_redirect.h" -DGL_GLEXT_PROTOTYPES -DEGL_EGLEXT_PROTOTYPES
   -Wno-unused-variable -Wno-unused-but-set-variable)
 set_target_properties(andropkg_gljni PROPERTIES POSITION_INDEPENDENT_CODE ON)
-add_library(andropkg_gl SHARED $<TARGET_OBJECTS:andropkg_gljni> ${CMAKE_CURRENT_SOURCE_DIR}/opengl/egl.m)
+add_library(andropkg_gl SHARED $<TARGET_OBJECTS:andropkg_gljni> ${CMAKE_CURRENT_SOURCE_DIR}/opengl/egl.m
+            ${CMAKE_CURRENT_SOURCE_DIR}/opengl/external.mm)
 set_target_properties(andropkg_gl PROPERTIES OUTPUT_NAME andropkg_gl INSTALL_NAME_DIR "@rpath"
                       BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/opengl/egl.m PROPERTIES
                             COMPILE_OPTIONS "-fno-objc-arc;-Wno-unused-parameter;-fvisibility=hidden")
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/opengl/external.mm PROPERTIES
+                            COMPILE_OPTIONS "-std=gnu++17;-fno-objc-arc;-fvisibility=hidden")
 target_include_directories(andropkg_gl PRIVATE ${ANDROPKG_AOSP}/frameworks/native/opengl/include
                            ${ANDROPKG_AOSP}/system/logging/liblog/include)
-target_link_libraries(andropkg_gl PRIVATE andropkg_art libandroid_runtime_dylib "-framework Foundation")
+target_link_libraries(andropkg_gl PRIVATE andropkg_art libandroid_runtime_dylib "-framework Foundation"
+                      "-framework CoreVideo" "-framework IOSurface")
 # Entry points the framework JNI names but the platform lacks (GLES 1.x extensions; on macOS,
 # GLES 1.x/3.0 beyond OpenGL 2.1): logging stubs, never reached by the contexts offered.
 if(ANDROPKG_PLATFORM STREQUAL "ios")

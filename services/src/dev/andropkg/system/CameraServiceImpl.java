@@ -29,9 +29,19 @@ final class CameraServiceImpl {
         {800, 600}, {720, 480}, {640, 480}, {640, 360}, {352, 288}, {320, 240}, {176, 144},
     };
 
+    /** Who has a camera open: a Camera2 device, or a LegacyCamera. */
+    interface Holder {
+        int cameraId();
+
+        /** Another client takes the camera. */
+        void evict();
+    }
+
+    static final CameraServiceImpl INSTANCE = new CameraServiceImpl();
+
     // Guarded by `this`; the listeners are called on CameraHal.callbackHandler().
     private final Map<IBinder, Object> listeners = new LinkedHashMap<>();
-    private CameraDeviceUserImpl open;
+    private Holder open;
     private int torchOn = -1;
     private final Map<Integer, Object> characteristics = new LinkedHashMap<>();  // CameraMetadataNative
 
@@ -86,28 +96,44 @@ final class CameraServiceImpl {
     public synchronized Object connectDevice(Object callbacks, String cameraId, String opPackage, String featureId,
             int uid, int oomScoreOffset, int targetSdk, boolean overrideToPortrait) {
         int id = parse(cameraId);
+        if (!makeRoom(id)) throw error(ERROR_MAX_CAMERAS_IN_USE, "camera " + open.cameraId() + " is open");
+        CameraDeviceUserImpl device = new CameraDeviceUserImpl(this, id, CameraHal.list()[id], callbacks);
+        opened(device);
+        return device.binder.iface;
+    }
+
+    /**
+     * Whether camera `id` can be opened now. A client that opens its camera again takes it over;
+     * two cameras at once need a multi-camera session, which is not offered
+     * (getConcurrentCameraIds is empty).
+     */
+    synchronized boolean makeRoom(int id) {
         if (open != null) {
-            // A client that opens its camera again takes it over; two cameras at once need a
-            // multi-camera session, which is not offered (getConcurrentCameraIds is empty).
-            if (open.id != id) throw error(ERROR_MAX_CAMERAS_IN_USE, "camera " + open.id + " is open");
+            if (open.cameraId() != id) return false;
             open.evict();
         }
         setTorch(-1);
-        open = new CameraDeviceUserImpl(this, id, CameraHal.list()[id], callbacks);
+        return true;
+    }
+
+    synchronized void opened(Holder holder) {
+        open = holder;
+        int id = holder.cameraId();
+        String cameraId = Integer.toString(id);
         Log.i(TAG, "camera " + id + " opened");
         notifyListeners("onStatusChanged", STATUS_NOT_AVAILABLE, cameraId);
         if (CameraHal.list()[id].flash) notifyListeners("onTorchStatusChanged", TORCH_NOT_AVAILABLE, cameraId);
-        return open.binder.iface;
     }
 
-    /** `device` was disconnected. */
-    synchronized void closed(CameraDeviceUserImpl device) {
-        if (open != device) return;
+    /** `holder` closed its camera. */
+    synchronized void closed(Holder holder) {
+        if (open != holder) return;
         open = null;
-        Log.i(TAG, "camera " + device.id + " closed");
-        String cameraId = Integer.toString(device.id);
+        int id = holder.cameraId();
+        Log.i(TAG, "camera " + id + " closed");
+        String cameraId = Integer.toString(id);
         notifyListeners("onStatusChanged", STATUS_PRESENT, cameraId);
-        if (CameraHal.list()[device.id].flash) notifyListeners("onTorchStatusChanged", TORCH_OFF, cameraId);
+        if (CameraHal.list()[id].flash) notifyListeners("onTorchStatusChanged", TORCH_OFF, cameraId);
     }
 
     // ---- listeners -------------------------------------------------------------------------
@@ -120,12 +146,12 @@ final class CameraServiceImpl {
         for (int i = 0; i < cameras.length; i++) {
             Object s = Hidden.newInstance(statusClass);
             Hidden.setField(s, "cameraId", Integer.toString(i));
-            Hidden.setField(s, "status", open != null && open.id == i ? STATUS_NOT_AVAILABLE : STATUS_PRESENT);
+            Hidden.setField(s, "status", open != null && open.cameraId() == i ? STATUS_NOT_AVAILABLE : STATUS_PRESENT);
             Hidden.setField(s, "unavailablePhysicalCameras", new String[0]);
             Hidden.setField(s, "clientPackage", "");
             Array.set(statuses, i, s);
             if (cameras[i].flash) {
-                int torch = open != null && open.id == i ? TORCH_NOT_AVAILABLE : torchOn == i ? TORCH_ON : TORCH_OFF;
+                int torch = open != null && open.cameraId() == i ? TORCH_NOT_AVAILABLE : torchOn == i ? TORCH_ON : TORCH_OFF;
                 String cameraId = Integer.toString(i);
                 CameraHal.callbackHandler().post(() -> Hidden.call(listener, "onTorchStatusChanged", torch, cameraId));
             }
@@ -149,7 +175,7 @@ final class CameraServiceImpl {
     public synchronized void setTorchMode(String cameraId, boolean on, IBinder client) {
         int id = parse(cameraId);
         if (!CameraHal.list()[id].flash) throw error(ERROR_ILLEGAL_ARGUMENT, "camera " + id + " has no flash");
-        if (open != null) throw error(ERROR_MAX_CAMERAS_IN_USE, "camera " + open.id + " is open");
+        if (open != null) throw error(ERROR_MAX_CAMERAS_IN_USE, "camera " + open.cameraId() + " is open");
         if (on) setTorch(id);
         else if (torchOn == id) setTorch(-1);
     }
@@ -176,7 +202,7 @@ final class CameraServiceImpl {
     // ---- what a camera can do ----------------------------------------------------------------
 
     /** The photo sizes offered: the full one, its 16:9 part, common smaller ones, the stream sizes. */
-    private static List<int[]> photoSizes(CameraHal.Info c) {
+    static List<int[]> photoSizes(CameraHal.Info c) {
         List<int[]> sizes = new ArrayList<>();
         sizes.add(new int[] {c.photoWidth, c.photoHeight});
         int[][] more = {{c.photoWidth, (c.photoWidth * 9 / 16) & ~1}, {3264, 2448}, {2592, 1944}, {2048, 1536}};

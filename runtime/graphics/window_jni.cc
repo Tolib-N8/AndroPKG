@@ -17,6 +17,8 @@
 #include <time.h>
 #include <utils/Looper.h>
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -25,6 +27,7 @@
 #include <thread>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "android_os_MessageQueue.h"
@@ -167,8 +170,8 @@ struct WindowSurface {
   // A surface drawn on the CPU (the NDK's ANativeWindow) has none and keeps `pixels`.
   std::unique_ptr<andropkg_gpu::Buffers> gpu;
   sk_sp<SkImage> gpuFrame;
-  // A decoded video frame (MediaCodec): `videoImage` is `gpuFrame` while it shows `videoBuffer`
-  // (retained), which a canvas in memory copies from directly instead of reading the GPU back.
+  // A video or camera frame: `videoBuffer` (retained) while it is the last one, `videoImage` its
+  // `gpuFrame`. A canvas in memory copies from it directly instead of reading the GPU back.
   sk_sp<SkImage> videoImage;
   CVPixelBufferRef videoBuffer = nullptr;
   void SetVideoBuffer(CVPixelBufferRef pb) {
@@ -184,8 +187,20 @@ struct WindowSurface {
     int rotation = 0;
     bool mirror = false;
   } placement;
+  void Drawn() {  // a frame drawn by the app, all of it shown (locked)
+    placement = {};
+    videoImage.reset();
+    SetVideoBuffer(nullptr);
+    timestampNs = -1;
+    frames++;
+  }
+  int64_t timestampNs = -1;  // the last frame's (its producer's clock; -1: when it was posted)
+  int64_t nextTimestampNs = -1;  // the one eglPresentationTimeANDROID set for the next
   // A SurfaceTexture's buffer: frames posted here notify it instead of a window.
   struct Texture* texture = nullptr;
+  // ...and OpenGL reads them (updateTexImage): Skia needs no image of them.
+  std::atomic<bool> toGl{false};
+  bool gpuLocked = false;  // lockCanvas gave out `gpu`'s back buffer
   // An ImageReader's surface (surface_consumer.h): frames go to `consumer`; no window shows them.
   bool isConsumer = false;
   int format = 1 /* RGBA_8888 */, dataspace = 0;
@@ -201,8 +216,27 @@ struct WindowSurface {
       fn = consumer;
       ctx = consumerCtx;
     }
-    if (f.timestamp_ns == 0) f.timestamp_ns = systemTime(SYSTEM_TIME_MONOTONIC);
+    if (f.timestamp_ns < 0) f.timestamp_ns = systemTime(SYSTEM_TIME_MONOTONIC);
     if (fn) fn(ctx, &f);
+  }
+};
+
+// GPU images taken out of surfaces: let go of under the GPU's lock, as Skia's cache is not
+// thread-safe. That lock goes before a surface's (and a Texture's): declare this before taking them.
+struct Dropped {
+  std::vector<sk_sp<SkImage>> images;
+  void Take(sk_sp<SkImage>* image) {
+    if (*image) images.push_back(std::move(*image));
+    image->reset();
+  }
+  void Take(WindowSurface* s) {
+    Take(&s->gpuFrame);
+    Take(&s->videoImage);
+  }
+  ~Dropped() {
+    if (images.empty()) return;
+    std::lock_guard<std::recursive_mutex> g(andropkg_gpu::Mutex());
+    images.clear();
   }
 };
 
@@ -227,13 +261,29 @@ void DrawPlaced(SkCanvas* canvas, const sk_sp<SkImage>& image, const WindowSurfa
 }
 
 // android.graphics.SurfaceTexture: a consumer with its own buffer (WindowSurface, the producer
-// side a Surface(SurfaceTexture) draws into: lockCanvas, MediaCodec, the NDK). Each new frame
-// is reported through onFrameAvailable; TextureView draws the latest one (tv_draw). There is no
-// GL texture: updateTexImage latches nothing and GL consumers see no frames.
+// side a Surface(SurfaceTexture) draws into: lockCanvas, MediaCodec, the camera, the NDK). Each
+// new frame is reported through onFrameAvailable. TextureView draws the latest one (tv_draw);
+// updateTexImage makes it the image of a GL texture (runtime/opengl/external.mm). There is no
+// queue: a frame not taken before the next one is lost.
 struct Texture {
   WindowSurface* surface = nullptr;
   jobject weakSelf = nullptr;  // (global) WeakReference<SurfaceTexture>, for postEventFromNative
+  std::atomic<int> refs{1};    // Java's, and each ASurfaceTexture's
+  std::mutex lock;             // the rest; before WindowSurface::lock
+  bool released = false;
+  bool attached = false;  // to a GL context: to `context` once that is known
+  uint32_t name = 0;      // its texture there
+  void* context = nullptr;
+  uint64_t frame = 0;     // the one the texture shows (WindowSurface::frames)
   int64_t timestampNs = 0;
+  float matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  // What the texture shows, and showed before (the GPU may still read it).
+  CVPixelBufferRef buffer = nullptr, previous = nullptr;
+  void SetBuffer(CVPixelBufferRef pb) {  // (takes the reference)
+    if (previous) CVPixelBufferRelease(previous);
+    previous = buffer;
+    buffer = pb;
+  }
 };
 std::mutex gTextureLock;  // Texture lifetime vs producers notifying it
 
@@ -408,7 +458,8 @@ jlong s_lockCanvas(JNIEnv* env, jclass, jlong ptr, jobject canvasObj, jobject di
     jniThrowException(env, "java/lang/IllegalArgumentException", "surface has no size");
     return 0;
   }
-  if (andropkg_gpu::Enabled() && !s->isConsumer) {  // (an ImageReader wants the pixels in memory)
+  // (An ImageReader and OpenGL want the pixels in memory.)
+  if (andropkg_gpu::Enabled() && !s->isConsumer && !s->toGl) {
     // Held until unlockCanvasAndPost (same thread).
     andropkg_gpu::Mutex().lock();
     s->lock.lock();
@@ -418,6 +469,7 @@ jlong s_lockCanvas(JNIEnv* env, jclass, jlong ptr, jobject canvasObj, jobject di
       s->gpuFrame.reset();  // (its texture went with the resize)
     }
     if (back) {
+      s->gpuLocked = true;
       s->drawnW = s->width;
       s->drawnH = s->height;
       SkCanvas* c = back->getCanvas();
@@ -477,11 +529,11 @@ jlong s_lockCanvas(JNIEnv* env, jclass, jlong ptr, jobject canvasObj, jobject di
 
 void s_unlockCanvasAndPost(JNIEnv* env, jclass, jlong ptr, jobject canvasObj) {
   WindowSurface* s = Ptr<WindowSurface>(ptr);
-  if (s->gpu && andropkg_gpu::Enabled()) {
+  if (s->gpuLocked) {
+    s->gpuLocked = false;
     android::andropkg_bind_skcanvas(env, canvasObj, nullptr);
     s->gpuFrame = s->gpu->Swap();
-    s->placement = {};
-    s->frames++;
+    s->Drawn();
     s->lock.unlock();
     // Before composing: PostFrame takes the window manager's lock, then the GPU's.
     andropkg_gpu::Mutex().unlock();
@@ -490,9 +542,12 @@ void s_unlockCanvasAndPost(JNIEnv* env, jclass, jlong ptr, jobject canvasObj) {
   }
   android::graphics::Canvas canvas(env, canvasObj);
   canvas.setBuffer(nullptr, ADATASPACE_UNKNOWN);
-  s->placement = {};
-  s->frames++;
-  s->lock.unlock();
+  {
+    Dropped dropped;
+    dropped.Take(s);
+    s->Drawn();
+    s->lock.unlock();
+  }
   PostFrame(s);
 }
 
@@ -500,22 +555,28 @@ void s_unlockCanvasAndPost(JNIEnv* env, jclass, jlong ptr, jobject canvasObj) {
 // A decoded frame (32BGRA CVPixelBufferRef) becomes the surface's frame: a GPU image of it, or
 // its pixels converted to RGBA. The surface's buffer takes the frame's size; its layer scales it.
 extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_pixel_buffer(int64_t surface,
-                                                                                        void* pixel_buffer) {
+                                                                                        void* pixel_buffer,
+                                                                                        int64_t timestamp_ns) {
   auto* s = reinterpret_cast<WindowSurface*>(surface);
   auto pb = static_cast<CVPixelBufferRef>(pixel_buffer);
   if (s == nullptr || pb == nullptr) return;
   int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
   if (s->isConsumer) {
-    s->Consume({pb, nullptr, nullptr, 0, w, h, 0});
+    s->Consume({pb, nullptr, nullptr, 0, w, h, timestamp_ns});
     return;
   }
-  sk_sp<SkImage> image = andropkg_gpu::Enabled() ? andropkg_gpu::ImageFromPixelBuffer(pb) : nullptr;
+  bool toGl = s->toGl;
+  Dropped dropped;
+  sk_sp<SkImage> image = andropkg_gpu::Enabled() && !toGl ? andropkg_gpu::ImageFromPixelBuffer(pb) : nullptr;
+  bool inPlace = image || toGl;
   {
     std::lock_guard<std::mutex> g(s->lock);
-    if (image) {
-      s->gpuFrame = image;
-      s->videoImage = image;
-      s->SetVideoBuffer(pb);
+    dropped.Take(s);
+    s->videoImage = image;
+    s->gpuFrame = std::move(image);
+    s->SetVideoBuffer(pb);
+    if (inPlace) {
+      // (nothing to copy)
     } else if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
       const auto* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pb));
       size_t stride = CVPixelBufferGetBytesPerRow(pb);
@@ -528,9 +589,9 @@ extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_pix
         }
       }
       CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-      s->gpuFrame.reset();
     }
     s->placement = {};
+    s->timestampNs = timestamp_ns;
     s->drawnW = w;
     s->drawnH = h;
     s->frames++;
@@ -552,15 +613,20 @@ extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_cam
     return;
   }
   float sw = std::min(w, h * stream_w / stream_h), sh = std::min(h, w * stream_h / stream_w);
-  sk_sp<SkImage> image = andropkg_gpu::Enabled() ? andropkg_gpu::ImageFromPixelBuffer(pb) : nullptr;
-  bool onGpu = image != nullptr;
-  if (!image) image = RasterCopyOf(pb);
-  if (!image) return;
+  Dropped dropped;
+  sk_sp<SkImage> image;
+  if (!s->toGl) {
+    if (andropkg_gpu::Enabled()) image = andropkg_gpu::ImageFromPixelBuffer(pb);
+    if (!image) image = RasterCopyOf(pb);
+    if (!image) return;
+  }
   {
     std::lock_guard<std::mutex> g(s->lock);
-    s->gpuFrame = image;
-    s->videoImage = onGpu ? image : nullptr;
-    s->SetVideoBuffer(onGpu ? pb : nullptr);
+    dropped.Take(s);
+    if (image && image->isTextureBacked()) s->videoImage = image;
+    s->gpuFrame = std::move(image);
+    s->SetVideoBuffer(pb);
+    s->timestampNs = timestamp_ns;
     s->placement = {SkRect::MakeXYWH((w - sw) / 2, (h - sh) / 2, sw, sh), rotation, mirror};
     // The layer scales the surface's own size to its place on screen.
     s->drawnW = s->width > 0 ? s->width : stream_w;
@@ -736,12 +802,22 @@ NDK_EXPORT int32_t ANativeWindow_unlockAndPost(ANativeWindow* w) {
       for (uint32_t& p : s->pixels) p |= 0xFF000000u;
     }
   }
-  s->gpuFrame.reset();  // drawn on the CPU this time
-  s->placement = {};
-  s->frames++;
-  s->lock.unlock();
+  {
+    Dropped dropped;  // drawn on the CPU this time
+    dropped.Take(s);
+    s->Drawn();
+    s->timestampNs = std::exchange(s->nextTimestampNs, -1);
+    s->lock.unlock();
+  }
   PostFrame(s);
   return 0;
+}
+
+// For the next frame (egl.m).
+extern "C" __attribute__((visibility("default"))) void andropkg_window_set_timestamp(void* window, int64_t ns) {
+  auto* s = static_cast<WindowSurface*>(window);
+  std::lock_guard<std::mutex> g(s->lock);
+  s->nextTimestampNs = ns;
 }
 
 // ---- vsync (Choreographer) ---------------------------------------------------------------
@@ -1366,7 +1442,7 @@ void PostFrame(WindowSurface* s) {
       h = s->drawnH;
     }
     if (w > 0 && h > 0 && pixels.size() >= static_cast<size_t>(w) * h) {
-      s->Consume({nullptr, pixels.data(), nullptr, 0, w, h, 0});
+      s->Consume({nullptr, pixels.data(), nullptr, 0, w, h, -1});
     }
     return;
   }
@@ -1921,15 +1997,40 @@ struct {
   jmethodID setListener;       // setOnFrameAvailableListener(OnFrameAvailableListener)
   jmethodID setDefaultSize;    // setDefaultBufferSize(int, int)
   jfieldID tvSurface, tvListener, tvUpdateListener, tvMatrix;  // TextureView.mSurface, ...
+  jfieldID tvUpdateLayer, tvUpdateSurface;  // booleans
   jfieldID tvNativeWindow;     // TextureView.mNativeWindow (lockCanvas' window: the texture's buffer)
-  jmethodID onAvailable;       // SurfaceTextureListener.onSurfaceTextureAvailable
+  jmethodID onAvailable, onUpdated;  // SurfaceTextureListener.onSurfaceTextureAvailable, ...Updated
   jmethodID getWidth, getHeight;
   jfieldID matrixNative;       // Matrix.native_instance
 } gTex;
 
-Texture* TextureOf(JNIEnv* env, jobject st) {
-  return reinterpret_cast<Texture*>(env->GetLongField(st, gTex.texture));
+void Unref(Texture* t) {
+  if (--t->refs > 0) return;
+  t->SetBuffer(nullptr);
+  t->SetBuffer(nullptr);
+  delete t;
 }
+
+// A SurfaceTexture's Texture (none: released), kept while in use: another thread may release it.
+class TextureRef {
+ public:
+  TextureRef(JNIEnv* env, jobject st) {
+    std::lock_guard<std::mutex> g(gTextureLock);
+    t_ = st ? reinterpret_cast<Texture*>(env->GetLongField(st, gTex.texture)) : nullptr;
+    if (t_) t_->refs++;
+  }
+  ~TextureRef() {
+    if (t_) Unref(t_);
+  }
+  TextureRef(const TextureRef&) = delete;
+  TextureRef& operator=(const TextureRef&) = delete;
+  explicit operator bool() const { return t_ != nullptr; }
+  Texture* operator->() const { return t_; }
+  Texture* get() const { return t_; }
+
+ private:
+  Texture* t_;
+};
 
 void NotifyTexture(WindowSurface* s) {
   JavaVM* vm = android::AndroidRuntime::getJavaVM();
@@ -1941,11 +2042,12 @@ void NotifyTexture(WindowSurface* s) {
   }
   jobject weak = nullptr;
   {
+    std::lock_guard<std::mutex> g(s->lock);
+    if (s->timestampNs < 0) s->timestampNs = systemTime(SYSTEM_TIME_MONOTONIC);
+  }
+  {
     std::lock_guard<std::mutex> g(gTextureLock);
-    if (s->texture) {
-      s->texture->timestampNs = systemTime(SYSTEM_TIME_MONOTONIC);
-      weak = env->NewLocalRef(s->texture->weakSelf);
-    }
+    if (s->texture) weak = env->NewLocalRef(s->texture->weakSelf);
   }
   if (weak) {
     env->CallStaticVoidMethod(gTex.clazz, gTex.postEvent, weak);
@@ -1955,51 +2057,224 @@ void NotifyTexture(WindowSurface* s) {
   if (attached) vm->DetachCurrentThread();
 }
 
-void st_init(JNIEnv* env, jobject thiz, jboolean, jint, jboolean, jobject weakSelf) {
+// The transform from texture coordinates (t upwards) of the picture as its producer wants it
+// seen to those of the buffer (whose first row, the top one, is at t = 0): GLConsumer's.
+void PlacementMatrix(const WindowSurface::Placement& p, int w, int h, float m[16]) {
+  SkRect src = p.src.isEmpty() ? SkRect::MakeIWH(w, h) : p.src;
+  // A cropped picture must not bleed: linear filtering reads half a pixel around.
+  if (src.width() < static_cast<float>(w) && src.width() > 1) src.inset(0.5f, 0);
+  if (src.height() < static_cast<float>(h) && src.height() > 1) src.inset(0, 0.5f);
+  auto map = [&](float s, float t, float* u, float* v) {
+    float x = s - 0.5f, y = 0.5f - t;  // from the picture's centre, y down
+    if (p.mirror) x = -x;
+    float a = x, b = y;
+    switch (((p.rotation % 360) + 360) % 360) {  // undone (DrawPlaced turns clockwise)
+      case 90: a = y; b = -x; break;
+      case 180: a = -x; b = -y; break;
+      case 270: a = -y; b = x; break;
+    }
+    *u = (src.left() + (a + 0.5f) * src.width()) / static_cast<float>(w);
+    *v = (src.top() + (b + 0.5f) * src.height()) / static_cast<float>(h);
+  };
+  float u0, v0, us, vs, ut, vt;
+  map(0, 0, &u0, &v0);
+  map(1, 0, &us, &vs);
+  map(0, 1, &ut, &vt);
+  const float result[16] = {us - u0, vs - v0, 0, 0, ut - u0, vt - v0, 0, 0, 0, 0, 1, 0, u0, v0, 0, 1};  // (by column)
+  memcpy(m, result, sizeof result);
+}
+
+// libandropkg_gl (runtime/opengl/external.h), loaded after this library.
+struct GlFunctions {
+  bool (*externalImage)(uint32_t texture, void* pixelBuffer, const void* rgba, int w, int h);
+  void* (*currentContext)();
+  void (*deleteTexture)(uint32_t texture);
+  GlFunctions() {
+    externalImage = reinterpret_cast<decltype(externalImage)>(dlsym(RTLD_DEFAULT, "andropkg_gl_external_image"));
+    currentContext = reinterpret_cast<decltype(currentContext)>(dlsym(RTLD_DEFAULT, "andropkg_gl_current_context"));
+    deleteTexture = reinterpret_cast<decltype(deleteTexture)>(dlsym(RTLD_DEFAULT, "andropkg_gl_delete_texture"));
+  }
+  explicit operator bool() const { return externalImage && currentContext && deleteTexture; }
+};
+const GlFunctions& Gl() {
+  static const GlFunctions f;
+  return f;
+}
+
+constexpr int kInvalidOperation = -38;  // android::INVALID_OPERATION (-ENOSYS)
+
+// The texture shows the surface's latest frame. Under t->lock, its context current. False: that
+// frame was drawn on the GPU (before a GL context took the frames), whose lock must be held too.
+bool LatchLocked(Texture* t, bool gpuHeld) {
+  WindowSurface* s = t->surface;
+  CVPixelBufferRef pb = nullptr;
+  sk_sp<SkImage> image;
+  std::vector<uint32_t> pixels;
+  int w, h;
+  {
+    std::lock_guard<std::mutex> g(s->lock);
+    if (s->frames == t->frame) {  // nothing new (or nothing yet)
+      Gl().externalImage(t->name, nullptr, nullptr, 0, 0);
+      return true;
+    }
+    if (!s->videoBuffer && s->gpuFrame && !gpuHeld) return false;
+    w = s->drawnW;
+    h = s->drawnH;
+    if (s->videoBuffer) {
+      pb = CVPixelBufferRetain(s->videoBuffer);
+      w = static_cast<int>(CVPixelBufferGetWidth(pb));
+      h = static_cast<int>(CVPixelBufferGetHeight(pb));
+    } else if (s->gpuFrame) {
+      image = s->gpuFrame;
+    } else if (w > 0 && h > 0 && s->pixels.size() >= static_cast<size_t>(w) * h) {
+      pixels = s->pixels;
+    }
+    t->frame = s->frames;
+    if (s->timestampNs < 0) s->timestampNs = systemTime(SYSTEM_TIME_MONOTONIC);  // (not notified yet)
+    t->timestampNs = s->timestampNs;
+    PlacementMatrix(s->placement, w, h, t->matrix);
+  }
+  if (image) {
+    if (image->isTextureBacked()) image = andropkg_gpu::RasterImageOf(image);
+    if (image) {
+      w = image->width();
+      h = image->height();
+      pixels.resize(static_cast<size_t>(w) * h);
+      SkImageInfo info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
+      if (!image->readPixels(nullptr, info, pixels.data(), static_cast<size_t>(w) * 4, 0, 0)) pixels.clear();
+    }
+  }
+  if (pb || !pixels.empty()) {
+    Gl().externalImage(t->name, pb, pb ? nullptr : pixels.data(), w, h);
+    t->SetBuffer(pb);
+  }
+  return true;
+}
+
+int UpdateTexImage(Texture* t, bool gpuHeld = false) {
+  std::unique_lock<std::mutex> g(t->lock);
+  void* context = Gl() ? Gl().currentContext() : nullptr;
+  if (t->released || !t->attached || !context || (t->context && t->context != context)) {
+    ALOGE("andropkg: updateTexImage: %s", t->released    ? "the SurfaceTexture is released"
+                                          : !t->attached ? "the SurfaceTexture is not attached to an OpenGL ES context"
+                                          : !context     ? "no OpenGL ES context is current"
+                                                         : "another OpenGL ES context is current");
+    return kInvalidOperation;
+  }
+  t->context = context;
+  if (LatchLocked(t, gpuHeld)) return 0;
+  g.unlock();
+  std::lock_guard<std::recursive_mutex> gpu(andropkg_gpu::Mutex());
+  return UpdateTexImage(t, true);
+}
+
+int AttachToGl(Texture* t, uint32_t name) {
+  std::lock_guard<std::mutex> g(t->lock);
+  void* context = Gl() ? Gl().currentContext() : nullptr;
+  if (t->released || t->attached || !context) {
+    ALOGE("andropkg: attachToGLContext: %s", t->released   ? "the SurfaceTexture is released"
+                                             : t->attached ? "the SurfaceTexture is attached already"
+                                                           : "no OpenGL ES context is current");
+    return kInvalidOperation;
+  }
+  t->attached = true;
+  t->name = name;
+  t->context = context;
+  t->surface->toGl = true;
+  // It goes on with the frame it had.
+  Gl().externalImage(name, t->buffer, nullptr, 0, 0);
+  if (!t->buffer) t->frame = 0;
+  return 0;
+}
+
+int DetachFromGl(Texture* t) {
+  std::lock_guard<std::mutex> g(t->lock);
+  void* context = Gl() ? Gl().currentContext() : nullptr;
+  if (t->released || !t->attached || !context || (t->context && t->context != context)) {
+    ALOGE("andropkg: detachFromGLContext: %s", t->attached ? "its OpenGL ES context is not current" : "not attached");
+    return kInvalidOperation;
+  }
+  Gl().deleteTexture(t->name);
+  t->attached = false;
+  t->name = 0;
+  t->context = nullptr;
+  t->surface->toGl = false;
+  return 0;
+}
+
+void st_init(JNIEnv* env, jobject thiz, jboolean detached, jint name, jboolean, jobject weakSelf) {
   auto* t = new Texture;
   t->surface = new WindowSurface;
   t->surface->width = t->surface->height = 1;
+  t->attached = !detached;
+  t->name = static_cast<uint32_t>(name);
+  t->surface->toGl = t->attached;
   t->weakSelf = env->NewGlobalRef(weakSelf);
   t->surface->texture = t;
   env->SetLongField(thiz, gTex.texture, reinterpret_cast<jlong>(t));
   env->SetLongField(thiz, gTex.producer, reinterpret_cast<jlong>(t->surface));
 }
 void st_release(JNIEnv* env, jobject thiz) {
-  Texture* t = TextureOf(env, thiz);
-  if (!t) return;
-  env->SetLongField(thiz, gTex.texture, 0);
+  Texture* t;
   {
     std::lock_guard<std::mutex> g(gTextureLock);
+    t = reinterpret_cast<Texture*>(env->GetLongField(thiz, gTex.texture));
+    env->SetLongField(thiz, gTex.texture, 0);
     // The buffer stays (a producer may still hold its Surface), detached and emptied.
-    t->surface->texture = nullptr;
+    if (t) t->surface->texture = nullptr;
+  }
+  if (!t) return;
+  {
+    Dropped dropped;
+    std::lock_guard<std::mutex> tg(t->lock);
+    t->released = true;
     std::lock_guard<std::mutex> sg(t->surface->lock);
     t->surface->pixels.clear();
-    t->surface->gpuFrame.reset();
+    dropped.Take(t->surface);
+    t->surface->SetVideoBuffer(nullptr);
   }
   env->DeleteGlobalRef(t->weakSelf);
-  delete t;
+  Unref(t);
 }
 void st_setDefaultBufferSize(JNIEnv* env, jobject thiz, jint w, jint h) {
-  if (Texture* t = TextureOf(env, thiz)) {
+  if (TextureRef t(env, thiz); t) {
     std::lock_guard<std::mutex> g(t->surface->lock);
     t->surface->width = std::max(1, (int)w);
     t->surface->height = std::max(1, (int)h);
   }
 }
-void st_noop(JNIEnv*, jobject) {}
+void st_updateTexImage(JNIEnv* env, jobject thiz) {
+  TextureRef t(env, thiz);
+  if (!t || UpdateTexImage(t.get()) != 0) {
+    jniThrowException(env, "java/lang/IllegalStateException",
+                      "Unable to update texture contents (see logcat for details)");
+  }
+}
+void st_releaseTexImage(JNIEnv*, jobject) {}  // (single buffer mode: the producer never waits here)
 jint st_zeroInt(JNIEnv*, jobject) { return 0; }
-jint st_attach(JNIEnv*, jobject, jint) { return 0; }
-void st_getTransformMatrix(JNIEnv* env, jobject, jfloatArray m) {
-  static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-  if (m && env->GetArrayLength(m) >= 16) env->SetFloatArrayRegion(m, 0, 16, kIdentity);
+jint st_attach(JNIEnv* env, jobject thiz, jint name) {
+  TextureRef t(env, thiz);
+  return t ? AttachToGl(t.get(), static_cast<uint32_t>(name)) : kInvalidOperation;
+}
+jint st_detach(JNIEnv* env, jobject thiz) {
+  TextureRef t(env, thiz);
+  return t ? DetachFromGl(t.get()) : kInvalidOperation;
+}
+void st_getTransformMatrix(JNIEnv* env, jobject thiz, jfloatArray m) {
+  TextureRef t(env, thiz);
+  if (!t || !m || env->GetArrayLength(m) < 16) return;
+  std::lock_guard<std::mutex> g(t->lock);
+  env->SetFloatArrayRegion(m, 0, 16, t->matrix);
 }
 jlong st_getTimestamp(JNIEnv* env, jobject thiz) {
-  Texture* t = TextureOf(env, thiz);
-  return t ? t->timestampNs : 0;
+  TextureRef t(env, thiz);
+  if (!t) return 0;
+  std::lock_guard<std::mutex> g(t->lock);
+  return t->timestampNs;
 }
-jboolean st_isReleased(JNIEnv* env, jobject thiz) { return TextureOf(env, thiz) == nullptr; }
+jboolean st_isReleased(JNIEnv* env, jobject thiz) { return !TextureRef(env, thiz); }
 jlong s_createFromSurfaceTexture(JNIEnv* env, jclass, jobject st) {
-  Texture* t = st ? TextureOf(env, st) : nullptr;
+  TextureRef t(env, st);
   if (!t) {
     jniThrowException(env, "android/view/Surface$OutOfResourcesException", "SurfaceTexture has been released");
     return 0;
@@ -2041,10 +2316,40 @@ void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
     }
     if (env->ExceptionCheck()) return;  // the app's exception, thrown from draw as on Android
   }
-  Texture* t = TextureOf(env, st);
+  if (env->GetBooleanField(view, gTex.tvUpdateSurface)) {  // setSurfaceTexture: the app's own
+    env->SetBooleanField(view, gTex.tvUpdateSurface, JNI_FALSE);
+    if (TextureRef(env, st)) {
+      env->CallVoidMethod(st, gTex.setDefaultSize, w, h);
+      jobject update = env->GetObjectField(view, gTex.tvUpdateListener);
+      env->CallVoidMethod(st, gTex.setListener, update);
+      if (update) env->DeleteLocalRef(update);
+    }
+    if (env->ExceptionCheck()) return;
+  }
+  TextureRef t(env, st);
+  if (env->GetBooleanField(view, gTex.tvUpdateLayer)) {  // a new frame (or size): applyUpdate
+    env->SetBooleanField(view, gTex.tvUpdateLayer, JNI_FALSE);
+    if (t) {  // (what the hardware renderer's updateTexImage does)
+      std::lock_guard<std::mutex> tg(t->lock);
+      std::lock_guard<std::mutex> g(t->surface->lock);
+      if (!t->attached && t->surface->frames > 0) {
+        t->timestampNs = t->surface->timestampNs;
+        CVPixelBufferRef pb = t->surface->videoBuffer;
+        PlacementMatrix(t->surface->placement, pb ? (int)CVPixelBufferGetWidth(pb) : t->surface->drawnW,
+                        pb ? (int)CVPixelBufferGetHeight(pb) : t->surface->drawnH, t->matrix);
+      }
+    }
+    if (jobject listener = env->GetObjectField(view, gTex.tvListener)) {
+      env->CallVoidMethod(listener, gTex.onUpdated, st);
+      env->DeleteLocalRef(listener);
+      if (env->ExceptionCheck()) return;
+      if (!TextureRef(env, st)) return;  // released by it
+    }
+  }
   env->DeleteLocalRef(st);
   SkCanvas* sk = android::andropkg_skcanvas_of(env, canvas);
   if (!t || !sk) return;
+  Dropped dropped;
   sk_sp<SkImage> image;
   WindowSurface::Placement placement;
   bool inMemory = sk->recordingContext() == nullptr;
@@ -2064,8 +2369,10 @@ void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
   if (!image) return;
   if (image->isTextureBacked() && inMemory) {
     // A canvas in memory (a view snapshot, a software layer): read the GPU frame back first.
-    image = andropkg_gpu::RasterImageOf(image);
-    if (!image) return;
+    sk_sp<SkImage> raster = andropkg_gpu::RasterImageOf(image);
+    dropped.Take(&image);
+    if (!raster) return;
+    image = std::move(raster);
   }
   sk->save();
   jobject matrix = env->GetObjectField(view, gTex.tvMatrix);
@@ -2079,7 +2386,7 @@ void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
 
 // TextureView.lockCanvas/unlockCanvasAndPost: draw into the SurfaceTexture's buffer.
 void tv_createNativeWindow(JNIEnv* env, jobject view, jobject st) {
-  Texture* t = st ? TextureOf(env, st) : nullptr;
+  TextureRef t(env, st);
   env->SetLongField(view, gTex.tvNativeWindow, t ? reinterpret_cast<jlong>(t->surface) : 0);
 }
 void tv_destroyNativeWindow(JNIEnv* env, jobject view) { env->SetLongField(view, gTex.tvNativeWindow, 0); }
@@ -2089,6 +2396,30 @@ jboolean tv_lockCanvas(JNIEnv* env, jclass, jlong window, jobject canvas, jobjec
 }
 void tv_unlockCanvasAndPost(JNIEnv* env, jclass, jlong window, jobject canvas) {
   if (window != 0) s_unlockCanvasAndPost(env, nullptr, window, canvas);
+}
+
+// <android/surface_texture.h>, <android/surface_texture_jni.h>: an ASurfaceTexture is the Texture.
+NDK_EXPORT Texture* ASurfaceTexture_fromSurfaceTexture(JNIEnv* env, jobject st) {
+  TextureRef t(env, st && env->IsInstanceOf(st, gTex.clazz) ? st : nullptr);
+  if (t) t->refs++;
+  return t.get();
+}
+NDK_EXPORT void ASurfaceTexture_release(Texture* t) {
+  if (t) Unref(t);
+}
+NDK_EXPORT ANativeWindow* ASurfaceTexture_acquireANativeWindow(Texture* t) {
+  return reinterpret_cast<ANativeWindow*>(t->surface);
+}
+NDK_EXPORT int ASurfaceTexture_attachToGLContext(Texture* t, uint32_t name) { return AttachToGl(t, name); }
+NDK_EXPORT int ASurfaceTexture_detachFromGLContext(Texture* t) { return DetachFromGl(t); }
+NDK_EXPORT int ASurfaceTexture_updateTexImage(Texture* t) { return UpdateTexImage(t); }
+NDK_EXPORT void ASurfaceTexture_getTransformMatrix(Texture* t, float m[16]) {
+  std::lock_guard<std::mutex> g(t->lock);
+  memcpy(m, t->matrix, sizeof t->matrix);
+}
+NDK_EXPORT int64_t ASurfaceTexture_getTimestamp(Texture* t) {
+  std::lock_guard<std::mutex> g(t->lock);
+  return t->timestampNs;
 }
 
 void RegisterSurfaceTexture(JNIEnv* env) {
@@ -2106,9 +2437,9 @@ void RegisterSurfaceTexture(JNIEnv* env) {
       {"nativeFinalize", "()V", reinterpret_cast<void*>(st_release)},
       {"nativeRelease", "()V", reinterpret_cast<void*>(st_release)},
       {"nativeSetDefaultBufferSize", "(II)V", reinterpret_cast<void*>(st_setDefaultBufferSize)},
-      {"nativeUpdateTexImage", "()V", reinterpret_cast<void*>(st_noop)},
-      {"nativeReleaseTexImage", "()V", reinterpret_cast<void*>(st_noop)},
-      {"nativeDetachFromGLContext", "()I", reinterpret_cast<void*>(st_zeroInt)},
+      {"nativeUpdateTexImage", "()V", reinterpret_cast<void*>(st_updateTexImage)},
+      {"nativeReleaseTexImage", "()V", reinterpret_cast<void*>(st_releaseTexImage)},
+      {"nativeDetachFromGLContext", "()I", reinterpret_cast<void*>(st_detach)},
       {"nativeAttachToGLContext", "(I)I", reinterpret_cast<void*>(st_attach)},
       {"nativeGetTransformMatrix", "([F)V", reinterpret_cast<void*>(st_getTransformMatrix)},
       {"nativeGetTimestamp", "()J", reinterpret_cast<void*>(st_getTimestamp)},
@@ -2128,11 +2459,14 @@ void RegisterSurfaceTexture(JNIEnv* env) {
       env->GetFieldID(tv, "mUpdateListener", "Landroid/graphics/SurfaceTexture$OnFrameAvailableListener;");
   gTex.tvMatrix = env->GetFieldID(tv, "mMatrix", "Landroid/graphics/Matrix;");
   gTex.tvNativeWindow = env->GetFieldID(tv, "mNativeWindow", "J");
+  gTex.tvUpdateLayer = env->GetFieldID(tv, "mUpdateLayer", "Z");
+  gTex.tvUpdateSurface = env->GetFieldID(tv, "mUpdateSurface", "Z");
   jclass view = env->FindClass("android/view/View");
   gTex.getWidth = env->GetMethodID(view, "getWidth", "()I");
   gTex.getHeight = env->GetMethodID(view, "getHeight", "()I");
   jclass lst = env->FindClass("android/view/TextureView$SurfaceTextureListener");
   gTex.onAvailable = env->GetMethodID(lst, "onSurfaceTextureAvailable", "(Landroid/graphics/SurfaceTexture;II)V");
+  gTex.onUpdated = env->GetMethodID(lst, "onSurfaceTextureUpdated", "(Landroid/graphics/SurfaceTexture;)V");
   jclass matrix = env->FindClass("android/graphics/Matrix");
   gTex.matrixNative = env->GetFieldID(matrix, "native_instance", "J");
   static const JNINativeMethod kTextureView[] = {

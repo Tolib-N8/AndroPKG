@@ -19,7 +19,7 @@ import java.util.Map;
  *
  * The app's callbacks run on CameraHal.callbackHandler(), never under this object's lock.
  */
-final class CameraDeviceUserImpl implements CameraHal.Client {
+final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.Holder {
     private static final String TAG = "andropkg-camera";
 
     static final int TEMPLATE_PREVIEW = 1, TEMPLATE_STILL = 2, TEMPLATE_RECORD = 3, TEMPLATE_SNAPSHOT = 4,
@@ -128,8 +128,12 @@ final class CameraDeviceUserImpl implements CameraHal.Client {
                 0, 0, frame, 1, errorStream, null, -1L, -1L, -1L, false, 0L);
     }
 
+    @Override
+    public int cameraId() { return id; }
+
     /** Another client took the camera. */
-    void evict() {
+    @Override
+    public void evict() {
         shutDown();
         callback("onDeviceError", ERROR_DISCONNECTED, extras(-1, -1, -1, -1));
     }
@@ -475,7 +479,7 @@ final class CameraDeviceUserImpl implements CameraHal.Client {
         addResults(result, state, timestampNs, exposureNs, iso, info);
         for (Target t : r.targets) {
             if (t.stream.format == CameraServiceImpl.FORMAT_BLOB) takePicture(r, t, frame, timestampNs);
-            else hal.post(t.surface, t.stream.width, t.stream.height, timestampNs);
+            else hal.post(t.surface, t.stream.width, t.stream.height, info.orientation, info.front, timestampNs);
         }
         callback("onResultReceived", result.object, extras(r.requestId, r.index, frame, -1),
                 java.lang.reflect.Array.newInstance(
