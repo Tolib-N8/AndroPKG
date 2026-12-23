@@ -175,6 +175,12 @@ void hb_system_bars(JNIEnv*, jclass, jboolean status, jboolean navigation, jbool
   if (set != nullptr) set(status == JNI_TRUE, navigation == JNI_TRUE, dark_icons == JNI_TRUE);
 }
 
+// nativeKeepRunning: something is to be finished if the app goes to the background now.
+void hb_keep_running(JNIEnv*, jclass, jboolean on) {
+  if (getenv("ANDROPKG_LOG_MEDIA")) NSLog(@"andropkg: keep running: %d", on);
+  if (auto keep = Host<void (*)(bool)>("andropkg_host_keep_running")) keep(on == JNI_TRUE);
+}
+
 }  // namespace
 
 void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
@@ -187,6 +193,7 @@ void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
       M("nativeRequest", "(ILjava/lang/String;[Ljava/lang/String;)Z", hb_request),
       M("nativeCanOpen", "(Ljava/lang/String;)Z", hb_can_open),
       M("nativeSystemBars", "(ZZZ)V", hb_system_bars),
+      M("nativeKeepRunning", "(Z)V", hb_keep_running),
       M("nativeOpenBookmark", "(Ljava/lang/String;)Ljava/lang/String;", hb_open_bookmark),
   };
 #undef M

@@ -59,6 +59,7 @@ final class HostApp {
         HostSettings.ticking(v);
         if (v) {
             AlarmManagerImpl.INSTANCE.arm();
+            DownloadsProvider.resume();
             AndroPkgSystem.clipboard.changed();
             AndroPkgSystem.stack.foreground();
         } else {

@@ -39,8 +39,9 @@ import java.util.concurrent.Executors;
  *   OPEN_DOCUMENT, GET_CONTENT,   Files; the answers are DocumentsImpl's documents
  *   CREATE_DOCUMENT, ..._TREE
  *   tel:, mailto:, sms:, geo:     the iOS app for it
+ *   VIEW_DOWNLOADS                shared storage's Download folder, in Files
  *
- * Photos and the camera are PhotoPicker's. ActivityStack pauses the activity that asks and
+ * Photos and the camera are PhotoPicker's, packages PackageInstallerScreen's. ActivityStack pauses the activity that asks and
  * resumes it with the answer, as if a system app's activity had been over it.
  */
 final class SystemIntents {
@@ -78,9 +79,10 @@ final class SystemIntents {
             EMAIL = {"com.android.email", "com.android.email.activity.ComposeActivityEmail", "Mail"},
             MESSAGES = {"com.android.messaging", "com.android.messaging.ui.conversation.LaunchConversationActivity", "Messages"},
             MAPS = {"com.android.maps", "com.android.maps.MapsActivity", "Maps"},
-            LINKS = {"com.android.links", "com.android.links.LinkActivity", "iOS"};
+            LINKS = {"com.android.links", "com.android.links.LinkActivity", "iOS"},
+            INSTALLER = {"com.android.packageinstaller", "com.android.packageinstaller.InstallStart", "Package installer"};
     private static final List<String[]> APPS =
-            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS);
+            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, INSTALLER);
 
     private static String[] appFor(Intent intent, String type) {
         String a = intent.getAction();
@@ -95,6 +97,7 @@ final class SystemIntents {
             case Intent.ACTION_OPEN_DOCUMENT:
             case Intent.ACTION_CREATE_DOCUMENT:
             case Intent.ACTION_OPEN_DOCUMENT_TREE:
+            case android.app.DownloadManager.ACTION_VIEW_DOWNLOADS:
                 app = FILES;
                 break;
             case Intent.ACTION_GET_CONTENT:
@@ -116,6 +119,7 @@ final class SystemIntents {
             default:
                 break;
         }
+        if (PackageInstallerScreen.takes(intent, type)) app = INSTALLER;
         // An app may name the activity it found before (queryIntentActivities); another package
         // is an app that is not installed.
         String named = namedPackage(intent);
@@ -130,7 +134,7 @@ final class SystemIntents {
             case "content":
             case "file":
                 if (type == null) type = intent.getType();
-                return "application/vnd.android.package-archive".equals(type) ? null : VIEWER;
+                return VIEWER;
             case "tel":
                 return DIALER;
             case "mailto":
@@ -302,6 +306,11 @@ final class SystemIntents {
 
     private static Request files(Intent intent) {
         String action = intent.getAction();
+        if (android.app.DownloadManager.ACTION_VIEW_DOWNLOADS.equals(action)) {
+            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS).mkdirs();
+            return new Request("open").arg("url", "shareddocuments://"
+                    + Uri.encode(System.getenv("ANDROPKG_STORAGE_DIR") + "/Download", "/"));
+        }
         if (Intent.ACTION_OPEN_DOCUMENT_TREE.equals(action)) {
             Request r = new Request("open-tree");
             r.answer = DocumentsImpl::treeResult;
@@ -540,7 +549,7 @@ final class SystemIntents {
     }
 
     /** A copy the host can read, under the name the user knows the file by; null if unreadable. */
-    private static File copyOut(Uri uri, String type, File dir) {
+    static File copyOut(Uri uri, String type, File dir) {
         ContentResolver resolver = app().getContentResolver();
         String name = uri.getLastPathSegment();
         if (scheme(uri).equals("content")) {
@@ -571,7 +580,7 @@ final class SystemIntents {
         return ext == null || name.lastIndexOf('.') > 0 ? name : name + "." + ext;
     }
 
-    private static void delete(File f) {
+    static void delete(File f) {
         File[] children = f.listFiles();
         if (children != null) for (File c : children) delete(c);
         f.delete();
@@ -579,6 +588,10 @@ final class SystemIntents {
 
     /** From startActivity: true if a system app's place is taken by the host. */
     static boolean start(Intent intent, String type, IBinder resultTo, String resultWho, int requestCode) {
+        if (appFor(intent, type) == INSTALLER) {
+            PackageInstallerScreen.start(intent, resultTo, resultWho, requestCode);
+            return true;
+        }
         Request r = "android.app.action.CONFIRM_DEVICE_CREDENTIAL".equals(intent.getAction())
                 ? credential(intent) : request(intent, type);
         if (r == null) return false;

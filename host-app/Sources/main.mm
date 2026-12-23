@@ -2,6 +2,7 @@
 // main(). Output goes to stdout (devicectl --console) and to the screen.
 #import <UserNotifications/UserNotifications.h>
 #import "Launcher.h"
+#import "PhoneNetwork.h"
 #import <CoreMotion/CoreMotion.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UIKit/UIKit.h>
@@ -287,6 +288,38 @@ static void PhoneChanged() {
   tell(now.UTF8String);
 }
 
+// The network, which apps are told of with the settings. (ANDROPKG_TEST_PHONE may have "net=...".)
+static void WithRuntime(const char* name, void (^use)(void* function));
+static NSString* g_net;  // (under @synchronized of NSProcessInfo.processInfo)
+static dispatch_semaphore_t g_net_known;
+
+static void WatchNetwork() {
+  const char* test = getenv("ANDROPKG_TEST_PHONE");
+  if (g_net_known || (test && strstr(test, "net="))) return;
+  g_net_known = dispatch_semaphore_create(0);
+  AndropkgWatchNetwork(^(NSString* net) {
+    bool first;
+    @synchronized(NSProcessInfo.processInfo) {
+      first = g_net == nil;
+      g_net = net;
+    }
+    Log([@"network: " stringByAppendingString:[net componentsSeparatedByString:@",if="].firstObject]);
+    if (first) dispatch_semaphore_signal(g_net_known);
+    dispatch_async(dispatch_get_main_queue(), ^{  // (told twice what it knows, the runtime does nothing)
+      WithRuntime("andropkg_phone_changed", ^(void* f) { reinterpret_cast<void (*)(const char*)>(f)(net.UTF8String); });
+    });
+  });
+}
+
+// iOS tells within a few milliseconds.
+static std::string NetworkNow() {
+  if (!g_net_known) return "";
+  dispatch_semaphore_wait(g_net_known, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC));
+  @synchronized(NSProcessInfo.processInfo) {
+    return g_net ? std::string(" ") + g_net.UTF8String : "";
+  }
+}
+
 static void WatchPhone(UIViewController* vc) {
   // (In the background iOS takes pictures of the app both light and dark: that is no change.)
   void (^changed)(void) = ^{
@@ -440,7 +473,7 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
       "-Dandropkg.display.landscapeInsetBottom=" + std::to_string(g_landscape_bottom),
       "-Dandropkg.display.cutout=" + std::to_string(g_cutout),
   };
-  if (g_phone) opts.push_back(std::string("-Dandropkg.phone=") + g_phone.UTF8String);
+  if (g_phone) opts.push_back(std::string("-Dandropkg.phone=") + g_phone.UTF8String + NetworkNow());
   if (getenv("ANDROPKG_AUTOFINISH")) opts.push_back("-Dandropkg.test.autofinish=1");
   for (const auto& o : g_extra_vm_options) opts.push_back(o);
   std::vector<JavaVMOption> vm_opts;
@@ -579,6 +612,29 @@ static void* VMThread(void*) {
   return nullptr;
 }
 
+// (runtime/media/host_bridge.mm) The Android app has something to finish: a wake lock, a download.
+// iOS lets an app go on for about half a minute in the background when it says so.
+static bool g_busy;  // (main thread, with these)
+static UIBackgroundTaskIdentifier g_background_task = UIBackgroundTaskInvalid;
+
+static void RunInBackground(bool on) {
+  UIApplication* app = UIApplication.sharedApplication;
+  if (on == (g_background_task != UIBackgroundTaskInvalid)) return;
+  if (on) {
+    g_background_task = [app beginBackgroundTaskWithName:@"andropkg.busy" expirationHandler:^{ RunInBackground(false); }];
+  } else {
+    [app endBackgroundTask:g_background_task];
+    g_background_task = UIBackgroundTaskInvalid;
+  }
+}
+
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_keep_running(bool on) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    g_busy = on;
+    RunInBackground(on && UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+  });
+}
+
 // iOS app lifecycle -> the Android task (top activity paused+stopped / restarted+resumed).
 static void SetAppVisible(int visible) {
   auto set = reinterpret_cast<void (*)(int)>(dlsym(RTLD_DEFAULT, "andropkg_app_visibility"));  // after ART is up
@@ -642,9 +698,15 @@ static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
   [root addSubview:g_frame_view];
   self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
   [NSNotificationCenter.defaultCenter addObserverForName:UISceneDidEnterBackgroundNotification object:scene
-                                                   queue:nil usingBlock:^(NSNotification*) { SetAppVisible(0); }];
+                                                   queue:nil usingBlock:^(NSNotification*) {
+                                                     RunInBackground(g_busy);
+                                                     SetAppVisible(0);
+                                                   }];
   [NSNotificationCenter.defaultCenter addObserverForName:UISceneWillEnterForegroundNotification object:scene
-                                                   queue:nil usingBlock:^(NSNotification*) { SetAppVisible(1); }];
+                                                   queue:nil usingBlock:^(NSNotification*) {
+                                                     RunInBackground(false);
+                                                     SetAppVisible(1);
+                                                   }];
   if (g_launcher) {
     __weak UIWindow* window = self.window;
     self.window.rootViewController = AndropkgLauncherController(^(NSString* apk) {
@@ -741,6 +803,7 @@ static UIEdgeInsets SafeArea(CGSize screen) {
 }
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts {
   UNUserNotificationCenter.currentNotificationCenter.delegate = self;
+  WatchNetwork();
   UIScreen* screen = UIScreen.mainScreen;
   // Android renders on the CPU, so it draws at (at most) 2 pixels per point and the window is
   // scaled to the screen: a 3x iPhone has 2.25x the pixels to fill per frame otherwise.

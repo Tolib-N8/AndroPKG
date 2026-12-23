@@ -483,6 +483,12 @@ void AndropkgAddHomeButton(UIView* root) {
   b.autoresizingMask = UIViewAutoresizingNone;
 }
 
+void AndropkgRelaunchInto(NSString* path) {
+  [NSUserDefaults.standardUserDefaults setObject:path forKey:AndropkgOpenNextKey];
+  [NSUserDefaults.standardUserDefaults synchronize];
+  AndropkgSuspendAndExit();
+}
+
 // Another app asked to open an installed one (runtime/media/host_bridge.mm, HostBridge):
 // one ART per process, so after the user agrees AndroPkg goes to the home screen and ends;
 // opened again, the launcher starts that app right away.
@@ -504,11 +510,8 @@ extern "C" __attribute__((visibility("default"), used)) void andropkg_host_open_
                          message:@"AndroPkg закроет текущее приложение и свернётся. Откройте AndroPkg снова — "
                                  @"запустится выбранное."
                   preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Открыть" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-      [NSUserDefaults.standardUserDefaults setObject:p forKey:AndropkgOpenNextKey];
-      [NSUserDefaults.standardUserDefaults synchronize];
-      AndropkgSuspendAndExit();
-    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Открыть" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction*) { AndropkgRelaunchInto(p); }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
     [top presentViewController:a animated:YES completion:nil];
   });

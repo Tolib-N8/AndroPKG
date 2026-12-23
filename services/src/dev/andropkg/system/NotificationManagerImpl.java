@@ -68,6 +68,9 @@ final class NotificationManagerImpl {
         return n;
     }
 
+    /** ... for one that is not the app's own (a finished download). */
+    synchronized int badgeNow() { return badge(); }
+
     private NotificationChannel channel(String id) {
         synchronized (channels) {
             return id == null ? null : channels.get(id);
@@ -124,6 +127,7 @@ final class NotificationManagerImpl {
 
     public void cancelAllNotifications(String pkg, int userId) {
         java.util.Set<String> keys = new java.util.LinkedHashSet<>(HostNotifications.keys());
+        keys.removeIf(k -> !k.startsWith(pkg + ":"));  // (a finished download's is not the app's)
         synchronized (this) {
             keys.addAll(active.keySet());
         }

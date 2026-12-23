@@ -161,6 +161,11 @@ final class MediaStoreProvider {
         }
     }
 
+    /** The file is gone. */
+    synchronized void removed(File f) {
+        if (db != null) db.delete("files", "_data=?", new String[] {f.getPath()});
+    }
+
     private void index(File f) {
         String path = f.getPath();
         long modified = f.lastModified() / 1000;

@@ -85,6 +85,7 @@ final class PowerImpl {
     }
 
     private synchronized void update() {
+        HostBridge.keepRunning("wake lock", locks.containsValue(PARTIAL));
         if (!Device.present()) return;
         boolean on = windowKeepsOn, near = false;
         for (int level : locks.values()) {
@@ -99,6 +100,15 @@ final class PowerImpl {
 
     private static int[] power() { return Device.present() ? Device.power() : new int[] {-1, 0, 0, 0, 0}; }
 
+    private final java.util.List<Runnable> watchers = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** Runs `r` whenever the battery's state has changed. */
+    void watch(Runnable r) { watchers.add(r); }
+    /** (Yes where the battery is unknown.) */
+    boolean charging() {
+        int[] p = power();
+        return p[0] < 0 || p[1] != 0;
+    }
+
     void startBattery(Broadcasts broadcasts) {
         broadcasts.putSticky(battery(power()));
         if (!Device.present()) return;
@@ -112,6 +122,7 @@ final class PowerImpl {
                 told = p;
             }
             broadcasts.send(battery(p), true, null);
+            for (Runnable r : watchers) r.run();
             if (plugged) broadcasts.send(new Intent(p[1] != 0 ? Intent.ACTION_POWER_CONNECTED : Intent.ACTION_POWER_DISCONNECTED), false, null);
             if (saving) broadcasts.send(new Intent("android.os.action.POWER_SAVE_MODE_CHANGED"), false, null);
         });

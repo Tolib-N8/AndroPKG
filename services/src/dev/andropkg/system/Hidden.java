@@ -65,9 +65,27 @@ final class Hidden {
         }
     }
 
+    /** Whether a constructor with these parameters takes `args`. */
+    private static boolean takes(Class<?>[] parameters, Object[] args) {
+        if (parameters.length != args.length) return false;
+        for (int i = 0; i < args.length; i++) {
+            Class<?> p = parameters[i];
+            if (args[i] == null) {
+                if (p.isPrimitive()) return false;
+            } else if (p.isPrimitive() ? !defaultValue(p).getClass().isInstance(args[i]) : !p.isInstance(args[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** By the constructor that takes `args`; where none does exactly (an int for a long), by their number. */
     static Object newInstance(Class<?> c, Object... args) {
-        for (Constructor<?> k : c.getDeclaredConstructors()) {
-            if (k.getParameterCount() == args.length) {
+        Constructor<?>[] all = c.getDeclaredConstructors();
+        boolean exact = false;
+        for (Constructor<?> k : all) exact |= takes(k.getParameterTypes(), args);
+        for (Constructor<?> k : all) {
+            if (exact ? takes(k.getParameterTypes(), args) : k.getParameterCount() == args.length) {
                 try {
                     k.setAccessible(true);
                     return k.newInstance(args);

@@ -57,7 +57,7 @@ the memory of a native app.
 | **Notifications** | Android's notifications as iOS's: buttons, an answer typed into one, pictures, groups, the badge; they reach the app also after iOS has ended it. |
 | **Settings** | The iPhone's languages, region, time zone, 12/24 hours, dark mode, text size and bold text, also when they change; an app's own language and night mode. |
 | **Device** | Clipboard, vibration, Face ID (`BiometricPrompt`), location and geocoder, alarms, wake locks, battery, sensors. |
-| **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets, TLS (Conscrypt/BoringSSL). |
+| **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets, TLS (Conscrypt/BoringSSL). The iPhone's real network state (Wi-Fi, cellular, Low Data Mode), `DownloadManager`, and installing the APKs that apps download. |
 
 ### Real apps
 
@@ -68,8 +68,8 @@ the memory of a native app.
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
 
-A corpus of 25 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
-media, video, camera, recording, system intents, notifications, settings, NDK, GLES, WebView and GPU memory. It runs on every change.
+A corpus of 26 test apps (`tests/apps/`) covers lifecycle, widgets, input, multi-touch, multi-window, storage,
+media, video, camera, recording, system intents, notifications, settings, the network, downloads, NDK, GLES, WebView and GPU memory. It runs on every change.
 
 ## How it works
 
@@ -230,7 +230,7 @@ The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In s
 - 🔜 **Next:**
   - AOT compilation (dex2oat output signed like `.so` files) and a boot image for instant start;
   - wider app compatibility from a corpus of popular APKs;
-  - installing APKs that apps download, service discovery on the local network, Bluetooth.
+  - service discovery on the local network, Bluetooth, hardware keyboards and pointers.
 
 ## Limitations
 

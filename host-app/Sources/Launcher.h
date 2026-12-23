@@ -23,6 +23,8 @@ NSString* AndropkgDeviceNativeDir(NSString* name);
 void AndropkgSuspendAndExit(void);
 // Posted with an app's path (one whose notification was opened): the launcher starts it.
 extern NSString* const AndropkgOpenApp;
+// Ends this app; AndroPkg opens the one at `path` the next time.
+void AndropkgRelaunchInto(NSString* path);
 // Asks the user, then ends this app; AndroPkg opens the one at `path` the next time.
 extern "C" void andropkg_host_open_app(const char* path);
 // NSUserDefaults key: the app (path) the launcher opens on its next start.

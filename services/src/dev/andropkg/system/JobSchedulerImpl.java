@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PersistableBundle;
+import android.os.SystemClock;
 import android.util.Log;
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
@@ -23,9 +24,10 @@ import java.util.Map;
  *
  * Jobs of the one app run in-process, as JobSchedulerService runs them: after the job's minimum
  * latency (a periodic job: every interval), its JobService is bound and IJobService.startJob
- * gets JobParameters whose callback is ours (jobFinished, dequeueWork, ...). Constraints
- * (network, charging, idle) count as met. Jobs live as long as the process, as WorkManager
- * re-schedules its work on every start.
+ * gets JobParameters whose callback is ours (jobFinished, dequeueWork, ...). A job that needs a
+ * network, or the charger, waits for it, and is stopped when it goes; other constraints (idle,
+ * battery, storage) count as met, and past its deadline a job runs anyway. Jobs live as long as
+ * the process, as WorkManager re-schedules its work on every start.
  *
  * The AIDL methods take a namespace first since Android 14; they are matched by name with any
  * arguments (LocalService's Object[] form), the JobInfo/JobWorkItem/int found by type.
@@ -38,7 +40,9 @@ final class JobSchedulerImpl {
         final JobInfo info;
         final List<JobWorkItem> work = new ArrayList<>();
         int nextWorkId = 1;
-        boolean running, rerun, cancelled;
+        boolean running, cancelled;
+        boolean waiting;     // for what it needs
+        long deadline;       // (uptime; 0: none)
         Object service;      // IJobService
         Object params;       // JobParameters
         ServiceConnection connection;
@@ -52,9 +56,20 @@ final class JobSchedulerImpl {
             return info.getId();
         }
 
+        /** Whether what it needs is there. */
+        boolean ready() {
+            return ConnectivityManagerImpl.INSTANCE.satisfies(info.getRequiredNetwork())
+                    && (!info.isRequireCharging() || PowerImpl.INSTANCE.charging());
+        }
+
         void run() {
+            boolean ready = ready() || deadline != 0 && SystemClock.uptimeMillis() >= deadline;
             synchronized (JobSchedulerImpl.this) {
-                if (cancelled || running) return;
+                if (cancelled || running || jobs.get(id()) != this) return;
+                if (!ready && !waiting) Log.i(TAG, "job " + id() + " waits for " + (ConnectivityManagerImpl.INSTANCE
+                        .satisfies(info.getRequiredNetwork()) ? "the charger" : "a network"));
+                waiting = !ready;
+                if (waiting) return;
                 running = true;
             }
             Context app = app();
@@ -96,8 +111,33 @@ final class JobSchedulerImpl {
     private Handler mainHandler;
 
     private synchronized Handler handler() {
-        if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper());
+        if (mainHandler == null) {
+            mainHandler = new Handler(Looper.getMainLooper());
+            ConnectivityManagerImpl.INSTANCE.watch(this::constraints);
+            PowerImpl.INSTANCE.watch(() -> mainHandler.post(this::constraints));
+        }
         return mainHandler;
+    }
+
+    /** The network or the charger came or went. */
+    private void constraints() {
+        List<Job> all;
+        synchronized (this) {
+            all = new ArrayList<>(jobs.values());
+        }
+        for (Job j : all) {
+            if (j.waiting) {
+                if (j.ready()) j.run();
+            } else if (j.running && !j.ready() && !(j.deadline != 0 && SystemClock.uptimeMillis() >= j.deadline)
+                    && j.service != null && j.params != null) {
+                Log.i(TAG, "job " + j.id() + " stopped: what it needs is gone");
+                try {
+                    Hidden.call(j.service, "stopJob", j.params);  // (answers acknowledgeStopMessage)
+                } catch (Throwable t) {
+                    Log.w(TAG, "stopJob " + j.id(), t);
+                }
+            }
+        }
     }
 
     private static Context app() {
@@ -226,6 +266,10 @@ final class JobSchedulerImpl {
             long delay = info.isPeriodic() ? 0 : Math.max(0, info.getMinLatencyMillis());
             handler().removeCallbacks(job.start);
             handler().postDelayed(job.start, delay);
+            if ((Boolean) Hidden.call(info, "hasLateConstraint") && !info.isPeriodic()) {
+                job.deadline = SystemClock.uptimeMillis() + info.getMaxExecutionDelayMillis();
+                handler().postDelayed(job.start, info.getMaxExecutionDelayMillis());
+            }
         }
     }
 
@@ -303,7 +347,9 @@ final class JobSchedulerImpl {
                 else if (t == android.os.Bundle.class) a[n] = i.getTransientExtras();
                 else if (t == android.content.ClipData.class) a[n] = i.getClipData();
                 else if (t == boolean.class) a[n] = false;
-                else a[n] = null;  // trigger URIs/authorities, Network
+                else if (t == android.net.Network.class) {
+                    a[n] = i.getRequiredNetwork() != null ? ConnectivityManagerImpl.INSTANCE.network() : null;
+                } else a[n] = null;  // trigger URIs/authorities
             }
             k.setAccessible(true);
             return k.newInstance(a);

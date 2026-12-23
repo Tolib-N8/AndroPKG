@@ -23,6 +23,12 @@ for app in "$root"/tests/apps/*/; do
   name=$(basename "$app"); w="$root/build/apps/$name"; rm -rf "$w"; mkdir -p "$w/classes" "$w/res"
   "$BT/aapt2" compile --dir "$app/res" -o "$w/res.zip"
   assets=""; [ -d "$app/assets" ] && assets="-A $app/assets -0 bin"  # .bin stored: openFd-able
+  if [ -f "$app/inner/AndroidManifest.xml" ]; then  # an APK in the APK (no code): assets/inner.apk
+    mkdir -p "$w/assets"
+    "$BT/aapt2" link -I "$SDK" --manifest "$app/inner/AndroidManifest.xml" -o "$w/assets/inner.apk" \
+      --min-sdk-version 24 --target-sdk-version 34
+    assets="-A $w/assets"
+  fi
   "$BT/aapt2" link -I "$SDK" --manifest "$app/AndroidManifest.xml" -o "$w/base.apk" "$w/res.zip" \
     --java "$w/gen" --min-sdk-version 24 --target-sdk-version 34 $assets
   cp "$w/base.apk" "$root/build/apps/$name.apk"

@@ -82,6 +82,25 @@ final class HostBridge {
         }
     }
 
+    private static native void nativeKeepRunning(boolean on);
+
+    private static final java.util.Set<String> busy = new java.util.HashSet<>();
+
+    /** While someone has something to finish, the app runs on for a while in the background (iOS: about 30 s). */
+    static void keepRunning(String who, boolean on) {
+        synchronized (busy) {
+            boolean was = !busy.isEmpty();
+            if (on) busy.add(who);
+            else busy.remove(who);
+            if (was == !busy.isEmpty()) return;
+            try {
+                nativeKeepRunning(on);
+            } catch (UnsatisfiedLinkError e) {
+                // (no host)
+            }
+        }
+    }
+
     private static native void nativeSystemBars(boolean status, boolean navigation, boolean darkIcons);
 
     private static int bars = -1;

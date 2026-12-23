@@ -393,7 +393,8 @@ public final class AndroPkgSystem {
         services.put("jobscheduler", LocalService.create("android.app.job.IJobScheduler", new JobSchedulerImpl()));
         services.put("notification", LocalService.create("android.app.INotificationManager", new NotificationManagerImpl()));
         services.put("mount", LocalService.create("android.os.storage.IStorageManager", new StorageManagerImpl()));
-        services.put("connectivity", LocalService.create("android.net.IConnectivityManager", new ConnectivityManagerImpl()));
+        services.put("connectivity", LocalService.create("android.net.IConnectivityManager", ConnectivityManagerImpl.INSTANCE));
+        services.put("wifi", LocalService.create("android.net.wifi.IWifiManager", new ConnectivityManagerImpl.Wifi()));
         services.put("audio", LocalService.create("android.media.IAudioService", new AudioServiceImpl()));
         services.put("uri_grants", LocalService.create("android.app.IUriGrantsManager", new DocumentsImpl.UriGrants()));
         services.put("media.camera", LocalService.create("android.hardware.ICameraService", CameraServiceImpl.INSTANCE));
@@ -470,6 +471,7 @@ public final class AndroPkgSystem {
                 return mediaStoreHolder;
             }
             if (DocumentsImpl.AUTHORITY.equals(name)) return DocumentsImpl.holder();
+            if (DownloadsProvider.AUTHORITY.equals(name)) return DownloadsProvider.holder();
             Log.w(TAG, "content provider \"" + name + "\" not provided");
             return null;
         }
@@ -495,7 +497,9 @@ public final class AndroPkgSystem {
             new android.os.Handler(android.os.Looper.getMainLooper())
                     .post(dev.andropkg.system.webview.TextWebView::install);
             PowerImpl.INSTANCE.startBattery(broadcasts);
+            ConnectivityManagerImpl.INSTANCE.start();
             new android.os.Handler(android.os.Looper.getMainLooper()).post(AlarmManagerImpl.INSTANCE::start);
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(DownloadsProvider::resume);
             Intent intent = HostApp.takeLink();  // (opened by a link of another iOS app)
             if (intent == null) {
                 intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)

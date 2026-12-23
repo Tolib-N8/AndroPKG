@@ -124,8 +124,16 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Links from other iOS apps into a converted app: `scripts/convert-ipa.sh` puts the schemes of
   its intent filters into Info.plist. (`https` App Links need the website's owner: iOS opens
   them only in apps that the site names.)
-- ⏳ Sign-in pages that return through an `https` App Link; installing an APK that an app
-  downloaded (`ACTION_VIEW`).
+- ⏳ Sign-in pages that return through an `https` App Link.
+- ✅ The iPhone's network as it is, instead of "Wi-Fi, connected" always: `ConnectivityManager`
+  callbacks, broadcasts, addresses, DNS and router, metered networks, Low Data Mode as Data
+  Saver, `WifiManager`. Jobs (WorkManager) wait for the network and the charger they ask for.
+- ✅ `DownloadManager`: redirects, going on after a cut and in the next launch, waiting for
+  Wi-Fi, notifications, the list that apps query. A download goes on for a while after the app
+  leaves the screen (what iOS allows).
+- ✅ Installing an APK that an app downloaded (`ACTION_VIEW`, `INSTALL_PACKAGE`,
+  `PackageInstaller`) and removing apps, each after asking the user. (With the native libraries
+  that such an APK may have, signing works as for any import.)
 - ✅ Recording: the microphone (`AudioRecord`, AAudio and OpenSL ES input) behind iOS's own
   permission, `MediaRecorder` with sound, a Surface or the camera (pause, limits, next files),
   and `MediaMuxer`: MP4, 3GP, Ogg, ADTS. (Voice "as AMR" is AAC: iOS has no AMR encoder.)

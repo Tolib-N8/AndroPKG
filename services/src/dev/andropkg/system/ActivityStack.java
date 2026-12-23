@@ -498,6 +498,23 @@ final class ActivityStack {
         });
     }
 
+    /** Something that takes several of the host's screens, with a result at the end (once, on any thread). */
+    interface Flow { void run(Outcome answer); }
+    interface Outcome { void done(int resultCode, Intent data); }
+
+    void startFlow(IBinder resultTo, String resultWho, int requestCode, Flow flow) {
+        final Record caller;
+        synchronized (this) {
+            caller = pauseForResult(resultTo);
+        }
+        android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        flow.run((resultCode, data) -> main.post(() -> {
+            synchronized (this) {
+                deliverResult(caller, resultWho, requestCode, resultCode, data);
+            }
+        }));
+    }
+
     /**
      * ACTION_IMAGE_CAPTURE / ACTION_VIDEO_CAPTURE: the iOS camera screen. The photo or video goes
      * where EXTRA_OUTPUT says; without it, a photo comes back as a small bitmap ("data") and a

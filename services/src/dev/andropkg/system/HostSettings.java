@@ -51,6 +51,7 @@ final class HostSettings {
                 case "night": night = v.equals("1"); break;
                 case "font": fontScale = Float.parseFloat(v); break;
                 case "bold": bold = v.equals("1"); break;
+                case "net": ConnectivityManagerImpl.INSTANCE.changed(v); break;
                 default: Log.w(TAG, "unknown setting " + s);
             }
         }

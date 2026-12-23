@@ -9,6 +9,7 @@
 //   viewing a file                      QLPreviewController
 //   the Storage Access Framework        UIDocumentPickerViewController
 //   tel:, mailto:, maps, settings       openURL
+//   the package installer               UIAlertController
 //
 // Every request is answered exactly once: the Android activity that asked stays paused until then.
 #include <dlfcn.h>
@@ -19,6 +20,8 @@
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
+
+#import "Launcher.h"
 
 // A request and what its screen needs. The screen holds it (Attach): however it goes away, the
 // request is answered, with nothing (cancelled) if no answer was given before.
@@ -323,6 +326,21 @@ static NSArray<UTType*>* ContentTypes(NSArray<NSString*>* mimeTypes) {
   return types.count ? types : @[ UTTypeItem ];
 }
 
+// PackageInstallerScreen's questions; `yes` is what the first button does besides answering.
+static void Ask(AndropkgRequest* r, NSString* title, NSString* text, NSString* yes, UIAlertActionStyle style, NSString* no,
+                void (^then)(void) = nil) {
+  UIAlertController* a = [UIAlertController alertControllerWithTitle:title message:text
+                                                      preferredStyle:UIAlertControllerStyleAlert];
+  if (yes) {
+    [a addAction:[UIAlertAction actionWithTitle:yes style:style handler:^(UIAlertAction*) {
+      [r answer:@[ @"yes" ]];
+      if (then) then();
+    }]];
+  }
+  [a addAction:[UIAlertAction actionWithTitle:no style:UIAlertActionStyleCancel handler:^(UIAlertAction*) { [r answer:nil]; }]];
+  Present(r, a);
+}
+
 static void ShowRequest(int requestId, NSString* kind, NSDictionary<NSString*, NSArray<NSString*>*>* args) {
   AndropkgRequest* r = Request(requestId);
   NSString* link = args[@"url"].firstObject;
@@ -365,6 +383,28 @@ static void ShowRequest(int requestId, NSString* kind, NSDictionary<NSString*, N
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     [NSFileManager.defaultManager createFileAtPath:file contents:NSData.data attributes:nil];
     [r pickDocuments:[[UIDocumentPickerViewController alloc] initForExportingURLs:@[ [NSURL fileURLWithPath:file] ] asCopy:NO]];
+  } else if ([kind isEqualToString:@"install"]) {
+    BOOL update = args[@"update"] != nil;
+    NSString* version = args[@"version"].firstObject;
+    Ask(r, args[@"label"].firstObject ?: @"APK",
+        [NSString stringWithFormat:@"%@%@", update ? @"Обновить это приложение?" : @"Установить это приложение?",
+                                   version ? [@"\nВерсия " stringByAppendingString:version] : @""],
+        update ? @"Обновить" : @"Установить", UIAlertActionStyleDefault, @"Отмена");
+  } else if ([kind isEqualToString:@"installed"]) {
+    NSString* path = args[@"path"].firstObject;
+    Ask(r, [NSString stringWithFormat:@"«%@» установлено", args[@"label"].firstObject],
+        @"Оно в списке приложений AndroPkg. Чтобы открыть его сейчас, AndroPkg закроет текущее приложение и свернётся: "
+        @"откройте AndroPkg снова.",
+        @"Открыть", UIAlertActionStyleDefault, @"Готово", ^{ AndropkgRelaunchInto(path); });
+  } else if ([kind isEqualToString:@"install-failed"]) {
+    NSDictionary* why = @{@"damaged" : @"Это не APK, или файл повреждён.",
+                          @"older" : @"Уже установлена более новая версия.",
+                          @"space" : @"Файл не удалось сохранить: возможно, не хватает места."};
+    Ask(r, [NSString stringWithFormat:@"«%@» не установлено", args[@"label"].firstObject ?: @"Приложение"],
+        why[args[@"why"].firstObject ?: @""], nil, UIAlertActionStyleDefault, @"OK");
+  } else if ([kind isEqualToString:@"uninstall"]) {
+    Ask(r, [NSString stringWithFormat:@"Удалить «%@»?", args[@"label"].firstObject], nil, @"Удалить",
+        UIAlertActionStyleDestructive, @"Отмена");
   } else {
     NSLog(@"andropkg: request %@: nothing to show", kind);
   }

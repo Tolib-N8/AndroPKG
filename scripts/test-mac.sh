@@ -337,6 +337,37 @@ ANDROPKG_TEST_SCRIPT="wait 500; exit" run settings-again "test: script done" "$p
 grep -qF "main 0 Bonjour fr-CA,ru-RU,en-US default=fr-CA ltr dark" "$log/settings-again.log" || fail "settings: the app's own are lost" settings-again
 [ "$(grep -o "id ok .*" "$log/settings.log")" = "$(grep -o "id ok .*" "$log/settings-again.log")" ] || fail "settings: another android_id" settings-again
 echo "ok   settings checks"
+# The network as the host tells of it (lost, cellular, Low Data Mode); DownloadManager: names,
+# redirects, errors, going on after a cut and in the next run; jobs and downloads that wait for a
+# network; installing and removing a downloaded APK.
+rm -rf build/android-root/data/app/downloads
+wifi="net=wifi,if=en0,ip=192.168.1.5/24,ip=fe80::1/64,gw=192.168.1.1,dns=192.168.1.1,dns=1.1.1.1"
+host="install=yes;installed=;install-failed=;uninstall=yes;open="
+ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_NOTIFICATIONS=1 ANDROPKG_TEST_SCRIPT="wait 15000; phone net=none; wait 1500; phone net=cell,if=pdp_ip0,ip=10.1.2.3/32,tech=nr; wait 2000; phone $wifi; wait 1500; phone $wifi,low; wait 500; phone $wifi; wait 3500; exit" \
+  run downloads "\[downloads\] done" "-Dandropkg.phone=$wifi" $(apk downloads)
+for want in "network WIFI wifi=true cell=false validated=true metered=false saver=1" "interface there: true addresses=true dns=true route=true" \
+    "wifi on=true ssid=<unknown ssid> ip=truetrue mask=24 gateway=true" "wifi: link 2 address(es), 2 dns, 1 route(s)" "bluetooth: unavailable" \
+    "plain 8/0 10 of 10, text/plain, привет.txt, content://downloads/all_downloads/1 = plain text text/plain true" "GET /plain X-Test=a: b" \
+    "agent AndroidDownloadManager/14 (Linux; U; Android 14; arm64 Build/UE1A" "GET /plain?after=redirect" "moved 8/0 10 of 10, text/plain, Moved" \
+    "missing 16/404 0 of -1" "loop 16/1005" "file:///storage/emulated/0/Download/andropkg-test.dat true" "Download/andropkg-test-1.dat true" \
+    "changes true" "cut 4/1 450000 of 900001" "GET /cut bytes=450000- if \"v1\"" "cut 8/0 900001 of 900001 true" "remove 2 1 gone file=false" \
+    "failed ones 2" "added 8/0 3 of 3, text/plain, Own" "default: lost" "wifi: lost" "CONNECTIVITY_CHANGE (sticky) WIFI CONNECTED none=false" "CONNECTIVITY_CHANGE WIFI DISCONNECTED none=true" \
+    "network none" "job 1 waits for a network" "waits 4/2" "default: capabilities other metered" "CONNECTIVITY_CHANGE MOBILE CONNECTED none=false" \
+    "job started, network=true" "network MOBILE/NR wifi=false cell=true validated=true metered=true" "waits 4/3" "network WIFI wifi=true cell=false validated=true metered=false saver=1; waits 8/0" \
+    "job stopped" "wifi: capabilities wifi metered" "apk application/vnd.android.package-archive application/vnd.android.package-archive" \
+    "installer ComponentInfo{com.android.packageinstaller/com.android.packageinstaller.InstallStart} may=true" "before none" \
+    "host request install label=Inner app version=1.3" "host request installed label=Inner app path=" "PACKAGE_ADDED package:dev.andropkg.test.inner" \
+    "install -1 -> 1.3" "again -1 1 -> 1.3" "PACKAGE_REPLACED package:dev.andropkg.test.inner" "bad 1 -2" "uninstall -1 -> none" "nothing to uninstall 1" \
+    "\"title\":\"inner.apk\"" "left 2/0"; do
+  grep -qF -- "$want" "$log/downloads.log" || fail "downloads: $want" downloads
+done
+grep -q "WRONG" "$log/downloads.log" && fail "downloads" downloads
+[ "$(grep -c "default: lost" "$log/downloads.log")" = 1 ] || fail "downloads: the default network lost more than once" downloads
+ANDROPKG_TEST_SCRIPT="wait 25000; exit" run downloads-again "\[downloads\] done" $(apk downloads)
+for want in "goes on at" "left 8/0 900001 of 900001 true" "cleared true true"; do
+  grep -qF -- "$want" "$log/downloads-again.log" || fail "downloads: $want" downloads-again
+done
+echo "ok   downloads checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.
