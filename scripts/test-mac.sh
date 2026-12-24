@@ -598,5 +598,40 @@ for want in "100,560 = ff0000" "100,660 = 000080" "320,560 = ff0000" "320,660 = 
 done
 grep -q "unimplemented NDK function" "$log/frames.log" && fail "frames: unimplemented function called" frames
 echo "ok   frames checks"
+# The NDK's media library: a film (its frames get brighter, the top quarter is white, turned by 90
+# degrees) encoded, written, read and decoded with buffers, surfaces and callbacks.
+scripts/prepare-native-libs.sh build/apps/ndkmedia.apk build/android-root/data/app/ndkmedia/lib macos >/dev/null
+ANDROPKG_TEST_SCRIPT="wait 9000; exit" run ndkmedia "test: script done" $(apk ndkmedia)
+for want in "; all=1 -5 1099511627776 1.5 2.25 7 hello abc 1,2,3,4 wrong type=0 missing=0 cleared=[]" \
+    "encode: named=1 configure=0 input=21:320x240 start=0 samples=30 end=1 track=0 of 1 video/avc stop=0,0 delete=0,0 written=1" \
+    "video/avc 320x240 rotation=90 duration=10 csd=1 file=video/mp4 none=1 select=0 first=0:1:0 size=1 sync=1 samples=30 after=-1,-1 seek=0 again=30 delete=0 custom=0:30 closed=1 path=0 missing=-10007" \
+    "decode: buffers=30 right=30 reader=0 surface=30 images=30 right=30 planes=3" "uv=1,1" "thread=1 rendered=1" \
+    "play: frames=30 rendered=30" "view: 240x320 right=true left=false top=false bottom=false" \
+    "images: bad=-10004 32x24 format=1 max=2 empty=-30001 next=0 fence=-1 second=0 third=-30002 pixels=ff0000ff,ff00ff00" \
+    "latest=0:ff445566 buffer=32x24:1 private=-10002" "done=1 all=1 loud=1 1:44100 formats=1 errors=0 delete=0" \
+    "samples=5 config=1 end=1 persistent=0 window=320x240 parameters=0 signal=0 samples=5 config=1 end=1" \
+    "wrong: codec=1 type=1 early=1,1 drm=0,0 crypto=2:1:1:40 muxer=1" "[ndkmedia] done"; do
+  grep -qF "$want" "$log/ndkmedia.log" || fail "ndkmedia: $want" ndkmedia
+done
+grep -q "unimplemented NDK function" "$log/ndkmedia.log" && fail "ndkmedia: unimplemented function called" ndkmedia
+echo "ok   ndkmedia checks"
+# The NDK's cameras on the test camera: preview (upright on the view, as the sensor sees it in YUV), a
+# photo, bursts, what is aborted, sessions that replace each other, a camera taken over.
+scripts/prepare-native-libs.sh build/apps/ndkcamera.apk build/android-root/data/app/ndkcamera/lib macos >/dev/null
+ANDROPKG_TEST_CAMERA=ask ANDROPKG_TEST_SCRIPT="wait 9000; exit" run ndkcamera "test: script done" $(apk ndkcamera)
+for want in "list: 0 n=2 [0: 0 facing=1 orientation=90 jpeg=1,4032x3024 yuv=15,1920x1440] tags=1,1 missing=-10004 copy=90 logical=0,0 [1: 0 facing=0 orientation=270" \
+    "unknown=-10001,1 available=2" "java: orientation=90 jpeg=1 null" "denied: -10013 null=1" \
+    "open: 0 id=0 unavailable=1 unknown=-10001 second=-10010" \
+    "requests: 0 intent=2 manual=-10001 set=0,0,0 type=-10001 tag=-10001 copy=90,2.0,1 tags=1 removed=-10004" \
+    "preview: 0 supported=0 device=1 ready=1 repeating=0,0 started=1 completed=1 wrong=0 af=4 focal=1 context=1 active=1 yuv=1,RGBW" \
+    "view: WRGB" "photo: 0 completed=1 ended=1 same=1 frame=1 format=100 planes=1 jpeg=1 goes on=1 stop=0 ended=1 ready=1 quiet=1" \
+    "jpeg: 1920x1440 RGBW" \
+    "sessions: prepared=0,1 burst=0,3 ended=1 abort=0 all=60 failed=1 ended=1 wrong=0 next=1 untargeted=-10001 stranger=-10001 new=0 closed=1 old=-10007 draws=0,1,0 ended=1 closed=2" \
+    "taken: 0 disconnected=1 errors=0 session=-10002 close=0 again=0 runs=1 closed=0 quiet=1 after=-10007" \
+    "close: available=1 open=0 unregistered=1" "[ndkcam] done"; do
+  grep -qF "$want" "$log/ndkcamera.log" || fail "ndkcamera: $want" ndkcamera
+done
+grep -q "unimplemented NDK function" "$log/ndkcamera.log" && fail "ndkcamera: unimplemented function called" ndkcamera
+echo "ok   ndkcamera checks"
 # Host lifecycle: iOS background/foreground pauses+stops and restarts+resumes the activity.
 ANDROPKG_TEST_BACKGROUND=1 run background "HelloTest.*onRestart" $(apk hello)

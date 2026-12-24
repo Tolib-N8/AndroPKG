@@ -48,6 +48,8 @@
 #include "../graphics/surface_consumer.h"
 #include "codec_encoder.h"
 #include "decoder.h"
+#include "frame_convert.h"
+#include "image_core.h"
 #include "jni_defaults.h"
 #include "media_util.h"
 #include "opus.h"
@@ -467,6 +469,7 @@ class VideoDecoder {
   int width = 0, height = 0;
   bool sizeChanged = false;
   bool toMemory = false;  // the app reads the frames: 4:2:0, not BGRA
+  bool toYuv = false;     // ... from an ImageReader
 
  private:
   static constexpr size_t kReorder = 4;
@@ -538,7 +541,7 @@ class VideoDecoder {
     }
     NSDictionary* attrs = @{
       (id)kCVPixelBufferPixelFormatTypeKey :
-          @(toMemory ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA),
+          @(toMemory || toYuv ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA),
       (id)kCVPixelBufferMetalCompatibilityKey : @YES,
       (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
     };
@@ -584,11 +587,22 @@ class VideoDecoder {
 };
 
 // window_jni.cc (libandroid_runtime, loaded first): shows a decoded frame on a Surface (its
-// mNativeObject).
-void PostToSurface(int64_t surface, CVPixelBufferRef frame, int64_t timestampNs) {
-  using Post = void (*)(int64_t, void*, int64_t);
-  static Post post = reinterpret_cast<Post>(dlsym(RTLD_DEFAULT, "andropkg_surface_post_pixel_buffer"));
-  if (post) post(surface, frame, timestampNs);
+// mNativeObject), turned clockwise as its file says (an ImageReader gets it as it is coded).
+void PostToSurface(int64_t surface, CVPixelBufferRef frame, int rotation, int64_t timestampNs) {
+  static auto post = ANDROPKG_HOST(andropkg_surface_post_pixel_buffer);
+  static auto postTurned = ANDROPKG_HOST(andropkg_surface_post_camera_frame);
+  if (rotation == 0) {
+    if (post) post(surface, frame, timestampNs);
+  } else if (postTurned) {
+    int w = (int)CVPixelBufferGetWidth(frame), h = (int)CVPixelBufferGetHeight(frame);
+    postTurned(surface, frame, w, h, rotation, false, timestampNs);
+  }
+}
+// An ImageReader for YUV: the decoder's own planes go there, not an RGB picture.
+bool TakesYuv(int64_t surface) {
+  static auto get = ANDROPKG_HOST(andropkg_surface_get_info);
+  andropkg_surface_info info;
+  return surface && get && get(surface, &info) && info.consumer && info.format == andropkg_image::kYuv;
 }
 jfieldID gSurfaceNative;  // android.view.Surface.mNativeObject
 
@@ -601,7 +615,7 @@ constexpr size_t kMaxPendingFrames = 6;
 constexpr size_t kInputSize = 128 * 1024, kOutputSize = 128 * 1024;
 enum { INFO_TRY_AGAIN_LATER = -1, INFO_OUTPUT_FORMAT_CHANGED = -2, INFO_OUTPUT_BUFFERS_CHANGED = -3 };
 enum { FLAG_END_OF_STREAM = 4, FLAG_CODEC_CONFIG = 2 };
-enum { EVENT_CALLBACK = 1, CB_INPUT_AVAILABLE = 1, CB_OUTPUT_AVAILABLE = 2, CB_ERROR = 3, CB_OUTPUT_FORMAT_CHANGE = 4 };
+enum { EVENT_CALLBACK = 1, EVENT_FRAME_RENDERED = 3, CB_INPUT_AVAILABLE = 1, CB_OUTPUT_AVAILABLE = 2, CB_ERROR = 3, CB_OUTPUT_FORMAT_CHANGE = 4 };
 
 struct Codec {
   int desc;
@@ -630,6 +644,8 @@ struct Codec {
   // Video: the decoder, the output Surface (mNativeObject) and the frame each output holds.
   std::unique_ptr<VideoDecoder> vdec;
   int64_t surface = 0;
+  int rotation = 0;
+  bool tellRendered = false;  // MediaCodec.OnFrameRenderedListener
   bool planar = false, buffersChanged = false;  // (no Surface) I420; the output buffers were replaced
   CVPixelBufferRef frame[kNumOutput] = {};
   int64_t framePts[kNumOutput] = {};
@@ -888,6 +904,8 @@ void cs_configure(JNIEnv* env, jobject thiz, jobjectArray keys, jobjectArray val
     c->vdec->Init(c->format);
     c->surface = SurfaceNative(env, surface);
     c->vdec->toMemory = c->surface == 0;
+    c->vdec->toYuv = TakesYuv(c->surface);
+    c->rotation = (int)((c->format.Int("rotation-degrees", 0) % 360 + 360) % 360);
     c->planar = c->format.Int("color-format", 0) == 19;
     if (!c->surface && c->vdec->width > 0 && c->vdec->height > 0) {
       for (auto& b : c->out) b.assign(YuvSize(c->vdec->width, c->vdec->height), 0);
@@ -1155,6 +1173,10 @@ jint cs_dequeueOutput(JNIEnv* env, jobject thiz, jobject info, jlong timeoutUs) 
     return r;
   }
   std::unique_lock<std::mutex> g(c->lock);
+  if (!c->started) {
+    Throw(env, "java/lang/IllegalStateException", "not started");
+    return INFO_TRY_AGAIN_LATER;
+  }
   if (c->formatPending) {
     c->formatPending = false;
     return INFO_OUTPUT_FORMAT_CHANGED;
@@ -1179,6 +1201,25 @@ jint cs_dequeueOutput(JNIEnv* env, jobject thiz, jobject info, jlong timeoutUs) 
   return r.index;
 }
 
+CVPixelBufferRef ToRgb(CVPixelBufferRef in) {  // (takes `in`)
+  CVPixelBufferRef out = nullptr;
+  NSDictionary* attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}, (id)kCVPixelBufferMetalCompatibilityKey : @YES};
+  CVPixelBufferCreate(nullptr, CVPixelBufferGetWidth(in), CVPixelBufferGetHeight(in), kCVPixelFormatType_32BGRA,
+                      (__bridge CFDictionaryRef)attrs, &out);
+  FrameConverter converter;
+  bool ok = out && converter.Into(in, out);
+  CVPixelBufferRelease(in);
+  if (!ok && out) CVPixelBufferRelease(out);
+  return ok ? out : nullptr;
+}
+
+void cs_enableRendered(JNIEnv* env, jobject thiz, jboolean on) {
+  Codec* c = GetCodec(env, thiz);
+  if (!c) return;
+  std::lock_guard<std::mutex> g(c->lock);
+  c->tellRendered = on;
+}
+
 void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jboolean atTime, jlong timeNs) {
   Codec* c = GetCodec(env, thiz);
   if (!c) return;
@@ -1189,7 +1230,9 @@ void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jb
   std::vector<Codec::Ready> made;
   std::vector<int> resumed;  // held input buffers given back
   CVPixelBufferRef show = nullptr;
-  int64_t surface = 0, timestampNs = 0;
+  int64_t surface = 0, timestampNs = 0, ptsUs = 0;
+  int rotation = 0;
+  bool tell = false;
   {
     std::lock_guard<std::mutex> g(c->lock);
     if (index < 0 || index >= kNumOutput) return;
@@ -1198,7 +1241,10 @@ void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jb
       if (render && c->surface && c->frame[index]) {
         show = c->frame[index];
         surface = c->surface;
-        timestampNs = atTime ? timeNs : c->framePts[index] * 1000;
+        ptsUs = c->framePts[index];
+        timestampNs = atTime ? timeNs : ptsUs * 1000;
+        rotation = c->rotation;
+        tell = c->tellRendered;
       } else if (c->frame[index]) {
         CVPixelBufferRelease(c->frame[index]);
       }
@@ -1218,8 +1264,17 @@ void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jb
     c->changed.notify_all();
   }
   if (show) {
-    PostToSurface(surface, show, timestampNs);
+    if (CVPixelBufferGetPixelFormatType(show) != kCVPixelFormatType_32BGRA && !TakesYuv(surface)) {
+      show = ToRgb(show);  // (setOutputSurface, after an ImageReader's)
+    }
+    if (show) PostToSurface(surface, show, rotation, timestampNs);
     CVPixelBufferRelease(show);
+    if (tell && c->self) {
+      JMap m(env);
+      m.PutLong("0-media-time-us", ptsUs);
+      m.PutLong("0-system-nano", (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+      env->CallVoidMethod(c->self, gPostEvent, EVENT_FRAME_RENDERED, 0, 0, m.get());
+    }
   }
   if (c->async) {
     for (auto& r : made) Post(env, c, CB_OUTPUT_AVAILABLE, r.index, BufferInfo(env, 0, r.size, r.pts, r.flags));
@@ -1552,6 +1607,7 @@ struct Track {
   std::string mime;
   int rate = 0, channels = 0;
   int width = 0, height = 0;  // (video)
+  int rotation = 0;           // clockwise, to show it
   float frameRate = 0;
   int64_t durationUs = -1;
   std::vector<Bytes> csd;
@@ -1708,6 +1764,8 @@ bool OpenVideoTracks(Extractor* x, const Bytes& file) {
       t->width = dim.width;
       t->height = dim.height;
       t->frameRate = track.nominalFrameRate;
+      CGAffineTransform turn = track.preferredTransform;
+      t->rotation = ((int)lrint(atan2(turn.b, turn.a) * 180 / M_PI) + 360) % 360;
       t->durationUs = (int64_t)(CMTimeGetSeconds(asset.duration) * 1e6);
       static const uint8_t kStart[] = {0, 0, 0, 1};
       size_t count = 0;
@@ -1949,6 +2007,7 @@ jobject ex_trackFormat(JNIEnv* env, jobject thiz, jint i) {
     m.PutInt("width", t.width);
     m.PutInt("height", t.height);
     if (t.frameRate > 0) m.PutInt("frame-rate", (int)lrintf(t.frameRate));
+    if (t.rotation) m.PutInt("rotation-degrees", t.rotation);
   } else {
     m.PutInt("sample-rate", t.rate);
     m.PutInt("channel-count", t.channels);
@@ -2144,6 +2203,7 @@ void RegisterCodecs(JNIEnv* env) {
       M("native_start", "()V", cs_start),
       M("native_stop", "()V", cs_stop),
       M("native_flush", "()V", cs_flush),
+      M("native_enableOnFrameRenderedListener", "(Z)V", cs_enableRendered),
       M("native_dequeueInputBuffer", "(J)I", cs_dequeueInput),
       M("native_queueInputBuffer", "(IIIJI)V", cs_queueInput),
       M("native_queueSecureInputBuffer", "(IILandroid/media/MediaCodec$CryptoInfo;JI)V", cs_queueSecureInput),

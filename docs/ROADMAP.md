@@ -60,6 +60,10 @@ These questions decided whether the approach could work at all.
   `getifaddrs`, wide text, `iconv`, resolver messages, ...). What iOS doesn't allow (processes,
   terminals, other users) fails with Linux's error codes, as on a locked-down Android.
 - ✅ AAudio and OpenSL ES on Core Audio.
+- ✅ `libmediandk`: codecs with buffers, surfaces and callbacks, extractors (files, descriptors, an
+  app's own data source), the muxer, `AImageReader`. No DRM.
+- ✅ `libcamera2ndk`: cameras and their characteristics, preview, frames and photos for native code, on
+  the service that Camera2 uses.
 
 ## ✅ M5: Media, web and delivery
 

@@ -239,6 +239,7 @@ TARGETS = [
                         f"{ANDROPKG}/runtime/android_runtime/ndk_android.cc",
                         f"{ANDROPKG}/runtime/android_runtime/ndk_choreographer.cc",
                         f"{ANDROPKG}/runtime/android_runtime/ndk_sensor.cc",
+                        f"{ANDROPKG}/runtime/android_runtime/ndk_camera.cc",
                         f"{ANDROPKG}/runtime/android_runtime/native_activity.cc",
                         f"{ANDROPKG}/runtime/android_runtime/system_properties.cc",
                         f"{ANDROPKG}/runtime/android_runtime/process_stubs.cc",

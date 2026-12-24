@@ -16,10 +16,10 @@ final class CameraServiceImpl {
     private static final String TAG = "andropkg-camera";
 
     // ICameraServiceListener.STATUS_* and TORCH_STATUS_*
-    private static final int STATUS_PRESENT = 1, STATUS_NOT_AVAILABLE = -2;
+    static final int STATUS_PRESENT = 1, STATUS_NOT_AVAILABLE = -2;
     private static final int TORCH_NOT_AVAILABLE = 0, TORCH_OFF = 1, TORCH_ON = 2;
     // ICameraService.ERROR_*
-    private static final int ERROR_ILLEGAL_ARGUMENT = 3, ERROR_MAX_CAMERAS_IN_USE = 7;
+    private static final int ERROR_PERMISSION_DENIED = 1, ERROR_ILLEGAL_ARGUMENT = 3, ERROR_MAX_CAMERAS_IN_USE = 7;
 
     static final int FORMAT_PRIVATE = 0x22, FORMAT_YUV = 0x23, FORMAT_BLOB = 0x21;
 
@@ -93,13 +93,21 @@ final class CameraServiceImpl {
         }
     }
 
-    public synchronized Object connectDevice(Object callbacks, String cameraId, String opPackage, String featureId,
+    public Object connectDevice(Object callbacks, String cameraId, String opPackage, String featureId,
             int uid, int oomScoreOffset, int targetSdk, boolean overrideToPortrait) {
+        return connect(callbacks, cameraId).binder.iface;
+    }
+
+    /** `callbacks`: an ICameraDeviceCallbacks, or an object with its methods. */
+    synchronized CameraDeviceUserImpl connect(Object callbacks, String cameraId) {
         int id = parse(cameraId);
+        if (HostPermissions.check(HostPermissions.CAMERA) != 0) {
+            throw error(ERROR_PERMISSION_DENIED, "camera " + id + ": the app does not have the CAMERA permission");
+        }
         if (!makeRoom(id)) throw error(ERROR_MAX_CAMERAS_IN_USE, "camera " + open.cameraId() + " is open");
         CameraDeviceUserImpl device = new CameraDeviceUserImpl(this, id, CameraHal.list()[id], callbacks);
         opened(device);
-        return device.binder.iface;
+        return device;
     }
 
     /**

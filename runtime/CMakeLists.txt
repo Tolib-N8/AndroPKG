@@ -226,7 +226,8 @@ add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media
             ${CMAKE_CURRENT_SOURCE_DIR}/media/container_writer.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_recorder.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/image_core.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/image_reader.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_writer.mm)
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_writer.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/ndk_image.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/ndk_media.cc)
 add_library(andropkg_soundpool OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/soundpool.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm)
 foreach(_t andropkg_audio andropkg_media_player andropkg_soundpool)
