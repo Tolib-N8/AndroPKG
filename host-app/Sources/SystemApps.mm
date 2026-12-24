@@ -9,11 +9,13 @@
 //   viewing a file                      QLPreviewController
 //   the Storage Access Framework        UIDocumentPickerViewController
 //   tel:, mailto:, maps, settings       openURL
+//   a contact, picked or a new one      CNContactPickerViewController, CNContactViewController
 //   the package installer               UIAlertController
 //
 // Every request is answered exactly once: the Android activity that asked stays paused until then.
 #include <dlfcn.h>
 #import <AuthenticationServices/AuthenticationServices.h>
+#import <ContactsUI/ContactsUI.h>
 #import <PhotosUI/PhotosUI.h>
 #import <QuickLook/QuickLook.h>
 #import <SafariServices/SafariServices.h>
@@ -30,7 +32,8 @@
 @interface AndropkgRequest : NSObject <PHPickerViewControllerDelegate, UIImagePickerControllerDelegate,
                                        UINavigationControllerDelegate, SFSafariViewControllerDelegate,
                                        ASWebAuthenticationPresentationContextProviding, QLPreviewControllerDataSource,
-                                       QLPreviewControllerDelegate, UIDocumentPickerDelegate>
+                                       QLPreviewControllerDelegate, UIDocumentPickerDelegate,
+                                       CNContactPickerDelegate, CNContactViewControllerDelegate>
 @property(nonatomic) int requestId;
 @property(nonatomic) BOOL answered;
 @property(nonatomic, strong) NSURL* file;                         // the one previewed
@@ -174,6 +177,45 @@ static void Present(AndropkgRequest* request, UIViewController* screen) {
 - (void)imagePickerControllerDidCancel:(UIImagePickerController*)picker {
   [picker dismissViewControllerAnimated:YES completion:nil];
   [self answer:nil];
+}
+
+// ---- contacts ----
+// The runtime keeps the contact itself (contacts.mm): the app may read it without the permission for all.
+
+- (void)picked:(CNContact*)contact value:(NSString*)value {
+  if (auto keep = Runtime<void (*)(void*)>("andropkg_contact_picked")) keep((__bridge void*)contact);
+  [self answer:value ? @[ contact.identifier, value ] : @[ contact.identifier ]];
+}
+- (void)contactPicker:(CNContactPickerViewController*)picker didSelectContact:(CNContact*)contact {
+  [self picked:contact value:nil];
+}
+- (void)contactPicker:(CNContactPickerViewController*)picker didSelectContactProperty:(CNContactProperty*)property {
+  id v = property.value;
+  if ([v isKindOfClass:CNPhoneNumber.class]) v = [v stringValue];
+  if ([v isKindOfClass:CNPostalAddress.class]) {
+    v = [CNPostalAddressFormatter stringFromPostalAddress:v style:CNPostalAddressFormatterStyleMailingAddress];
+  }
+  [self picked:property.contact value:[v isKindOfClass:NSString.class] ? v : nil];
+}
+- (void)contactPickerDidCancel:(CNContactPickerViewController*)picker {
+  [self answer:nil];
+}
+
+- (void)contactViewController:(CNContactViewController*)screen didCompleteWithContact:(CNContact*)contact {
+  [screen.navigationController dismissViewControllerAnimated:YES completion:nil];
+  if (contact) [self picked:contact value:nil];
+  else [self answer:nil];
+}
+
+- (void)showContact:(CNContactViewController*)screen closable:(BOOL)closable {
+  screen.delegate = self;
+  UINavigationController* nav = [[UINavigationController alloc] initWithRootViewController:screen];
+  __weak UINavigationController* weak = nav;
+  UIAction* close = [UIAction actionWithHandler:^(UIAction*) { [weak dismissViewControllerAnimated:YES completion:nil]; }];
+  if (closable) {
+    screen.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose primaryAction:close];
+  }
+  Present(self, nav);
 }
 
 // ---- web pages ----
@@ -398,6 +440,42 @@ static void ShowRequest(int requestId, NSString* kind, NSDictionary<NSString*, N
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     [NSFileManager.defaultManager createFileAtPath:file contents:NSData.data attributes:nil];
     [r pickDocuments:[[UIDocumentPickerViewController alloc] initForExportingURLs:@[ [NSURL fileURLWithPath:file] ] asCopy:NO]];
+  } else if ([kind isEqualToString:@"pick-contact"]) {
+    CNContactPickerViewController* picker = [CNContactPickerViewController new];
+    NSString* key = @{@"phones" : CNContactPhoneNumbersKey, @"emails" : CNContactEmailAddressesKey,
+                      @"addresses" : CNContactPostalAddressesKey}[args[@"what"].firstObject ?: @""];
+    if (key) {  // one of the contact's, unless it has only one
+      picker.displayedPropertyKeys = @[ key ];
+      picker.predicateForEnablingContact = [NSPredicate predicateWithFormat:@"%K.@count > 0", key];
+      picker.predicateForSelectionOfContact = [NSPredicate predicateWithFormat:@"%K.@count == 1", key];
+      picker.predicateForSelectionOfProperty = [NSPredicate predicateWithValue:YES];
+    }
+    picker.delegate = r;
+    Present(r, picker);
+  } else if ([kind isEqualToString:@"new-contact"]) {
+    CNMutableContact* contact = nil;
+    if (NSString* json = args[@"json"].firstObject) {
+      if (auto make = Runtime<void* (*)(const char*)>("andropkg_contact_from_json")) contact = CFBridgingRelease(make(json.UTF8String));
+    }
+    if (args[@"existing"] && contact) {
+      CNContactViewController* screen = [CNContactViewController viewControllerForUnknownContact:contact];
+      screen.contactStore = [CNContactStore new];
+      screen.allowsActions = YES;
+      [r showContact:screen closable:YES];
+    } else {
+      CNContactViewController* screen = [CNContactViewController viewControllerForNewContact:contact];
+      [r showContact:screen closable:NO];  // (it has a Cancel button)
+    }
+  } else if ([kind isEqualToString:@"show-contact"] && args[@"id"]) {
+    CNContactStore* store = [CNContactStore new];
+    CNContact* contact = [store unifiedContactWithIdentifier:args[@"id"].firstObject
+                                                 keysToFetch:@[ CNContactViewController.descriptorForRequiredKeys ] error:nil];
+    if (contact) {
+      CNContactViewController* screen = [CNContactViewController viewControllerForContact:contact];
+      screen.contactStore = store;
+      screen.allowsEditing = YES;
+      [r showContact:screen closable:YES];
+    }
   } else if ([kind isEqualToString:@"install"]) {
     BOOL update = args[@"update"] != nil;
     NSString* version = args[@"version"].firstObject;

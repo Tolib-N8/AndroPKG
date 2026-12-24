@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Shortcuts</string>
+    <string name="compose">Compose</string>
+    <string name="compose_long">Compose a new mail</string>
+</resources>

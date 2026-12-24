@@ -7,16 +7,17 @@ import java.util.List;
 
 /**
  * Android's runtime permissions. Every one is granted, but the camera, the microphone, the location,
- * notifications and Bluetooth are iOS's to give (natives: host_permissions.mm): apps ask for them as
+ * notifications, Bluetooth and the contacts are iOS's to give (natives: host_permissions.mm): apps ask for them as
  * they do on Android, and iOS asks the user, once; later answers are the same.
  */
 final class HostPermissions {
     static final String CAMERA = "android.permission.CAMERA", MICROPHONE = "android.permission.RECORD_AUDIO",
             LOCATION = "android.permission.ACCESS_COARSE_LOCATION", PRECISE_LOCATION = "android.permission.ACCESS_FINE_LOCATION",
             NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS", BLUETOOTH = "android.permission.BLUETOOTH_CONNECT",
-            SPEECH = "dev.andropkg.permission.SPEECH_RECOGNITION";  // (only iOS has it)
+            SPEECH = "dev.andropkg.permission.SPEECH_RECOGNITION",  // (only iOS has it)
+            CONTACTS = "android.permission.READ_CONTACTS";
     private static final String[] KINDS =  // andropkg_permissions::Kind
-            {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION, NOTIFICATIONS, BLUETOOTH, SPEECH};
+            {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION, NOTIFICATIONS, BLUETOOTH, SPEECH, CONTACTS};
 
     private static final List<List<Runnable>> waiting = new ArrayList<>();
     static {
@@ -27,6 +28,7 @@ final class HostPermissions {
         for (int i = 0; i < KINDS.length; i++) if (KINDS[i].equals(name)) return i;
         if ("android.permission.ACCESS_BACKGROUND_LOCATION".equals(name)) return 2;
         if ("android.permission.BLUETOOTH_SCAN".equals(name) || "android.permission.BLUETOOTH_ADVERTISE".equals(name)) return 5;
+        if ("android.permission.WRITE_CONTACTS".equals(name)) return 7;
         return -1;
     }
 
@@ -45,6 +47,15 @@ final class HostPermissions {
             return nativeAllowed(kind) ? 0 : -1;
         } catch (UnsatisfiedLinkError e) {
             return 0;  // no host
+        }
+    }
+
+    /** iOS lets the app see contacts: all, or those that the user chose. */
+    static boolean contactsAllowed() {
+        try {
+            return nativeAllowed(7);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
         }
     }
 

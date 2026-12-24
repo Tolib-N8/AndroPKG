@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="compose" android:enabled="true"
+        android:shortcutShortLabel="@string/compose" android:shortcutLongLabel="@string/compose_long">
+        <intent android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.andropkg.test.shortcuts"
+            android:targetClass="dev.andropkg.test.shortcuts.MainActivity" />
+        <intent android:action="dev.andropkg.test.COMPOSE"
+            android:targetPackage="dev.andropkg.test.shortcuts"
+            android:targetClass="dev.andropkg.test.shortcuts.PageActivity">
+            <extra android:name="to" android:value="nobody" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut android:shortcutId="off" android:enabled="false" android:shortcutShortLabel="@string/compose" />
+</shortcuts>

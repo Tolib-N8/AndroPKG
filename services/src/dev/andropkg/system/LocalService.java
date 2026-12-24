@@ -201,13 +201,18 @@ final class LocalService {
     /**
      * Callers often block until the service answers through an IResultReceiver (e.g.
      * SyncResultReceiver with a 5 s timeout), or, for Bluetooth, a SynchronousResultReceiver of
-     * the module's own. An unimplemented method answers "no result".
+     * the module's own, or an AndroidFuture. An unimplemented method answers "no result".
      */
     private static void replyToResultReceivers(Object[] args) {
         if (args == null) return;
         for (Object a : args) {
             if (a != null && a.getClass().getName().endsWith(".modules.utils.SynchronousResultReceiver")) {
                 Hidden.call(a, "send", (Object) null);
+                continue;
+            }
+            // (Its result is awaited without end.)
+            if (a != null && a.getClass().getName().endsWith(".internal.infra.AndroidFuture")) {
+                Hidden.call(a, "complete", (Object) null);
                 continue;
             }
             if (a != null && RESULT_RECEIVER != null && RESULT_RECEIVER.isInstance(a)) {

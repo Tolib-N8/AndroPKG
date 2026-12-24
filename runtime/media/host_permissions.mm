@@ -38,6 +38,7 @@ void p_request(JNIEnv*, jclass, jint kind) {
   if (kind == kNotifications) return andropkg_notifications_ask();
   if (kind == kBluetooth) return andropkg_bluetooth_ask();
   if (kind == kSpeech) return andropkg_speech_ask();
+  if (kind == kContacts) return andropkg_contacts_ask();
   if (IsLocation(static_cast<Kind>(kind))) {
     andropkg_location_ask(static_cast<Kind>(kind));
     return;
@@ -66,6 +67,7 @@ bool Allowed(Kind kind) {
   if (kind == kNotifications) return andropkg_notifications_allowed();
   if (kind == kBluetooth) return andropkg_bluetooth_allowed();
   if (kind == kSpeech) return andropkg_speech_allowed();
+  if (kind == kContacts) return andropkg_contacts_allowed();
   if (IsLocation(kind)) return andropkg_location_allowed(kind == kPreciseLocation);
   if (UseTest(kind)) {
     const char* v = TestValue(kind);
@@ -76,7 +78,7 @@ bool Allowed(Kind kind) {
 
 bool AllowedOrAsk(Kind kind) {
   if (Allowed(kind)) return true;
-  if (kind == kNotifications || kind == kBluetooth || kind == kSpeech) return false;  // (asked for with the first one, or the first use)
+  if (kind == kNotifications || kind == kBluetooth || kind == kSpeech || kind == kContacts) return false;  // (asked for with the first one, or the first use)
   if (IsLocation(kind)) {
     andropkg_location_ask(kind);
     return false;

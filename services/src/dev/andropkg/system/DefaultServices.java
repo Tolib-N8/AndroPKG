@@ -62,7 +62,6 @@ final class DefaultServices {
         {"legacy_permission", "android.permission.ILegacyPermissionManager"},
         {"device_state", "android.hardware.devicestate.IDeviceStateManager"},
         {"keystore", "android.security.IKeyChainService"},
-        {"shortcut", "android.content.pm.IShortcutService"},
         {"launcherapps", "android.content.pm.ILauncherApps"},
         {"role", "android.app.role.IRoleManager"},
         {"print", "android.print.IPrintManager"},

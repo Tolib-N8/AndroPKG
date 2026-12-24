@@ -82,6 +82,17 @@ final class HostBridge {
         }
     }
 
+    private static native void nativeShortcuts(String items, String app);
+
+    /** The icon's quick actions: a JSON array of {"id", "title"}. */
+    static void shortcuts(String items, String app) {
+        try {
+            nativeShortcuts(items, app);
+        } catch (UnsatisfiedLinkError e) {
+            // (no host)
+        }
+    }
+
     private static native void nativeKeepRunning(boolean on);
 
     private static final java.util.Set<String> busy = new java.util.HashSet<>();

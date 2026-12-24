@@ -402,6 +402,7 @@ public final class AndroPkgSystem {
         services.put("servicediscovery", LocalService.create("android.net.nsd.INsdManager", new NsdManagerImpl()));
         services.put("audio", LocalService.create("android.media.IAudioService", new AudioServiceImpl()));
         services.put("speech_recognition", LocalService.create("android.speech.IRecognitionServiceManager", new Speech.Recognizers()));
+        services.put("shortcut", LocalService.create("android.content.pm.IShortcutService", Shortcuts.INSTANCE));
         services.put("texttospeech", LocalService.create("android.speech.tts.ITextToSpeechManager", new Speech.Voices()));
         services.put("uri_grants", LocalService.create("android.app.IUriGrantsManager", new DocumentsImpl.UriGrants()));
         services.put("media.camera", LocalService.create("android.hardware.ICameraService", CameraServiceImpl.INSTANCE));
@@ -479,6 +480,7 @@ public final class AndroPkgSystem {
             }
             if (DocumentsImpl.AUTHORITY.equals(name)) return DocumentsImpl.holder();
             if (DownloadsProvider.AUTHORITY.equals(name)) return DownloadsProvider.holder();
+            if (ContactsProvider.AUTHORITY.equals(name)) return ContactsProvider.holder();
             Log.w(TAG, "content provider \"" + name + "\" not provided");
             return null;
         }
@@ -507,6 +509,15 @@ public final class AndroPkgSystem {
             ConnectivityManagerImpl.INSTANCE.start();
             new android.os.Handler(android.os.Looper.getMainLooper()).post(AlarmManagerImpl.INSTANCE::start);
             new android.os.Handler(android.os.Looper.getMainLooper()).post(DownloadsProvider::resume);
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(Shortcuts::start);
+            if (HostApp.isShortcut()) {  // (the application is to be there first: its resources name them)
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(this::startFirst);
+            } else {
+                startFirst();
+            }
+        }
+
+        private void startFirst() {
             Intent intent = HostApp.takeLink();  // (opened by a link of another iOS app)
             if (intent == null) {
                 intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)

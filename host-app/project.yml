@@ -49,7 +49,7 @@ targets:
         ENABLE_DEBUG_DYLIB: NO
         HEADER_SEARCH_PATHS: "$(SRCROOT)/../third_party/aosp/libnativehelper/include_jni"
         LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
-        OTHER_LDFLAGS: "$(SRCROOT)/../build/runtime-ios/libart.dylib -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreMotion -framework QuartzCore -framework Metal -framework UniformTypeIdentifiers -framework UserNotifications -framework PhotosUI -framework Photos -framework SafariServices -framework AuthenticationServices -framework QuickLook -framework WebKit -framework Network -framework GameController -framework CoreHaptics -framework CoreTelephony -lresolv"
+        OTHER_LDFLAGS: "$(SRCROOT)/../build/runtime-ios/libart.dylib -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreMotion -framework QuartzCore -framework Metal -framework UniformTypeIdentifiers -framework UserNotifications -framework PhotosUI -framework Photos -framework SafariServices -framework AuthenticationServices -framework QuickLook -framework WebKit -framework Network -framework GameController -framework CoreHaptics -framework CoreTelephony -framework Contacts -framework ContactsUI -lresolv"
     dependencies:
       - package: AndroPkgConverter
         product: AndroPkgCore

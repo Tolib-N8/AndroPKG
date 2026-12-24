@@ -607,6 +607,13 @@ static void* VMThread(void*) {
     main_class = "dev/andropkg/system/AndroPkgSystem";
     NSString* name = [@(apk).lastPathComponent stringByDeletingPathExtension];
     g_running_apk = @(apk);
+    // The shortcut for which this app replaces another.
+    NSArray* next = [NSUserDefaults.standardUserDefaults arrayForKey:@"andropkg.nextShortcut"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"andropkg.nextShortcut"];
+    if (next.count == 3 && [next[0] isEqual:@(apk).lastPathComponent] && NSDate.date.timeIntervalSince1970 - [next[2] doubleValue] < 120) {
+      NSString* ident = [next[1] stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
+      setenv("ANDROPKG_LINK", [@"andropkg-shortcut:" stringByAppendingString:ident].UTF8String, 1);
+    }
     // App-private data (/data/user/0/<pkg>): Library/Application Support, not user-visible.
     NSString* support =
         NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
@@ -681,6 +688,36 @@ static void OpenLink(NSURL* url) {
 // The running (or, in the launcher, the chosen) app's file name.
 static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
 
+// The running app's shortcuts (dev.andropkg.system.Shortcuts): quick actions of the icon. In
+// AndroPkg they are those of the app that ran last, whose name they carry.
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_shortcuts(const char* json, const char* app) {
+  NSArray* items = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil];
+  NSString* name = g_launcher ? @(app) : nil;
+  NSMutableArray<UIApplicationShortcutItem*>* out = [NSMutableArray array];
+  for (NSDictionary* i in items) {
+    [out addObject:[[UIApplicationShortcutItem alloc] initWithType:@"andropkg.shortcut" localizedTitle:i[@"title"] localizedSubtitle:name
+                                                              icon:[UIApplicationShortcutIcon iconWithSystemImageName:@"arrow.up.forward.app"]
+                                                          userInfo:@{@"id" : i[@"id"], @"app" : g_running_apk ?: @""}]];
+  }
+  dispatch_async(dispatch_get_main_queue(), ^{ UIApplication.sharedApplication.shortcutItems = out; });
+}
+
+static NSString* const kNextShortcut = @"andropkg.nextShortcut";  // {app, id, when}, for the start that follows
+
+static void OpenShortcut(UIApplicationShortcutItem* item) {
+  NSString *app = static_cast<NSString*>(item.userInfo[@"app"]), *ident = static_cast<NSString*>(item.userInfo[@"id"]);
+  if (!ident) return;
+  if (app.length && RunningApp() && ![RunningApp() isEqualToString:app.lastPathComponent]) {  // another app's (asks)
+    [NSUserDefaults.standardUserDefaults setObject:@[ app.lastPathComponent, ident, @(NSDate.date.timeIntervalSince1970) ]
+                                            forKey:kNextShortcut];
+    andropkg_host_open_app(app.fileSystemRepresentation);
+    return;
+  }
+  if (g_launcher && !RunningApp()) [NSNotificationCenter.defaultCenter postNotificationName:AndropkgOpenApp object:app];
+  OpenLink([NSURL URLWithString:[@"andropkg-shortcut:" stringByAppendingString:
+      [ident stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet]]]);
+}
+
 @interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic, strong) UIWindow* window;
 @end
@@ -748,6 +785,14 @@ static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
   }
   [self.window makeKeyAndVisible];
   if (o.URLContexts.count) [self importApks:o.URLContexts];
+  if (UIApplicationShortcutItem* item = o.shortcutItem) {
+    dispatch_async(dispatch_get_main_queue(), ^{ OpenShortcut(item); });  // (once the launcher is there)
+  }
+}
+- (void)windowScene:(UIWindowScene*)scene performActionForShortcutItem:(UIApplicationShortcutItem*)item
+    completionHandler:(void (^)(BOOL))done {
+  OpenShortcut(item);
+  done(YES);
 }
 // An APK opened in AndroPkg (Files, the share sheet): installed for the launcher.
 - (void)scene:(UIScene*)scene openURLContexts:(NSSet<UIOpenURLContext*>*)contexts {

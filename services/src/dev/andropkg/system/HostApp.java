@@ -3,6 +3,8 @@ package dev.andropkg.system;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -37,6 +39,7 @@ final class HostApp {
      * scripts/convert-ipa.sh), for the activity that takes it; null if there is none.
      */
     static Intent takeLink() {
+        boolean shortcut = isShortcut();
         String url = Os.getenv("ANDROPKG_LINK");
         if (url == null) return null;
         try {
@@ -44,6 +47,7 @@ final class HostApp {
         } catch (ErrnoException e) {
             throw new IllegalStateException(e);
         }
+        if (shortcut) return shortcut(Shortcuts.intents(url));
         Uri uri = Uri.parse(url).normalizeScheme();
         Intent intent = new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
                 .addCategory(Intent.CATEGORY_DEFAULT).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -52,6 +56,23 @@ final class HostApp {
         if (info == null || !info.exported) return null;
         intent.removeCategory(Intent.CATEGORY_DEFAULT);
         return intent.setClassName(info.packageName, info.name);
+    }
+
+    /** The link is one of the app's shortcuts: a quick action of the icon. */
+    static boolean isShortcut() {
+        String url = Os.getenv("ANDROPKG_LINK");
+        return url != null && url.startsWith(Shortcuts.LINK + ":");
+    }
+
+    private static Intent shortcut(Intent[] intents) {
+        if (intents.length == 0) return null;
+        ActivityInfo info = ActivityStack.resolve(intents[0]);
+        if (info == null) return null;
+        for (int i = 1; i < intents.length; i++) {
+            Intent above = intents[i];
+            new Handler(Looper.getMainLooper()).post(() -> AndroPkgSystem.startActivity(above, null, null, null, -1));
+        }
+        return intents[0].setClassName(info.packageName, info.name);
     }
 
     static void openLink() {

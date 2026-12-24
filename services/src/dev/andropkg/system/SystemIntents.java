@@ -40,6 +40,7 @@ import java.util.concurrent.Executors;
  *   OPEN_DOCUMENT, GET_CONTENT,   Files; the answers are DocumentsImpl's documents
  *   CREATE_DOCUMENT, ..._TREE
  *   tel:, mailto:, sms:, geo:     the iOS app for it
+ *   a contact: PICK, INSERT, ...  iOS's contacts (ContactsProvider)
  *   VIEW_DOWNLOADS                shared storage's Download folder, in Files
  *
  * Photos and the camera are PhotoPicker's, packages PackageInstallerScreen's. ActivityStack pauses the activity that asks and
@@ -81,10 +82,11 @@ final class SystemIntents {
             MESSAGES = {"com.android.messaging", "com.android.messaging.ui.conversation.LaunchConversationActivity", "Messages"},
             MAPS = {"com.android.maps", "com.android.maps.MapsActivity", "Maps"},
             LINKS = {"com.android.links", "com.android.links.LinkActivity", "iOS"},
+            CONTACTS = {"com.android.contacts", "com.android.contacts.activities.PeopleActivity", "Contacts"},
             SPEECH = {Speech.PACKAGE, Speech.PACKAGE + ".SpeechActivity", "iOS"},
             INSTALLER = {"com.android.packageinstaller", "com.android.packageinstaller.InstallStart", "Package installer"};
     private static final List<String[]> APPS =
-            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, SPEECH, INSTALLER);
+            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, SPEECH, INSTALLER);
 
     private static String[] appFor(Intent intent, String type) {
         String a = intent.getAction();
@@ -123,6 +125,7 @@ final class SystemIntents {
         }
         if (PackageInstallerScreen.takes(intent, type)) app = INSTALLER;
         if (Speech.takes(intent)) app = SPEECH;
+        if (ContactsProvider.takes(intent, type)) app = CONTACTS;
         // An app may name the activity it found before (queryIntentActivities); another package
         // is an app that is not installed.
         String named = namedPackage(intent);
@@ -247,6 +250,7 @@ final class SystemIntents {
         if (app == null) return null;
         if (app == SHARE) return share(intent);
         if (app == FILES) return files(intent);
+        if (app == CONTACTS) return ContactsProvider.request(intent, type);
         if (app == VIEWER) {
             Request r = new Request("preview");
             r.files.add(intent.getData());

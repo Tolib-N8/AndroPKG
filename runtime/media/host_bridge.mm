@@ -187,6 +187,13 @@ void hb_system_bars(JNIEnv*, jclass, jboolean status, jboolean navigation, jbool
   if (set != nullptr) set(status == JNI_TRUE, navigation == JNI_TRUE, dark_icons == JNI_TRUE);
 }
 
+// nativeShortcuts(items, app): the quick actions of the icon on the home screen.
+void hb_shortcuts(JNIEnv* env, jclass, jstring items, jstring app) {
+  @autoreleasepool {
+    if (auto set = Host<void (*)(const char*, const char*)>("andropkg_host_shortcuts")) set(Str(env, items).UTF8String, Str(env, app).UTF8String);
+  }
+}
+
 // nativeKeepRunning: something is to be finished if the app goes to the background now.
 void hb_keep_running(JNIEnv*, jclass, jboolean on) {
   if (getenv("ANDROPKG_LOG_MEDIA")) NSLog(@"andropkg: keep running: %d", on);
@@ -205,6 +212,7 @@ void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
       M("nativeRequest", "(ILjava/lang/String;[Ljava/lang/String;)Z", hb_request),
       M("nativeCanOpen", "(Ljava/lang/String;)Z", hb_can_open),
       M("nativeSystemBars", "(ZZZ)V", hb_system_bars),
+      M("nativeShortcuts", "(Ljava/lang/String;Ljava/lang/String;)V", hb_shortcuts),
       M("nativeKeepRunning", "(Z)V", hb_keep_running),
       M("nativeOpenBookmark", "(Ljava/lang/String;)Ljava/lang/String;", hb_open_bookmark),
   };

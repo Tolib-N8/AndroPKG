@@ -12,6 +12,8 @@
 	<string>The Android app wants to use Bluetooth devices around you.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>The Android app wants to take pictures.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>The Android app wants to see and change your contacts.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>The Android app wants to make sure that it is you.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

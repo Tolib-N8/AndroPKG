@@ -23,6 +23,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
         ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH ANDROPKG_TEST_SPEECH \
+        ANDROPKG_TEST_CONTACTS \
         ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_TEST_LAYERS ANDROPKG_LINK ANDROPKG_NO_GPU
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
@@ -486,6 +487,49 @@ for want in "recognizer: .* heard: ready, sound, error 6" "from a file: ready, s
   grep -qE "\[speech\] $want" "$log/speech-silence.log" || fail "speech: $want" speech-silence
 done
 echo "ok   speech checks"
+# ContactsContract on (pretend) contacts of iOS: lists, numbers, who calls, search, photos, business
+# cards; a contact made, changed and deleted; one picked, and a number. Then without the permission:
+# only the contact that the user picks, until iOS has asked.
+ANDROPKG_TEST_HOST="pick-contact=A1,+1 415 555 0102;new-contact=C3" ANDROPKG_TEST_SCRIPT="wait 30000; exit" \
+  run contacts "\[contacts\] done" $(apk contacts)
+for want in "list: Ada Lovelace/1/Lovelace, Ada/40/A \| Pizza Place/1/Pizza Place/30/P \| Юрий Алексеевич Гагарин/1/Гагарин, Юрий/40/Ю" \
+    "numbers: .*Ada Lovelace/\+1 415 555 0102/3/null/\+14155550102 \| .*/8 \(916\) 555-01-08/0/Звёздный/" "one's: \+1 415 555 0102$" \
+    "name: Юрий/Алексеевич/Гагарин" "birthdays: Ada Lovelace/1815-12-10" "address: Ленинский пр., 1~Москва/Москва/Ленинский пр., 1" \
+    "who calls: Ada Lovelace/2; Ada Lovelace/3; Pizza Place/12; ; $" \
+    "search: Ada Lovelace; Юрий Алексеевич Гагарин; Ada Lovelace; Pizza Place; Pizza Place; ; .*0101 \| .*0102; ada@example.com; Ada Lovelace" \
+    "photo: 8x8 ffff0000, 8x8 ffff0000, 8x8 ffff0000, 8x8 ffff0000, 74 bytes, none=null" \
+    "card: vnd.android.cursor.item/contact true true true same=true" "sections: \[A, P, Ю\]\[1, 1, 1\]" "limits: .* \| .*; groups ; me ; directories 0" \
+    "new: 5 Grace Brewster Hopper 4x4 ff00ff00 Grace Brewster Hopper \| \+1 212 555 0133 \| grace@example.com" "told: change" \
+    "changed: 1 1 1 1 Grace Brewster Murray \| \+1 212 555 0134; starred Grace Brewster Murray" "gone: 1  3" "pick: Ada Lovelace" \
+    "pick a number: vnd.android.cursor.item/phone_v2 \+1 415 555 0102/Ada Lovelace" "add: Pizza Place"; do
+  grep -qE "\[contacts\] $want" "$log/contacts.log" || fail "contacts: $want" contacts
+done
+grep -qF 'new-contact json={"name":{"given":"Alan","family":"Turing"},"phones":[{"v":"+44 20 7946 0000","t":3}]}' "$log/contacts.log" ||
+  fail "contacts: what the new contact's screen is given" contacts
+ANDROPKG_TEST_CONTACTS=ask ANDROPKG_TEST_HOST="pick-contact=A1,+1 415 555 0102;new-contact=C3" ANDROPKG_TEST_SCRIPT="wait 30000; exit" \
+  run contacts-ask "\[contacts\] done" $(apk contacts)
+for want in "denied: SecurityException" "picked without it: Ada Lovelace" "permissions \[0, 0\]" "list: Ada Lovelace.*Pizza Place.*Гагарин"; do
+  grep -qE "\[contacts\] $want" "$log/contacts-ask.log" || fail "contacts: $want" contacts-ask
+done
+echo "ok   contacts checks"
+# ShortcutManager: the manifest's shortcuts and the app's own, as the quick actions of the icon; one
+# is chosen (its activities, one over the other), and one that is no more. The next launch has them
+# still, and starts with the one chosen.
+rm -rf "$root/build/android-root/data/app/shortcuts"
+ANDROPKG_TEST_SCRIPT="wait 1500; link andropkg-shortcut:compose; wait 1200; back; wait 800; link andropkg-shortcut:gone; wait 500; exit" \
+  run shortcuts "\[shortcuts\] done" $(apk shortcuts)
+for want in "before: compose/Compose/0m!, off/Compose/1m-!; $" "set: true a/Alpha/0d, b/Beta/1d$" "add: true c/Gamma/0d, a/Alpha/1d, b/Beta/2d$" \
+    "update: true c/Gamma/0d, a/Alef/1d, b/Beta/2d$" "push: 14 true" "too many: IllegalArgumentException" "manifest's: IllegalArgumentException" \
+    "no label: IllegalArgumentException" "remove: two/Two/" "pin: false false true 0" "limits: 15 false true" \
+    "page dev.andropkg.test.COMPOSE nobody 0"; do
+  grep -qE "\[shortcuts\] $want" "$log/shortcuts.log" || fail "shortcuts: $want" shortcuts
+done
+grep -qF 'quick actions [{"id":"compose","title":"Compose a new mail"},{"id":"two","title":"Two"}]' "$log/shortcuts.log" || fail "shortcuts: quick actions" shortcuts
+grep -q "no shortcut gone" "$log/shortcuts.log" || fail "shortcuts: one that is gone" shortcuts
+ANDROPKG_LINK="andropkg-shortcut:two" ANDROPKG_TEST_SCRIPT="wait 1500; exit" run shortcuts-chosen "\[shortcuts\] page open.two two 1099511627776" $(apk shortcuts)
+grep -q "\[shortcuts\] main" "$log/shortcuts-chosen.log" && fail "shortcuts: the main activity came first" shortcuts-chosen
+ANDROPKG_TEST_SCRIPT="wait 1500; exit" run shortcuts-again "\[shortcuts\] kept: ntwo .MainActivity Intent" $(apk shortcuts)
+echo "ok   shortcuts checks"
 # Bluetooth LE with pretend devices: scans (all, first match, batches, an intent), discovery, a bond,
 # a connection with everything a GATT client does, a device that hangs up; a later launch knows the
 # device and stays with it (autoConnect). The app as a device: it advertises a service of its own,

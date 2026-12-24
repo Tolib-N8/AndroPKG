@@ -217,6 +217,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Apps find their own services and receivers through the package manager
   (`queryIntentServices`, `resolveService`, `queryBroadcastReceivers`), which libraries such as
   Firebase's and media sessions' look for.
+- ✅ Contacts: `ContactsContract` on iOS's contacts, behind iOS's permission: lists, numbers, who
+  calls, search, photos and business cards; contacts that apps make, change and delete; picking
+  one, or a number, in iOS's own screen, which needs no permission.
+- ✅ App shortcuts, the manifest's and those that apps make, as quick actions of the icon on iOS's
+  home screen.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
 ## ⏳ M6: Performance, phase 2
