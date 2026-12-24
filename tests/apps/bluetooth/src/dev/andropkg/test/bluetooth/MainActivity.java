@@ -13,6 +13,10 @@ import android.bluetooth.BluetoothGattServerCallback;
 import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
+import android.bluetooth.le.AdvertiseCallback;
+import android.bluetooth.le.AdvertiseData;
+import android.bluetooth.le.AdvertiseSettings;
+import android.bluetooth.le.BluetoothLeAdvertiser;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
@@ -78,7 +82,8 @@ public class MainActivity extends Activity {
                         + (i.hasExtra(BluetoothDevice.EXTRA_RSSI) ? " rssi=" + i.getShortExtra(BluetoothDevice.EXTRA_RSSI, (short) 0) : ""));
             }
         }, f);
-        requestPermissions(new String[] {"android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"}, 1);
+        requestPermissions(new String[] {"android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT",
+                "android.permission.BLUETOOTH_ADVERTISE"}, 1);
     }
 
     @Override
@@ -164,12 +169,116 @@ public class MainActivity extends Activity {
         device.createBond();
         connection(device);
 
-        BluetoothGattServer server = manager.openGattServer(this, new BluetoothGattServerCallback() {});
-        log("server " + server);
         // An address that was never found.
         BluetoothGatt nobody = adapter.getRemoteDevice("C0:00:00:00:00:01").connectGatt(this, false, new Callback("nobody"));
         expect("nobody state 0 status=133");
         nobody.close();
+        server();
+    }
+
+    private static final UUID NOTES = UUID.fromString("a1b20001-0000-4000-8000-00805f9b0001"), TEXT = UUID.fromString("a1b20002-0000-4000-8000-00805f9b0002"),
+            NEWS = UUID.fromString("a1b20003-0000-4000-8000-00805f9b0003"), QUIET = UUID.fromString("a1b20004-0000-4000-8000-00805f9b0004");
+
+    /** The phone as a device: a service of its own, which the pretend guest uses. */
+    private void server() throws Exception {
+        BluetoothGattServer[] server = new BluetoothGattServer[1];
+        byte[] text = "What the notes say, and it takes three packets to say it.".getBytes(StandardCharsets.UTF_8);
+        java.io.ByteArrayOutputStream written = new java.io.ByteArrayOutputStream();
+        server[0] = manager.openGattServer(this, new BluetoothGattServerCallback() {
+            private String id(UUID u) { return u.toString().substring(4, 8); }
+            @Override public void onConnectionStateChange(BluetoothDevice d, int status, int state) {
+                events.add("guest state " + state + " status=" + status + " now=" + manager.getConnectedDevices(BluetoothProfile.GATT_SERVER).contains(d));
+            }
+            @Override public void onServiceAdded(int status, BluetoothGattService s) {
+                events.add("added " + id(s.getUuid()) + " status=" + status + " kept=" + (server[0].getService(NOTES) == s));
+            }
+            @Override public void onMtuChanged(BluetoothDevice d, int mtu) { events.add("guest mtu " + mtu); }
+            @Override public void onCharacteristicReadRequest(BluetoothDevice d, int request, int offset, BluetoothGattCharacteristic c) {
+                events.add("guest reads " + id(c.getUuid()) + " from " + offset);
+                server[0].sendResponse(d, request, BluetoothGatt.GATT_SUCCESS, offset, Arrays.copyOfRange(text, offset, text.length));
+            }
+            @Override public void onCharacteristicWriteRequest(BluetoothDevice d, int request, BluetoothGattCharacteristic c, boolean prepared,
+                    boolean answer, int offset, byte[] value) {
+                events.add("guest writes " + id(c.getUuid()) + " at " + offset + " prepared=" + prepared + " answer=" + answer + " "
+                        + new String(value, StandardCharsets.UTF_8));
+                if (prepared) written.write(value, 0, value.length);
+                if (answer) server[0].sendResponse(d, request, BluetoothGatt.GATT_SUCCESS, offset, value);
+            }
+            @Override public void onExecuteWrite(BluetoothDevice d, int request, boolean execute) {
+                events.add("guest executes " + execute + " " + written);
+                server[0].sendResponse(d, request, 0x80, 0, null);
+            }
+            private int told;
+            private void tell(BluetoothDevice d) {
+                BluetoothGattCharacteristic c = server[0].getService(NOTES).getCharacteristic(NEWS);
+                server[0].notifyCharacteristicChanged(d, c, false, ("news " + ++told).getBytes(StandardCharsets.UTF_8));
+            }
+            @Override public void onDescriptorWriteRequest(BluetoothDevice d, int request, BluetoothGattDescriptor x, boolean prepared,
+                    boolean answer, int offset, byte[] value) {
+                events.add("guest writes descriptor " + id(x.getUuid()) + " of " + id(x.getCharacteristic().getUuid()) + " " + Arrays.toString(value));
+                if (answer) server[0].sendResponse(d, request, BluetoothGatt.GATT_SUCCESS, offset, value);
+                if (value[0] != 0) tell(d);
+            }
+            @Override public void onNotificationSent(BluetoothDevice d, int status) {
+                events.add("told " + told + " status=" + status);
+                if (told < 3) tell(d);
+            }
+        });
+        log("server " + (server[0] != null));
+        BluetoothGattService notes = new BluetoothGattService(NOTES, BluetoothGattService.SERVICE_TYPE_PRIMARY);
+        BluetoothGattCharacteristic t = new BluetoothGattCharacteristic(TEXT,
+                BluetoothGattCharacteristic.PROPERTY_READ | BluetoothGattCharacteristic.PROPERTY_WRITE,
+                BluetoothGattCharacteristic.PERMISSION_READ | BluetoothGattCharacteristic.PERMISSION_WRITE);
+        BluetoothGattDescriptor about = new BluetoothGattDescriptor(DESCRIPTION, BluetoothGattDescriptor.PERMISSION_READ);
+        about.setValue("Notes".getBytes(StandardCharsets.UTF_8));
+        t.addDescriptor(about);
+        BluetoothGattCharacteristic news = new BluetoothGattCharacteristic(NEWS, BluetoothGattCharacteristic.PROPERTY_NOTIFY, 0);
+        news.addDescriptor(new BluetoothGattDescriptor(CONFIGURATION, BluetoothGattDescriptor.PERMISSION_READ | BluetoothGattDescriptor.PERMISSION_WRITE));
+        notes.addCharacteristic(t);
+        notes.addCharacteristic(news);
+        notes.addCharacteristic(new BluetoothGattCharacteristic(QUIET, BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                BluetoothGattCharacteristic.PERMISSION_WRITE));
+        server[0].addService(notes);
+        expect("added 0001 status=0 kept=true");
+
+        BluetoothLeAdvertiser advertiser = adapter.getBluetoothLeAdvertiser();
+        AdvertiseSettings settings = new AdvertiseSettings.Builder().setConnectable(true).build();
+        log("advertiser " + (advertiser != null) + " multiple=" + adapter.isMultipleAdvertisementSupported());
+        advertiser.startAdvertising(settings, new AdvertiseData.Builder().addServiceData(new ParcelUuid(BATTERY), new byte[] {50}).build(),
+                new Advertising("data"));
+        expect("data advertising failed 5");
+        Advertising on = new Advertising("notes");
+        advertiser.startAdvertising(settings, new AdvertiseData.Builder().addServiceUuid(new ParcelUuid(NOTES)).build(),
+                new AdvertiseData.Builder().setIncludeDeviceName(true).build(), on);
+        expect("notes advertising");
+        expect("guest state 2 status=0 now=true");
+        for (int at : new int[] {0, 22, 44}) expect("guest reads 0002 from " + at);
+        expect("guest writes 0002 at 0 prepared=false answer=true hello");
+        expect("guest writes 0002 at 0 prepared=true answer=true a value that is to");
+        expect("guest writes 0002 at 18 prepared=true answer=true o long for one pac");
+        expect("guest writes 0002 at 36 prepared=true answer=true ket of the guest");
+        expect("guest executes true a value that is too long for one packet of the guest");
+        expect("guest writes descriptor 2902 of 0003 [1, 0]");
+        for (int i = 1; i <= 3; i++) expect("told " + i + " status=0");
+        expect("guest writes descriptor 2902 of 0003 [0, 0]");
+        expect("guest writes 0004 at 0 prepared=false answer=false quiet");
+        expect("guest state 0 status=0 now=false");
+        advertiser.stopAdvertising(on);
+        server[0].close();
+        // One that ends by itself.
+        advertiser.startAdvertising(new AdvertiseSettings.Builder().setTimeout(200).build(),
+                new AdvertiseData.Builder().addServiceUuid(new ParcelUuid(HEART)).build(), new Advertising("short"));
+        expect("short advertising");
+        Thread.sleep(500);
+        String more = events.poll(100, TimeUnit.MILLISECONDS);
+        log(more == null ? "nobody comes" : "WRONG more: " + more);
+    }
+
+    private static class Advertising extends AdvertiseCallback {
+        final String who;
+        Advertising(String who) { this.who = who; }
+        @Override public void onStartSuccess(AdvertiseSettings s) { events.add(who + " advertising"); }
+        @Override public void onStartFailure(int error) { events.add(who + " advertising failed " + error); }
     }
 
     private void connection(BluetoothDevice device) throws Exception {

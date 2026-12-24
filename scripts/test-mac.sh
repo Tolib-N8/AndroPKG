@@ -466,16 +466,23 @@ grep -qE "\[nearby\] (WRONG|FAILED)" "$log/nearby.log" && fail "nearby: see WRON
 echo "ok   nearby checks"
 # Bluetooth LE with pretend devices: scans (all, first match, batches, an intent), discovery, a bond,
 # a connection with everything a GATT client does, a device that hangs up; a later launch knows the
-# device and stays with it (autoConnect). Then without the permission, and with the radio off.
+# device and stays with it (autoConnect). The app as a device: it advertises a service of its own,
+# which a pretend guest uses. Then without the permission, and with the radio off.
 rm -rf "$root/build/android-root/data/app/bluetooth"
-ANDROPKG_TEST_SCRIPT="wait 6000; exit" run bluetooth "\[bluetooth\] done" $(apk bluetooth)
+ANDROPKG_TEST_SCRIPT="wait 9000; exit" run bluetooth "\[bluetooth\] done" $(apk bluetooth)
 ANDROPKG_TEST_SCRIPT="wait 3000; exit" run bluetooth-again "\[bluetooth\] done" $(apk bluetooth)
 grep -qE "\[bluetooth\] (WRONG|FAILED)" "$log/bluetooth.log" && fail "bluetooth: see WRONG/FAILED" bluetooth
 grep -qE "\[bluetooth\] (WRONG|FAILED)" "$log/bluetooth-again.log" && fail "bluetooth: see WRONG/FAILED" bluetooth-again
 for want in "device type=2 bond=10 address true" "discovering true" "broadcast FOUND Pulse 7 rssi=-50" "broadcast BOND_STATE_CHANGED Pulse 7 12" \
     "connected 1 state=2" "service 6e400001-b5a3-f393-e0a9-e50e24dcca9e #[0-9]+ type=0 includes=1" "2a37-0000-1000-8000-00805f9b34fb #[0-9]+ properties=16 2901 2902" \
-    "quiet: gatt wrote descriptor 2902 status=0" "broadcast ACL_DISCONNECTED Pulse 7" "server null"; do
+    "quiet: gatt wrote descriptor 2902 status=0" "broadcast ACL_DISCONNECTED Pulse 7" "server true" \
+    "data advertising failed 5" "guest executes true a value that is too long for one packet of the guest" "told 3 status=0" \
+    "guest state 0 status=0 now=false" "nobody comes"; do
   grep -qE -- "\[bluetooth\] +(characteristic 0000)?$want" "$log/bluetooth.log" || fail "bluetooth: $want" bluetooth
+done
+for want in 'sees "[^"]+" A1B20001' "0002 is What the notes say, and it takes three packets to say it. \(0\)" "wrote A1B20002.* \(0\)" \
+    "wrote A1B20002.* at length \(128\)" "0003 says news 3" 'sees "" 180D'; do
+  grep -qE -- "bluetooth guest: .*$want" "$log/bluetooth.log" || fail "bluetooth guest: $want" bluetooth
 done
 for want in "again Pulse 7 bond=12 bonded=true" "again state 0 status=19" "quiet"; do
   grep -qE -- "\[bluetooth\] $want" "$log/bluetooth-again.log" || fail "bluetooth: $want" bluetooth-again

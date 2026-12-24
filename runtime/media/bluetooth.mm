@@ -5,10 +5,9 @@
 //
 // On the Mac, and on a phone with ANDROPKG_TEST_BLUETOOTH set, two pretend devices are around
 // ("off": the radio is off; "ask": the permission is asked for first; "denied": the user has said no).
+#include "bluetooth.h"
 #include "host_permissions.h"
-#include "attached_env.h"
 
-#import <CoreBluetooth/CoreBluetooth.h>
 #include <TargetConditionals.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,26 +17,12 @@
 #include <vector>
 
 using andropkg_permissions::kBluetooth;
+using namespace andropkg_bluetooth;
 
-namespace {
+namespace andropkg_bluetooth {
 
 JavaVM* gVm;
-jclass gClass;  // dev.andropkg.system.BluetoothImpl (global)
-struct {
-  jmethodID state;       // static void onState(int state)
-  jmethodID found;       // static void onFound(String id, String name, int rssi, byte[] record, boolean connectable)
-  jmethodID connection;  // static void onConnection(String id, boolean connected, int status)
-  jmethodID services;    // static void onServices(String id, int status, int[] what, String[] uuids)
-  jmethodID value;       // static void onValue(String id, int handle, int status, byte[] value, boolean notified)
-  jmethodID written;     // static void onWritten(String id, int handle, int status)
-  jmethodID rssi;        // static void onRssi(String id, int rssi, int status)
-  jmethodID changed;     // static void onServicesChanged(String id)
-} gCall;
-
-// BluetoothAdapter.STATE_*; BluetoothGatt.GATT_* and what Android's stack says beyond them.
-constexpr int kOff = 10, kOn = 12;
-constexpr int kGattSuccess = 0, kGattTimeout = 8, kGattPeerEnded = 0x13, kGattLocalHost = 0x16, kGattError = 0x85;
-constexpr int kGattInvalidHandle = 1;
+jclass gClass;
 
 bool Pretend() {
 #if TARGET_OS_IPHONE
@@ -51,9 +36,9 @@ bool PretendIs(const char* what) {
   const char* v = getenv("ANDROPKG_TEST_BLUETOOTH");
   return v && !strcmp(v, what);
 }
-std::atomic<bool> gPretendAsked, gPretendOn;
+static std::atomic<bool> gPretendAsked, gPretendOn;
+bool PretendRadio() { return !PretendIs("off") || gPretendOn; }
 
-// Everything of CoreBluetooth happens on this queue.
 dispatch_queue_t Queue() {
   static dispatch_queue_t q = dispatch_queue_create("andropkg.bluetooth", DISPATCH_QUEUE_SERIAL);
   return q;
@@ -78,21 +63,13 @@ jbyteArray JavaBytes(JNIEnv* env, NSData* d) {
   env->SetByteArrayRegion(a, 0, jsize(d.length), static_cast<const jbyte*>(d.bytes));
   return a;
 }
-template <typename F>
-void WithEnv(F f) {
-  if (!gClass) return;
-  AttachedEnv env(gVm);
-  if (!env) return;
-  env->PushLocalFrame(32);
-  f(env.get());
-  if (env->ExceptionCheck()) {
-    env->ExceptionDescribe();
-    env->ExceptionClear();
-  }
-  env->PopLocalFrame(nullptr);
+NSData* Bytes(JNIEnv* env, jbyteArray a) {
+  if (a == nullptr) return nil;
+  NSMutableData* d = [NSMutableData dataWithLength:NSUInteger(env->GetArrayLength(a))];
+  env->GetByteArrayRegion(a, 0, jsize(d.length), static_cast<jbyte*>(d.mutableBytes));
+  return d;
 }
 
-// 128 bits, as java.util.UUID writes them.
 NSString* LongUuid(CBUUID* u) {
   NSData* d = u.data;
   auto* b = static_cast<const uint8_t*>(d.bytes);
@@ -101,6 +78,30 @@ NSString* LongUuid(CBUUID* u) {
   for (NSUInteger i = 0; i < d.length; i++) v = v << 8 | b[i];
   return [NSString stringWithFormat:@"%08x-0000-1000-8000-00805f9b34fb", v];
 }
+CBUUID* Uuid(NSString* s) {
+  if ([s hasPrefix:@"0000"] && [s hasSuffix:@"-0000-1000-8000-00805f9b34fb"]) s = [s substringWithRange:NSMakeRange(4, 4)];
+  return [CBUUID UUIDWithString:s];
+}
+
+}  // namespace andropkg_bluetooth
+
+namespace {
+
+struct {
+  jmethodID state;       // static void onState(int state)
+  jmethodID found;       // static void onFound(String id, String name, int rssi, byte[] record, boolean connectable)
+  jmethodID connection;  // static void onConnection(String id, boolean connected, int status)
+  jmethodID services;    // static void onServices(String id, int status, int[] what, String[] uuids)
+  jmethodID value;       // static void onValue(String id, int handle, int status, byte[] value, boolean notified)
+  jmethodID written;     // static void onWritten(String id, int handle, int status)
+  jmethodID rssi;        // static void onRssi(String id, int rssi, int status)
+  jmethodID changed;     // static void onServicesChanged(String id)
+} gCall;
+
+// BluetoothAdapter.STATE_*; BluetoothGatt.GATT_* and what Android's stack says beyond them.
+constexpr int kOff = 10, kOn = 12;
+constexpr int kGattSuccess = 0, kGattTimeout = 8, kGattPeerEnded = 0x13, kGattLocalHost = 0x16, kGattError = 0x85;
+constexpr int kGattInvalidHandle = 1;
 
 // ATT's errors are Android's status codes; CoreBluetooth's own are not.
 int Status(NSError* e) {
@@ -599,7 +600,7 @@ static NSData* D(std::initializer_list<uint8_t> b) { return [NSData dataWithByte
   AndropkgPretendPeripheral *pulse, *beacon;
   int scan;
 }
-- (CBManagerState)state { return PretendIs("off") && !gPretendOn ? CBManagerStatePoweredOff : CBManagerStatePoweredOn; }
+- (CBManagerState)state { return PretendRadio() ? CBManagerStatePoweredOn : CBManagerStatePoweredOff; }
 - (void)scanForPeripheralsWithServices:(NSArray<CBUUID*>*)which options:(NSDictionary*)options {
   int round = ++scan;
   [self advertise:round to:which again:[options[CBCentralManagerScanOptionAllowDuplicatesKey] boolValue]];
@@ -726,6 +727,7 @@ void b_askPower(JNIEnv*, jclass) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), Queue(), ^{
       gPretendOn = true;
       [g_bluetooth centralManagerDidUpdateState:Central()];
+      andropkg_bluetooth_pretend_on();
     });
     return;
   }
@@ -804,8 +806,7 @@ void b_read(JNIEnv* env, jclass, jstring who, jint h) {
   });
 }
 void b_write(JNIEnv* env, jclass, jstring who, jint h, jbyteArray value, jboolean response) {
-  NSMutableData* data = [NSMutableData dataWithLength:NSUInteger(env->GetArrayLength(value))];
-  env->GetByteArrayRegion(value, 0, jsize(data.length), static_cast<jbyte*>(data.mutableBytes));
+  NSData* data = Bytes(env, value);
   OnPeer(env, who, ^(AndropkgPeer* peer) {
     NSNumber* handle = @(h);
     id a = peer->attributes[handle];
@@ -864,6 +865,7 @@ void andropkg_bind_bluetooth(JNIEnv* env, jclass c) {
     env->ExceptionClear();
     return;
   }
+  andropkg_bind_bluetooth_peripheral(env, c);
   gCall.state = env->GetStaticMethodID(c, "onState", "(I)V");
   gCall.found = env->GetStaticMethodID(c, "onFound", "(Ljava/lang/String;Ljava/lang/String;I[BZ)V");
   gCall.connection = env->GetStaticMethodID(c, "onConnection", "(Ljava/lang/String;ZI)V");

@@ -9,6 +9,8 @@ import android.bluetooth.BluetoothGattCharacteristic;
 import android.bluetooth.BluetoothGattDescriptor;
 import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothProfile;
+import android.bluetooth.le.AdvertiseCallback;
+import android.bluetooth.le.AdvertiseData;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
@@ -39,6 +41,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.IntConsumer;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -94,6 +97,7 @@ final class BluetoothImpl {
         String id, address, name;
         boolean bonded;
         int link = BluetoothProfile.STATE_DISCONNECTED;
+        volatile boolean asks;  // it is connected to a server here (Central)
         boolean discovering;
         int[] what;       // its services, as onServices has them; null: not known yet
         String[] uuids;
@@ -239,6 +243,7 @@ final class BluetoothImpl {
                         .putExtra(BluetoothAdapter.EXTRA_PREVIOUS_STATE, lastState));
                 lastState = s;
             }
+            if (!on) radioOff();
             for (Object c : stateCallbacks) Hidden.call(c, "onBluetoothStateChange", on);
         });
     }
@@ -252,6 +257,10 @@ final class BluetoothImpl {
         // (Without them Android allows only the plainest scan. They are done here.)
         public void isOffloadedFilteringSupported(Object receiver) { reply(receiver, true); }
         public void isOffloadedScanBatchingSupported(Object receiver) { reply(receiver, true); }
+        public void isMultiAdvertisementSupported(Object receiver) { reply(receiver, true); }
+        public void getNameLengthForAdvertise(Object attribution, Object receiver) {
+            reply(receiver, android.os.Build.MODEL.getBytes(StandardCharsets.UTF_8).length);
+        }
         public void getScanMode(Object attribution, Object receiver) { reply(receiver, BluetoothAdapter.SCAN_MODE_CONNECTABLE); }
 
         public void getBondedDevices(Object attribution, Object receiver) {
@@ -585,7 +594,8 @@ final class BluetoothImpl {
             List<BluetoothDevice> all = new ArrayList<>();
             synchronized (byAddress) {
                 for (Remote r : byAddress.values()) {
-                    for (int s : states) if (s == r.link && s != BluetoothProfile.STATE_DISCONNECTED) all.add(r.device());
+                    int is = r.asks ? BluetoothProfile.STATE_CONNECTED : r.link;
+                    for (int s : states) if (s == is && s != BluetoothProfile.STATE_DISCONNECTED) all.add(r.device());
                 }
             }
             reply(receiver, all);
@@ -768,19 +778,456 @@ final class BluetoothImpl {
             on(id, address, (c, r) -> c.tell("onPhyUpdate", address, BluetoothDevice.PHY_LE_1M, BluetoothDevice.PHY_LE_1M, BluetoothGatt.GATT_SUCCESS));
         }
 
-        // -- being a device oneself: not yet (said at once; Android waits ten seconds for an answer)
+        // -- being a device oneself
 
         public void registerServer(ParcelUuid app, Object callback, boolean eatt, Object attribution, Object receiver) {
             reply(receiver, null);
-            thread().post(() -> Hidden.call(callback, "onServerRegistered", BluetoothGatt.GATT_FAILURE, 0));
+            thread().post(() -> {
+                Server s = new Server();
+                s.id = newId();
+                s.callback = callback;
+                boolean denied = HostPermissions.bluetoothDenied();
+                if (!denied) servers.put(s.id, s);
+                s.tell("onServerRegistered", denied ? BluetoothGatt.GATT_FAILURE : BluetoothGatt.GATT_SUCCESS, s.id);
+            });
         }
-        public void startAdvertisingSet(Object[] args) {
-            reply(args[args.length - 1], null);
-            for (Object a : args) {
-                if (a == null || !Hidden.cls("android.bluetooth.le.IAdvertisingSetCallback").isInstance(a)) continue;
-                thread().post(() -> Hidden.call(a, "onAdvertisingSetStarted", -1, 0, 5 /* ADVERTISE_FAILED_FEATURE_UNSUPPORTED */));
+        public void unregisterServer(int id, Object attribution, Object receiver) {
+            clearServices(id, attribution, receiver);
+            thread().post(() -> servers.remove(id));
+        }
+        public void addService(int id, BluetoothGattService service, Object attribution, Object receiver) {
+            reply(receiver, null);
+            thread().post(() -> {
+                Server s = servers.get(id);
+                if (s != null) serve(s, service);
+            });
+        }
+        public void removeService(int id, int handle, Object attribution, Object receiver) {
+            reply(receiver, null);
+            thread().post(() -> {
+                Server s = servers.get(id);
+                if (s != null && s.services.remove(handle) != null) stopServing(handle);
+            });
+        }
+        public void clearServices(int id, Object attribution, Object receiver) {
+            reply(receiver, null);
+            thread().post(() -> {
+                Server s = servers.get(id);
+                if (s == null) return;
+                for (int handle : s.services.keySet()) stopServing(handle);
+                s.services.clear();
+            });
+        }
+        /** (iOS does not let an app ask for a connection from this side: whoever is there is.) */
+        public void serverConnect(int id, String address, boolean direct, int transport, Object attribution, Object receiver) {
+            reply(receiver, null);
+            thread().post(() -> {
+                Server s = servers.get(id);
+                if (s != null && centrals.containsKey(address)) s.tell("onServerConnectionState", BluetoothGatt.GATT_SUCCESS, id, true, address);
+            });
+        }
+        /** (Nor end one: the app hears that it is over, until the other side asks for something again.) */
+        public void serverDisconnect(int id, String address, Object attribution, Object receiver) {
+            reply(receiver, null);
+            thread().post(() -> gone(centrals.get(address)));
+        }
+        public void sendResponse(int id, String address, int request, int status, int offset, byte[] value, Object attribution, Object receiver) {
+            reply(receiver, null);
+            byte[] copy = value == null ? null : value.clone();
+            thread().post(() -> answer(request, status, copy));
+        }
+        public void sendNotification(int id, String address, int handle, boolean confirm, byte[] value, Object attribution, Object receiver) {
+            reply(receiver, 0 /* BluetoothStatusCodes.SUCCESS */);
+            byte[] copy = value.clone();
+            thread().post(() -> {
+                Server s = servers.get(id);
+                Central c = centrals.get(address);
+                if (s == null) return;
+                if (c == null || !c.subscribed.contains(handle)) {  // it goes nowhere, which the sender does not hear
+                    s.tell("onNotificationSent", address, BluetoothGatt.GATT_SUCCESS);
+                    return;
+                }
+                telling.add(status -> s.tell("onNotificationSent", address, status));
+                tell(c.r.id, handle, copy);
+            });
+        }
+        public void serverReadPhy(int id, String address, Object attribution, Object receiver) {
+            reply(receiver, null);
+            thread().post(() -> {
+                Server s = servers.get(id);
+                if (s != null) s.tell("onPhyRead", address, BluetoothDevice.PHY_LE_1M, BluetoothDevice.PHY_LE_1M, BluetoothGatt.GATT_SUCCESS);
+            });
+        }
+
+        // -- advertising
+
+        public void startAdvertisingSet(Object parameters, AdvertiseData data, AdvertiseData response, Object periodic, AdvertiseData periodicData,
+                int duration, int events, int server, Object callback, Object attribution, Object receiver) {
+            reply(receiver, null);
+            thread().post(() -> {
+                Advertiser a = new Advertiser();
+                a.id = newId();
+                a.callback = callback;
+                a.data = data;
+                a.response = response;
+                a.on = true;
+                int cannot = HostPermissions.bluetoothDenied() ? AdvertiseCallback.ADVERTISE_FAILED_INTERNAL_ERROR
+                        : a.possible() ? 0 : AdvertiseCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED;
+                if (cannot != 0) {
+                    a.tell("onAdvertisingSetStarted", -1, 0, cannot);
+                    return;
+                }
+                advertisers.put(a.id, a);
+                updateAdvertising(status -> {
+                    if (status != 0) advertisers.remove(a.id);
+                    else a.endAfter(duration);
+                    a.tell("onAdvertisingSetStarted", status == 0 ? a.id : -1, 0, status);
+                });
+            });
+        }
+        public void stopAdvertisingSet(Object callback, Object attribution, Object receiver) {
+            reply(receiver, null);
+            thread().post(() -> {
+                for (Advertiser a : new ArrayList<>(advertisers.values())) {
+                    if (a.callback != callback) continue;
+                    advertisers.remove(a.id);
+                    thread().removeCallbacks(a.end);
+                    updateAdvertising(status -> {});
+                    a.tell("onAdvertisingSetStopped", a.id);
+                }
+            });
+        }
+        private static void change(int id, java.util.function.Consumer<Advertiser> how, java.util.function.BiConsumer<Advertiser, Integer> then) {
+            thread().post(() -> {
+                Advertiser a = advertisers.get(id);
+                if (a == null) return;
+                how.accept(a);
+                if (a.possible()) updateAdvertising(status -> then.accept(a, status));
+                else then.accept(a, AdvertiseCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED);
+            });
+        }
+        public void enableAdvertisingSet(int id, boolean on, int duration, int events, Object attribution, Object receiver) {
+            reply(receiver, null);
+            change(id, a -> a.on = on, (a, status) -> {
+                a.endAfter(on ? duration : 0);
+                a.tell("onAdvertisingEnabled", id, on, status);
+            });
+        }
+        public void setAdvertisingData(int id, AdvertiseData data, Object attribution, Object receiver) {
+            reply(receiver, null);
+            change(id, a -> a.data = data, (a, status) -> a.tell("onAdvertisingDataSet", id, status));
+        }
+        public void setScanResponseData(int id, AdvertiseData data, Object attribution, Object receiver) {
+            reply(receiver, null);
+            change(id, a -> a.response = data, (a, status) -> a.tell("onScanResponseDataSet", id, status));
+        }
+        public void setAdvertisingParameters(int id, Object parameters, Object attribution, Object receiver) {
+            reply(receiver, null);
+            change(id, a -> {}, (a, status) -> a.tell("onAdvertisingParametersUpdated", id, 0, 0));
+        }
+        public void getOwnAddress(int id, Object attribution, Object receiver) {
+            reply(receiver, null);
+            change(id, a -> {}, (a, status) -> a.tell("onOwnAddressRead", id, 1 /* random */, "02:00:00:00:00:00"));
+        }
+    }
+
+    // ---- being a device oneself (runtime/media/bluetooth_peripheral.mm)
+
+    static native void serve(int handle, String uuid, boolean primary, int[] included, int[] what, String[] uuids, byte[][] values);
+    static native void stopServing(int handle);
+    static native void advertise(String name, String[] services, byte[] beacon);
+    static native void stopAdvertising();
+    static native void respond(int request, int status, byte[] value);
+    static native void tell(String central, int handle, byte[] value);
+
+    private static void call(Object callback, String what, Object... args) {
+        try {
+            Hidden.call(callback, what, args);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "bluetooth: " + what, e);
+        }
+    }
+
+    /** A BluetoothGattServer of the app. */
+    private static final class Server {
+        int id;
+        Object callback;  // IBluetoothGattServerCallback
+        final Map<Integer, BluetoothGattService> services = new LinkedHashMap<>();
+        void tell(String what, Object... args) { call(callback, what, args); }
+
+        BluetoothGattCharacteristic characteristic(int handle) {
+            for (BluetoothGattService s : services.values()) {
+                for (BluetoothGattCharacteristic c : s.getCharacteristics()) if (c.getInstanceId() == handle) return c;
+            }
+            return null;
+        }
+    }
+
+    /**
+     * A phone or computer that uses a server here. iOS says neither that it has connected nor that it
+     * has left: it is there from the first thing it asks for, and has gone when it wants no more
+     * notifications and is quiet.
+     */
+    private static final class Central {
+        Remote r;
+        int mtu = 23;
+        long heard;
+        boolean listened;  // has had notifications
+        final Set<Integer> subscribed = new HashSet<>();
+    }
+
+    private static final int QUIET_MS = 20_000, QUIET_AFTER_LISTENING_MS = 2_000;
+    private static final Map<Integer, Server> servers = new LinkedHashMap<>();  // (on the thread)
+    private static final Map<String, Central> centrals = new LinkedHashMap<>();  // likewise, by address
+    private static final ArrayDeque<IntConsumer> telling = new ArrayDeque<>();   // notifications under way
+    private static int nextHandle = 40, nextOwnRequest = 1 << 24;
+
+    private static Server serverOf(int handle) {
+        for (Server s : servers.values()) if (s.characteristic(handle) != null) return s;
+        return null;
+    }
+
+    private static void serve(Server s, BluetoothGattService service) {
+        List<Integer> what = new ArrayList<>();
+        List<String> uuids = new ArrayList<>();
+        List<byte[]> values = new ArrayList<>();
+        int handle = nextHandle++;
+        Hidden.call(service, "setInstanceId", handle);
+        int[] included = service.getIncludedServices().stream().mapToInt(BluetoothGattService::getInstanceId).toArray();
+        nextHandle += included.length;
+        for (BluetoothGattCharacteristic c : service.getCharacteristics()) {
+            nextHandle++;  // (its declaration)
+            Hidden.call(c, "setInstanceId", nextHandle);
+            java.util.Collections.addAll(what, 0, nextHandle++, c.getProperties(), c.getPermissions());
+            uuids.add(c.getUuid().toString());
+            values.add(null);
+            for (BluetoothGattDescriptor d : c.getDescriptors()) {
+                Hidden.call(d, "setInstanceId", nextHandle);
+                java.util.Collections.addAll(what, 1, nextHandle++, 0, d.getPermissions());
+                uuids.add(d.getUuid().toString());
+                values.add(d.getValue());
             }
         }
+        s.services.put(handle, service);
+        serve(handle, service.getUuid().toString(), service.getType() == BluetoothGattService.SERVICE_TYPE_PRIMARY, included,
+                what.stream().mapToInt(i -> i).toArray(), uuids.toArray(new String[0]), values.toArray(new byte[0][]));
+    }
+
+    static void onServed(int handle, int status) {
+        thread().post(() -> {
+            for (Server s : servers.values()) {
+                BluetoothGattService service = s.services.get(handle);
+                if (service == null) continue;
+                if (status != 0) s.services.remove(handle);
+                s.tell("onServiceAdded", status, service);
+            }
+        });
+    }
+
+    private static Central central(String id, int mtu) {
+        Remote r = remote(id, null);
+        Central c = centrals.get(r.address);
+        if (c == null) {
+            c = new Central();
+            c.r = r;
+            r.asks = true;
+            if (centrals.isEmpty()) thread().postDelayed(LOOK_WHO_LEFT, 1000);
+            centrals.put(r.address, c);
+            broadcast(new Intent(BluetoothDevice.ACTION_ACL_CONNECTED).putExtra(BluetoothDevice.EXTRA_DEVICE, r.device())
+                    .putExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_LE));
+            for (Server s : servers.values()) s.tell("onServerConnectionState", BluetoothGatt.GATT_SUCCESS, s.id, true, r.address);
+        }
+        c.heard = SystemClock.uptimeMillis();
+        if (c.mtu != mtu) {
+            c.mtu = mtu;
+            for (Server s : servers.values()) s.tell("onMtuChanged", r.address, mtu);
+        }
+        return c;
+    }
+
+    private static void gone(Central c) {
+        if (c == null || centrals.remove(c.r.address) == null) return;
+        c.r.asks = false;
+        for (Server s : servers.values()) s.tell("onServerConnectionState", BluetoothGatt.GATT_SUCCESS, s.id, false, c.r.address);
+        broadcast(new Intent(BluetoothDevice.ACTION_ACL_DISCONNECTED).putExtra(BluetoothDevice.EXTRA_DEVICE, c.r.device())
+                .putExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_LE));
+    }
+
+    private static final Runnable LOOK_WHO_LEFT = new Runnable() {
+        @Override public void run() {
+            long now = SystemClock.uptimeMillis();
+            for (Central c : new ArrayList<>(centrals.values())) {
+                if (c.subscribed.isEmpty() && now - c.heard > (c.listened ? QUIET_AFTER_LISTENING_MS : QUIET_MS)) gone(c);
+            }
+            if (!centrals.isEmpty()) thread().postDelayed(this, 1000);
+        }
+    };
+
+    private static void radioOff() {
+        for (Central c : new ArrayList<>(centrals.values())) gone(c);
+        answers.clear();
+        for (Advertiser a : advertisers.values()) thread().removeCallbacks(a.end);
+        advertisers.clear();
+        advertised = null;
+    }
+
+    // -- what is asked of a server
+
+    /** Of the app, for one request of iOS's: a long write comes to the app in parts, and iOS wants one answer. */
+    private static final class Answer {
+        int left = 1, status;
+    }
+
+    private static final Map<Integer, Answer> answers = new HashMap<>();  // (on the thread)
+
+    private static void answer(int request, int status, byte[] value) {
+        Answer a = answers.get(request);
+        if (a == null) return;  // (one that iOS answers itself, or a second answer)
+        if (a.status == 0) a.status = status;
+        if (--a.left > 0) return;
+        answers.remove(request);
+        respond(request, a.status, value);
+    }
+
+    /** @param value of a write; null: a read. @param index of @param count parts of a long write */
+    static void onRequest(String id, int mtu, int request, int handle, int offset, byte[] value, int index, int count) {
+        thread().post(() -> {
+            Server s = serverOf(handle);
+            if (s == null) {
+                if (index == 0) respond(request, 1 /* invalid handle */, null);
+                return;
+            }
+            Central c = central(id, mtu);
+            if (index == 0) {
+                Answer a = new Answer();
+                if (count > 1) a.left = count + 1;  // and for "execute"
+                answers.put(request, a);
+            }
+            if (value == null) {
+                s.tell("onCharacteristicReadRequest", c.r.address, request, offset, offset > 0, handle);
+                return;
+            }
+            // (iOS does not say whether the other side waits for an answer.)
+            boolean waits = (s.characteristic(handle).getProperties() & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0;
+            s.tell("onCharacteristicWriteRequest", c.r.address, request, offset, value.length, count > 1, waits, handle, value);
+            if (!waits) answer(request, 0, null);
+            if (count > 1 && index == count - 1) s.tell("onExecuteWrite", c.r.address, request, true);
+        });
+    }
+
+    /** iOS keeps the "client characteristic configuration" itself: the app hears of it as of a write. */
+    static void onSubscribed(String id, int mtu, int handle, boolean on) {
+        thread().post(() -> {
+            Server s = serverOf(handle);
+            if (s == null) return;
+            Central c = central(id, mtu);
+            c.listened = true;
+            if (on) c.subscribed.add(handle);
+            else c.subscribed.remove(handle);
+            BluetoothGattCharacteristic what = s.characteristic(handle);
+            BluetoothGattDescriptor d = what.getDescriptor(UUID.fromString(CONFIGURATION));
+            if (d == null) return;
+            boolean notifies = (what.getProperties() & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0;
+            byte[] value = !on ? BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                    : notifies ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE : BluetoothGattDescriptor.ENABLE_INDICATION_VALUE;
+            s.tell("onDescriptorWriteRequest", c.r.address, nextOwnRequest++, 0, 2, false, true, (int) Hidden.call(d, "getInstanceId"), value.clone());
+        });
+    }
+
+    static void onTold(int status) {
+        thread().post(() -> {
+            IntConsumer c = telling.poll();
+            if (c != null) c.accept(status);
+        });
+    }
+
+    // -- advertising: iOS has one advertisement for an app, with services and a name. All sets share it.
+
+    private static final class Advertiser {
+        int id;
+        Object callback;  // IAdvertisingSetCallback
+        AdvertiseData data, response;
+        boolean on;
+        final Runnable end = () -> {
+            on = false;
+            updateAdvertising(status -> {});
+            tell("onAdvertisingEnabled", id, false, 0);
+        };
+        void tell(String what, Object... args) { call(callback, what, args); }
+
+        /** @param duration of 10 ms; 0: until it is stopped */
+        void endAfter(int duration) {
+            thread().removeCallbacks(end);
+            if (duration > 0) thread().postDelayed(end, duration * 10L);
+        }
+
+        /** Whether anything is left of it on iOS, which sends no data of an app's own. */
+        boolean possible() {
+            Advertisement all = new Advertisement();
+            all.add(this);
+            if (!all.lacks) return true;
+            Log.w(TAG, "bluetooth: iOS advertises services and a name only, not other data");
+            return all.name != null || all.beacon != null || !all.services.isEmpty();
+        }
+    }
+
+    private static final class Advertisement {
+        String name;
+        final Set<String> services = new LinkedHashSet<>();
+        byte[] beacon;  // an iBeacon's, from its UUID on
+        boolean lacks;  // iOS cannot send all of it
+
+        void add(Advertiser a) {
+            for (AdvertiseData d : new AdvertiseData[] {a.data, a.response}) {
+                if (d == null) continue;
+                if (d.getIncludeDeviceName()) name = android.os.Build.MODEL;
+                if (d.getServiceUuids() != null) for (ParcelUuid u : d.getServiceUuids()) services.add(u.toString());
+                lacks |= !d.getServiceData().isEmpty();
+                for (int i = 0; i < d.getManufacturerSpecificData().size(); i++) {
+                    byte[] v = d.getManufacturerSpecificData().valueAt(i);
+                    if (d.getManufacturerSpecificData().keyAt(i) == 0x4C && v.length == 23 && v[0] == 2 && v[1] == 0x15) {
+                        beacon = Arrays.copyOfRange(v, 2, 23);
+                    } else {
+                        lacks = true;
+                    }
+                }
+            }
+        }
+    }
+
+    private static final Map<Integer, Advertiser> advertisers = new LinkedHashMap<>();  // (on the thread)
+    private static final ArrayDeque<IntConsumer> starting = new ArrayDeque<>();         // who waits for onAdvertising
+    private static String advertised;  // what iOS sends now
+
+    private static void updateAdvertising(IntConsumer done) {
+        Advertisement all = new Advertisement();
+        boolean any = false;
+        for (Advertiser a : advertisers.values()) {
+            if (!a.on) continue;
+            any = true;
+            all.add(a);
+        }
+        String now = any ? all.name + " " + all.services + " " + Arrays.toString(all.beacon) : null;
+        if (java.util.Objects.equals(now, advertised)) {
+            done.accept(0);
+            return;
+        }
+        advertised = now;
+        if (!any) {
+            stopAdvertising();
+            done.accept(0);
+            return;
+        }
+        starting.add(done);
+        advertise(all.name, all.services.toArray(new String[0]), all.beacon);
+    }
+
+    static void onAdvertising(int status) {
+        thread().post(() -> {
+            if (status != 0) advertised = null;
+            IntConsumer c = starting.poll();
+            if (c != null) c.accept(status);
+        });
     }
 
     private static final Client NOBODY = new Client();

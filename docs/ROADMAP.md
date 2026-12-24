@@ -208,8 +208,9 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ What an app draws over a web page is seen over it: buttons, menus, dialogs, a dimmed screen.
   The page lies below Android's picture, which has a hole there. Its touches reach Android too, so
   a list or "pull to refresh" around a page scrolls, and listeners of the app's work.
-- ⏳ Being a Bluetooth device oneself (advertising, a GATT server). Classic Bluetooth is not open to
-  iOS apps.
+- ✅ Being a Bluetooth device oneself: `BluetoothGattServer` (reads, long and prepared writes,
+  notifications) and advertising of services, the name or an iBeacon, which is all that iOS sends.
+  Classic Bluetooth is not open to iOS apps.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
 ## ⏳ M6: Performance, phase 2

@@ -3,6 +3,7 @@
     package="dev.andropkg.test.bluetooth">
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <application android:label="@string/app_name"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
