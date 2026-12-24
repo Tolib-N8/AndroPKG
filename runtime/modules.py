@@ -279,3 +279,19 @@ TARGETS = [
                          "frameworks/base/libs/hwui/apex/include", "../../runtime/compat/aidl",
                          "frameworks/native/include"]),
 ]
+
+# ---- ART's ahead-of-time compiler, a tool for the Mac (scripts/fetch-aosp.sh external/vixl) ---
+if PLATFORM == "macos" and os.path.isdir(os.path.join(AOSP, "external/vixl/src")):
+    TARGETS += [
+        dict(name="libvixl", bp="libvixl", codegen=("arm64",)),
+        dict(name="libart-dexlayout", bp="libart-dexlayout", art=True),
+        dict(name="libart-disassembler", bp="libart-disassembler", art=True, codegen=("arm64",)),
+        dict(name="libart-compiler", bp="libart-compiler", art=True, codegen=("arm64",),
+             # (Shared with 32-bit ARM, whose sources Android.bp lists them with.)
+             extra_srcs=["art/compiler/optimizing/instruction_simplifier_shared.cc",
+                         "art/compiler/optimizing/nodes_shared.cc"],
+             cflags=["-DART_STATIC_LIBART_COMPILER"]),
+        dict(name="libart-dex2oat", bp="libart-dex2oat", art=True, codegen=("arm64",),
+             extra_srcs=["art/dex2oat/linker/arm/relative_patcher_arm_base.cc"]),
+        dict(name="dex2oat_main", bp="dex2oat", art=True, codegen=("arm64",)),
+    ]

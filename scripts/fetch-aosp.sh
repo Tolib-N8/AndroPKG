@@ -47,6 +47,7 @@ external/sqlite        external/sqlite
 external/tremolo       external/tremolo
 external/libopus       external/libopus
 external/vulkan-headers external/vulkan-headers
+external/vixl          external/vixl
 hardware/libhardware   hardware/libhardware
 "
 # Big repos: partial clone + sparse checkout of just what the runtime builds.
@@ -59,6 +60,7 @@ sparse_paths() {
                         /modules/skshaper/include/ /modules/skparagraph/include/ /modules/skottie/include/
                         /modules/skunicode/include/ /modules/skresources/include/ /modules/svg/include/" ;;
     external/vulkan-headers) echo "/include/" ;;
+    external/vixl) echo "/Android.bp /LICENCE /src/*.cc /src/*.h /src/aarch64/" ;;  # (no 32-bit code)
     external/sqlite) echo "/Android.bp /dist/ /android/" ;;
     hardware/libhardware) echo "/include/" ;;
     external/sfntly) echo "/Android.bp /cpp/src/" ;;

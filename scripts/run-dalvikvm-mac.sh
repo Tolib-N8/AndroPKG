@@ -47,6 +47,13 @@ done
 export ANDROID_ROOT="$fs/system" ANDROID_ART_ROOT="$fs/apex/com.android.art" \
        ANDROID_I18N_ROOT="$fs/apex/com.android.i18n" ANDROID_TZDATA_ROOT="$fs/apex/com.android.tzdata" \
        ANDROID_DATA="$fs/data" ANDROPKG_ANDROID_ROOT="$fs"
+# ANDROPKG_DEX2OAT=1: the compiler, for this boot class path (see scripts/aot-compile.sh). There is no
+# boot image; --base only satisfies its check of the options.
+if [ -n "${ANDROPKG_DEX2OAT:-}" ]; then
+  exec "$bin/dex2oat" --instruction-set=arm64 --android-root="$fs/system" --base=0x70000000 \
+    --runtime-arg -Xbootclasspath:"$bcp" --runtime-arg -Xbootclasspath-locations:"$bcp" \
+    --runtime-arg -Xms64m --runtime-arg -Xmx1024m "$@"
+fi
 # -Xint keeps every method in the switch interpreter (ANDROPKG_NO_NTERP=1); nterp needs it off.
 xint=
 [ -n "${ANDROPKG_NO_NTERP:-}" ] && xint=-Xint

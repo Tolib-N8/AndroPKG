@@ -234,9 +234,16 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 
 ## ⏳ M6: Performance, phase 2
 
-- ⏳ **AOT compilation.** Run dex2oat for the framework and for apps, then sign and package its
-  output like native `.so` files. The optimizing compiler needs to learn the compressed
-  reference arena. This brings compiled-code speed with no JIT.
+- ⏳ **AOT compilation.** Machine code instead of the interpreter, with no JIT.
+  - ✅ The optimizing compiler knows andropkg's object references (32-bit offsets into an arena
+    above 4 GB), and dex2oat runs on the Mac without a boot image.
+  - ✅ `scripts/aot-compile.sh` compiles a dex, jar or APK; its output is wrapped and signed like
+    native `.so` files, and ART loads it through dyld. On the Mac, compiled loops, arithmetic and
+    calls run 3 to 18 times faster than in the interpreter.
+  - ✅ The Java library (a jar of the boot class path is compiled on its own, with no boot image):
+    30 MB of code; a hash map test runs 23 times faster.
+  - ⏳ The Android framework.
+  - ⏳ On the iPhone: packaging, measurements, apps compiled where they are installed.
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
 - ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays
   them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and

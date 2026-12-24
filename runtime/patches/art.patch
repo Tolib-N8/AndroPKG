@@ -1,3 +1,848 @@
+diff --git a/compiler/optimizing/code_generator_arm64.cc b/compiler/optimizing/code_generator_arm64.cc
+index 41db9a2..f2e43c9 100644
+--- a/compiler/optimizing/code_generator_arm64.cc
++++ b/compiler/optimizing/code_generator_arm64.cc
+@@ -1179,7 +1179,12 @@ void ParallelMoveResolverARM64::FreeScratchLocation(Location loc) {
+ 
+ void ParallelMoveResolverARM64::EmitMove(size_t index) {
+   MoveOperands* move = moves_[index];
+-  codegen_->MoveLocation(move->GetDestination(), move->GetSource(), DataType::Type::kVoid);
++  // andropkg: a reference is 32 bits in a stack slot and a pointer in a register.
++  bool loads_reference =
++      move->GetType() == DataType::Type::kReference && move->GetSource().IsStackSlot();
++  codegen_->MoveLocation(move->GetDestination(),
++                         move->GetSource(),
++                         loads_reference ? DataType::Type::kReference : DataType::Type::kVoid);
+ }
+ 
+ void LocationsBuilderARM64::VisitMethodExitHook(HMethodExitHook* method_hook) {
+@@ -1294,6 +1299,7 @@ void CodeGeneratorARM64::GenerateFrameEntry() {
+     // We don't emit a read barrier here to save on code size. We rely on the
+     // resolution trampoline to do a suspend check before re-entering this code.
+     __ Ldr(temp1, MemOperand(kArtMethodRegister, ArtMethod::DeclaringClassOffset().Int32Value()));
++    GetAssembler()->DecompressReference(temp1, /*can_be_null=*/ false);
+     __ Ldrb(temp2, HeapOperand(temp1, status_byte_offset));
+     __ Cmp(temp2, shifted_visibly_initialized_value);
+     __ B(hs, &frame_entry_label_);
+@@ -1386,6 +1392,18 @@ void CodeGeneratorARM64::GenerateFrameEntry() {
+       __ Str(wzr, MemOperand(sp, GetStackOffsetOfShouldDeoptimizeFlag()));
+     }
+   }
++  // andropkg: the caller may have passed references compressed (nterp does).
++  for (HInstructionIterator it(GetGraph()->GetEntryBlock()->GetInstructions());
++       !it.Done();
++       it.Advance()) {
++    HInstruction* instruction = it.Current();
++    if (instruction->IsParameterValue() &&
++        instruction->GetType() == DataType::Type::kReference &&
++        instruction->GetLocations()->Out().IsRegister()) {
++      GetAssembler()->DecompressReference(WRegisterFrom(instruction->GetLocations()->Out()),
++                                          instruction->CanBeNull());
++    }
++  }
+   MaybeIncrementHotness(/* is_frame_entry= */ true);
+   MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+@@ -1457,7 +1475,8 @@ void CodeGeneratorARM64::AddLocationAsTemp(Location location, LocationSummary* l
+ void CodeGeneratorARM64::MarkGCCard(Register object, Register value, bool emit_null_check) {
+   UseScratchRegisterScope temps(GetVIXLAssembler());
+   Register card = temps.AcquireX();
+-  Register temp = temps.AcquireW();   // Index within the CardTable - 32bit.
++  // Index within the CardTable. andropkg: of a pointer above 4 GB, so all of it counts.
++  Register temp = temps.AcquireX();
+   vixl::aarch64::Label done;
+   if (emit_null_check) {
+     __ Cbz(value, &done);
+@@ -1466,7 +1485,7 @@ void CodeGeneratorARM64::MarkGCCard(Register object, Register value, bool emit_n
+   __ Ldr(card, MemOperand(tr, Thread::CardTableOffset<kArm64PointerSize>().Int32Value()));
+   // Calculate the offset (in the card table) of the card corresponding to
+   // `object`.
+-  __ Lsr(temp, object, gc::accounting::CardTable::kCardShift);
++  __ Lsr(temp, object.X(), gc::accounting::CardTable::kCardShift);
+   // Write the `art::gc::accounting::CardTable::kCardDirty` value into the
+   // `object`'s card.
+   //
+@@ -1634,6 +1653,9 @@ void CodeGeneratorARM64::MoveLocation(Location destination,
+     if (source.IsStackSlot() || source.IsDoubleStackSlot()) {
+       DCHECK(dst.Is64Bits() == source.IsDoubleStackSlot());
+       __ Ldr(dst, StackOperandFrom(source));
++      if (dst_type == DataType::Type::kReference) {
++        GetAssembler()->DecompressReference(Register(dst));
++      }
+     } else if (source.IsSIMDStackSlot()) {
+       GetInstructionCodeGeneratorArm64()->LoadSIMDRegFromStack(destination, source);
+     } else if (source.IsConstant()) {
+@@ -1641,7 +1663,12 @@ void CodeGeneratorARM64::MoveLocation(Location destination,
+       MoveConstant(dst, source.GetConstant());
+     } else if (source.IsRegister()) {
+       if (destination.IsRegister()) {
+-        __ Mov(Register(dst), RegisterFrom(source, dst_type));
++        if (dst_type == DataType::Type::kReference) {
++          // andropkg: all of the pointer.
++          __ Mov(XRegisterFrom(destination), XRegisterFrom(source));
++        } else {
++          __ Mov(Register(dst), RegisterFrom(source, dst_type));
++        }
+       } else {
+         DCHECK(destination.IsFpuRegister());
+         DataType::Type source_type = DataType::Is64BitType(dst_type)
+@@ -2556,9 +2583,10 @@ void LocationsBuilderARM64::VisitIntermediateAddress(HIntermediateAddress* instr
+ }
+ 
+ void InstructionCodeGeneratorARM64::VisitIntermediateAddress(HIntermediateAddress* instruction) {
+-  __ Add(OutputRegister(instruction),
+-         InputRegisterAt(instruction, 0),
+-         Operand(InputOperandAt(instruction, 1)));
++  // andropkg: OutputRegister() is an X register, and so is all of this address arithmetic.
++  __ Add(OutputRegister(instruction).X(),
++         InputRegisterAt(instruction, 0).X(),
++         helpers::OperandFrom(instruction->GetLocations()->InAt(1), DataType::Type::kInt64));
+ }
+ 
+ void LocationsBuilderARM64::VisitIntermediateAddressIndex(HIntermediateAddressIndex* instruction) {
+@@ -2689,7 +2717,7 @@ void LocationsBuilderARM64::VisitArrayGet(HArrayGet* instruction) {
+ 
+ void InstructionCodeGeneratorARM64::VisitArrayGet(HArrayGet* instruction) {
+   DataType::Type type = instruction->GetType();
+-  Register obj = InputRegisterAt(instruction, 0);
++  Register obj = InputRegisterAt(instruction, 0).W();
+   LocationSummary* locations = instruction->GetLocations();
+   Location index = locations->InAt(1);
+   Location out = locations->Out();
+@@ -2780,7 +2808,7 @@ void InstructionCodeGeneratorARM64::VisitArrayGet(HArrayGet* instruction) {
+         }
+         temp = obj;
+       } else {
+-        __ Add(temp, obj, offset);
++        __ Add(temp.X(), obj.X(), offset);
+       }
+       if (maybe_compressed_char_at) {
+         vixl::aarch64::Label uncompressed_load, done;
+@@ -2866,7 +2894,7 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
+   bool needs_write_barrier =
+       CodeGenerator::StoreNeedsWriteBarrier(value_type, instruction->GetValue());
+ 
+-  Register array = InputRegisterAt(instruction, 0);
++  Register array = InputRegisterAt(instruction, 0).W();
+   CPURegister value = InputCPURegisterOrZeroRegAt(instruction, 2);
+   CPURegister source = value;
+   Location index = locations->InAt(1);
+@@ -2892,7 +2920,7 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
+         }
+         temp = array;
+       } else {
+-        __ Add(temp, array, offset);
++        __ Add(temp.X(), array.X(), offset);
+       }
+       destination = HeapOperand(temp,
+                                 XRegisterFrom(index),
+@@ -2942,7 +2970,7 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
+         __ Ldr(temp, HeapOperand(array, class_offset));
+         codegen_->MaybeRecordImplicitNullCheck(instruction);
+       }
+-      GetAssembler()->MaybeUnpoisonHeapReference(temp);
++      GetAssembler()->UnpoisonClassReference(temp);
+ 
+       // /* HeapReference<Class> */ temp = temp->component_type_
+       __ Ldr(temp, HeapOperand(temp, component_offset));
+@@ -2957,7 +2985,7 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
+         __ B(eq, &do_put);
+         // If heap poisoning is enabled, the `temp` reference has
+         // not been unpoisoned yet; unpoison it now.
+-        GetAssembler()->MaybeUnpoisonHeapReference(temp);
++        GetAssembler()->UnpoisonClassReference(temp);
+ 
+         // /* HeapReference<Class> */ temp = temp->super_class_
+         __ Ldr(temp, HeapOperand(temp, super_offset));
+@@ -2995,7 +3023,7 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
+       destination = HeapOperand(array, offset);
+     } else {
+       Register temp_base = temps.AcquireSameSizeAs(array);
+-      __ Add(temp_base, array, offset);
++      __ Add(temp_base.X(), array.X(), offset);
+       destination = HeapOperand(temp_base,
+                                 XRegisterFrom(index),
+                                 LSL,
+@@ -3942,6 +3970,13 @@ void InstructionCodeGeneratorARM64::VisitSelect(HSelect* select) {
+              InputFPRegisterAt(select, 1),
+              InputFPRegisterAt(select, 0),
+              csel_cond);
++  } else if (select->GetType() == DataType::Type::kReference) {
++    // andropkg: all of the pointer.
++    LocationSummary* locations = select->GetLocations();
++    __ Csel(XRegisterFrom(locations->Out()),
++            helpers::OperandFrom(locations->InAt(1), DataType::Type::kInt64),
++            helpers::OperandFrom(locations->InAt(0), DataType::Type::kInt64),
++            csel_cond);
+   } else {
+     __ Csel(OutputRegister(select),
+             InputOperandAt(select, 1),
+@@ -4491,9 +4526,11 @@ void InstructionCodeGeneratorARM64::VisitCheckCast(HCheckCast* instruction) {
+       __ Bind(&start_loop);
+       __ Cbz(WRegisterFrom(maybe_temp2_loc), type_check_slow_path->GetEntryLabel());
+       __ Ldr(WRegisterFrom(maybe_temp3_loc), HeapOperand(temp.W(), object_array_data_offset));
+-      GetAssembler()->MaybeUnpoisonHeapReference(WRegisterFrom(maybe_temp3_loc));
++      if (kPoisonHeapReferences) {  // andropkg: only compared, so it stays compressed.
++        GetAssembler()->UnpoisonHeapReference(WRegisterFrom(maybe_temp3_loc));
++      }
+       // Go to next interface.
+-      __ Add(temp, temp, 2 * kHeapReferenceSize);
++      __ Add(temp.X(), temp.X(), 2 * kHeapReferenceSize);
+       __ Sub(WRegisterFrom(maybe_temp2_loc), WRegisterFrom(maybe_temp2_loc), 2);
+       // Compare the classes and continue the loop if they do not match.
+       __ Cmp(cls, WRegisterFrom(maybe_temp3_loc));
+@@ -4547,6 +4584,7 @@ void LocationsBuilderARM64::VisitInvokeUnresolved(HInvokeUnresolved* invoke) {
+ 
+ void InstructionCodeGeneratorARM64::VisitInvokeUnresolved(HInvokeUnresolved* invoke) {
+   codegen_->GenerateInvokeUnresolvedRuntimeCall(invoke);
++  codegen_->DecompressInvokeResult(invoke);
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+ 
+@@ -4598,6 +4636,7 @@ void InstructionCodeGeneratorARM64::VisitInvokeInterface(HInvokeInterface* invok
+   // Ensure that between load and MaybeRecordImplicitNullCheck there are no pools emitted.
+   if (receiver.IsStackSlot()) {
+     __ Ldr(temp.W(), StackOperandFrom(receiver));
++    GetAssembler()->DecompressReference(temp.W());
+     {
+       EmissionCheckScope guard(GetVIXLAssembler(), kMaxMacroInstructionSizeInBytes);
+       // /* HeapReference<Class> */ temp = temp->klass_
+@@ -4618,7 +4657,7 @@ void InstructionCodeGeneratorARM64::VisitInvokeInterface(HInvokeInterface* invok
+   // concurrent copying collector keeps the from-space memory
+   // intact/accessible until the end of the marking phase (the
+   // concurrent copying collector may not in the future).
+-  GetAssembler()->MaybeUnpoisonHeapReference(temp.W());
++  GetAssembler()->UnpoisonClassReference(temp.W());
+ 
+   // If we're compiling baseline, update the inline cache.
+   codegen_->MaybeGenerateInlineCacheCheck(invoke, temp);
+@@ -4667,6 +4706,7 @@ void InstructionCodeGeneratorARM64::VisitInvokeInterface(HInvokeInterface* invok
+     DCHECK(!codegen_->IsLeafMethod());
+     codegen_->RecordPcInfo(invoke, invoke->GetDexPc());
+   }
++  codegen_->DecompressInvokeResult(invoke);
+ 
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+@@ -4781,6 +4821,7 @@ void CodeGeneratorARM64::GenerateStaticOrDirectCall(
+     }
+     case MethodLoadKind::kRuntimeCall: {
+       GenerateInvokeStaticOrDirectRuntimeCall(invoke, temp, slow_path);
++      DecompressInvokeResult(invoke);
+       return;  // No code pointer retrieval; the runtime performs the call directly.
+     }
+     case MethodLoadKind::kBootImageLinkTimePcRelative:
+@@ -4877,6 +4918,7 @@ void CodeGeneratorARM64::GenerateStaticOrDirectCall(
+       break;
+     }
+   }
++  DecompressInvokeResult(invoke);
+ 
+   DCHECK(!IsLeafMethod());
+ }
+@@ -4910,7 +4952,7 @@ void CodeGeneratorARM64::GenerateVirtualCall(
+   // concurrent copying collector keeps the from-space memory
+   // intact/accessible until the end of the marking phase (the
+   // concurrent copying collector may not in the future).
+-  GetAssembler()->MaybeUnpoisonHeapReference(temp.W());
++  GetAssembler()->UnpoisonClassReference(temp.W());
+ 
+   // If we're compiling baseline, update the inline cache.
+   MaybeGenerateInlineCacheCheck(invoke, temp);
+@@ -4926,6 +4968,14 @@ void CodeGeneratorARM64::GenerateVirtualCall(
+     __ blr(lr);
+     RecordPcInfo(invoke, invoke->GetDexPc(), slow_path);
+   }
++  DecompressInvokeResult(invoke);
++}
++
++void CodeGeneratorARM64::DecompressInvokeResult(HInvoke* invoke) {
++  if (invoke->GetType() == DataType::Type::kReference) {
++    GetAssembler()->DecompressReference(
++        RegisterFrom(ARM64ReturnLocation(DataType::Type::kReference), DataType::Type::kReference));
++  }
+ }
+ 
+ void CodeGeneratorARM64::MoveFromReturnRegister(Location trg, DataType::Type type) {
+@@ -4939,6 +4989,11 @@ void CodeGeneratorARM64::MoveFromReturnRegister(Location trg, DataType::Type typ
+   if (DataType::IsIntegralType(type) || type == DataType::Type::kReference) {
+     Register trg_reg = RegisterFrom(trg, type);
+     Register res_reg = RegisterFrom(ARM64ReturnLocation(type), type);
++    if (type == DataType::Type::kReference) {
++      // andropkg: all of the pointer.
++      trg_reg = trg_reg.X();
++      res_reg = res_reg.X();
++    }
+     __ Mov(trg_reg, res_reg, kDiscardForSameWReg);
+   } else {
+     VRegister trg_reg = FPRegisterFrom(trg, type);
+@@ -4961,6 +5016,7 @@ void InstructionCodeGeneratorARM64::VisitInvokePolymorphic(HInvokePolymorphic* i
+     return;
+   }
+   codegen_->GenerateInvokePolymorphicCall(invoke);
++  codegen_->DecompressInvokeResult(invoke);
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+ 
+@@ -4970,6 +5026,7 @@ void LocationsBuilderARM64::VisitInvokeCustom(HInvokeCustom* invoke) {
+ 
+ void InstructionCodeGeneratorARM64::VisitInvokeCustom(HInvokeCustom* invoke) {
+   codegen_->GenerateInvokeCustomCall(invoke);
++  codegen_->DecompressInvokeResult(invoke);
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+ 
+@@ -5593,7 +5650,8 @@ void LocationsBuilderARM64::VisitLoadException(HLoadException* load) {
+ }
+ 
+ void InstructionCodeGeneratorARM64::VisitLoadException(HLoadException* instruction) {
+-  __ Ldr(OutputRegister(instruction), GetExceptionTlsAddress());
++  // andropkg: the thread holds a pointer, not a compressed reference.
++  __ Ldr(OutputRegister(instruction).X(), GetExceptionTlsAddress());
+ }
+ 
+ void LocationsBuilderARM64::VisitClearException(HClearException* clear) {
+@@ -5601,7 +5659,7 @@ void LocationsBuilderARM64::VisitClearException(HClearException* clear) {
+ }
+ 
+ void InstructionCodeGeneratorARM64::VisitClearException(HClearException* clear ATTRIBUTE_UNUSED) {
+-  __ Str(wzr, GetExceptionTlsAddress());
++  __ Str(xzr, GetExceptionTlsAddress());
+ }
+ 
+ HLoadString::LoadKind CodeGeneratorARM64::GetSupportedLoadStringKind(
+@@ -6648,6 +6706,9 @@ void CodeGeneratorARM64::GenerateGcRootFieldLoad(
+     ReadBarrierOption read_barrier_option) {
+   DCHECK(fixup_label == nullptr || offset == 0u);
+   Register root_reg = RegisterFrom(root, DataType::Type::kReference);
++  // andropkg: outside of the exact assembly scope below. The thunk takes a compressed reference
++  // and returns either, see CompileBakerReadBarrierThunk().
++  bool decompress = false;
+   if (read_barrier_option == kWithReadBarrier) {
+     DCHECK(gUseReadBarrier);
+     if (kUseBakerReadBarrier) {
+@@ -6686,6 +6747,7 @@ void CodeGeneratorARM64::GenerateGcRootFieldLoad(
+       __ ldr(root_reg, MemOperand(obj.X(), offset));
+       EmitBakerReadBarrierCbnz(custom_data);
+       __ bind(&return_address);
++      decompress = true;
+     } else {
+       // GC root loaded through a slow path for read barriers other
+       // than Baker's.
+@@ -6708,6 +6770,10 @@ void CodeGeneratorARM64::GenerateGcRootFieldLoad(
+     }
+     // Note that GC roots are not affected by heap poisoning, thus we
+     // do not have to unpoison `root_reg` here.
++    decompress = true;
++  }
++  if (decompress) {
++    GetAssembler()->DecompressReference(root_reg);
+   }
+   MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+@@ -6721,14 +6787,17 @@ void CodeGeneratorARM64::GenerateIntrinsicCasMoveWithBakerReadBarrier(
+   // Similar to the Baker RB path in GenerateGcRootFieldLoad(), with a MOV instead of LDR.
+   uint32_t custom_data = EncodeBakerReadBarrierGcRootData(marked_old_value.GetCode());
+ 
+-  ExactAssemblyScope guard(GetVIXLAssembler(), 3 * vixl::aarch64::kInstructionSize);
+-  vixl::aarch64::Label return_address;
+-  __ adr(lr, &return_address);
+-  static_assert(BAKER_MARK_INTROSPECTION_GC_ROOT_LDR_OFFSET == -8,
+-                "GC root LDR must be 2 instructions (8B) before the return address label.");
+-  __ mov(marked_old_value, old_value);
+-  EmitBakerReadBarrierCbnz(custom_data);
+-  __ bind(&return_address);
++  {
++    ExactAssemblyScope guard(GetVIXLAssembler(), 3 * vixl::aarch64::kInstructionSize);
++    vixl::aarch64::Label return_address;
++    __ adr(lr, &return_address);
++    static_assert(BAKER_MARK_INTROSPECTION_GC_ROOT_LDR_OFFSET == -8,
++                  "GC root LDR must be 2 instructions (8B) before the return address label.");
++    __ mov(marked_old_value, old_value);
++    EmitBakerReadBarrierCbnz(custom_data);
++    __ bind(&return_address);
++  }
++  GetAssembler()->DecompressReference(marked_old_value);
+ }
+ 
+ void CodeGeneratorARM64::GenerateFieldLoadWithBakerReadBarrier(HInstruction* instruction,
+@@ -6798,6 +6867,9 @@ void CodeGeneratorARM64::GenerateFieldLoadWithBakerReadBarrier(HInstruction* ins
+     }
+     __ bind(&return_address);
+   }
++  // andropkg: after the return address, so the LDR stays where the marking entrypoint looks for
++  // it. The entrypoint sets the W register, so both ways lead to a compressed reference here.
++  GetAssembler()->DecompressReference(RegisterFrom(ref, DataType::Type::kReference));
+   MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__, /* temp_loc= */ LocationFrom(ip1));
+ }
+ 
+@@ -6813,13 +6885,13 @@ void CodeGeneratorARM64::GenerateFieldLoadWithBakerReadBarrier(HInstruction* ins
+   if (use_load_acquire) {
+     DCHECK(maybe_temp.IsRegister());
+     base = WRegisterFrom(maybe_temp);
+-    __ Add(base, obj, offset);
++    __ Add(base.X(), obj.X(), offset);
+     offset = 0u;
+   } else if (offset >= kReferenceLoadMinFarOffset) {
+     DCHECK(maybe_temp.IsRegister());
+     base = WRegisterFrom(maybe_temp);
+     static_assert(IsPowerOfTwo(kReferenceLoadMinFarOffset), "Expecting a power of 2.");
+-    __ Add(base, obj, Operand(offset & ~(kReferenceLoadMinFarOffset - 1u)));
++    __ Add(base.X(), obj.X(), Operand(offset & ~(kReferenceLoadMinFarOffset - 1u)));
+     offset &= (kReferenceLoadMinFarOffset - 1u);
+   }
+   MemOperand src(base.X(), offset);
+@@ -6906,6 +6978,9 @@ void CodeGeneratorARM64::GenerateArrayLoadWithBakerReadBarrier(HArrayGet* instru
+     }
+     __ bind(&return_address);
+   }
++  // andropkg: after the return address, so the LDR stays where the marking entrypoint looks for
++  // it. The entrypoint sets the W register, so both ways lead to a compressed reference here.
++  GetAssembler()->DecompressReference(RegisterFrom(ref, DataType::Type::kReference));
+   MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__, /* temp_loc= */ LocationFrom(ip1));
+ }
+ 
+@@ -6972,8 +7047,8 @@ void CodeGeneratorARM64::MaybeGenerateReadBarrierSlow(HInstruction* instruction,
+     // If heap poisoning is enabled, unpoisoning will be taken care of
+     // by the runtime within the slow path.
+     GenerateReadBarrierSlow(instruction, out, ref, obj, offset, index);
+-  } else if (kPoisonHeapReferences) {
+-    GetAssembler()->UnpoisonHeapReference(WRegisterFrom(out));
++  } else {
++    GetAssembler()->MaybeUnpoisonHeapReference(WRegisterFrom(out));
+   }
+ }
+ 
+@@ -7072,7 +7147,7 @@ MemOperand InstructionCodeGeneratorARM64::VecNEONAddress(
+     return HeapOperand(base, offset);
+   } else {
+     *scratch = temps_scope->AcquireSameSizeAs(base);
+-    __ Add(*scratch, base, Operand(WRegisterFrom(index), LSL, shift));
++    __ Add(scratch->X(), base.X(), Operand(XRegisterFrom(index), LSL, shift));
+     return HeapOperand(*scratch, offset);
+   }
+ }
+@@ -7100,7 +7175,7 @@ SVEMemOperand InstructionCodeGeneratorARM64::VecSVEAddress(
+   }
+ 
+   *scratch = temps_scope->AcquireSameSizeAs(base);
+-  __ Add(*scratch, base, offset);
++  __ Add(scratch->X(), base.X(), offset);
+   return SVEMemOperand(scratch->X(), XRegisterFrom(index), LSL, shift);
+ }
+ 
+@@ -7252,6 +7327,7 @@ void CodeGeneratorARM64::CompileBakerReadBarrierThunk(Arm64Assembler& assembler,
+       temps.Exclude(ip0, ip1);
+       vixl::aarch64::Label return_label, not_marked, forwarding_address;
+       __ Cbz(root_reg, &return_label);
++      assembler.DecompressReference(root_reg, /*can_be_null=*/ false);
+       MemOperand lock_word(root_reg.X(), mirror::Object::MonitorOffset().Int32Value());
+       __ Ldr(ip0.W(), lock_word);
+       __ Tbz(ip0.W(), LockWord::kMarkBitStateShift, &not_marked);
+@@ -7264,7 +7340,7 @@ void CodeGeneratorARM64::CompileBakerReadBarrierThunk(Arm64Assembler& assembler,
+       // Adjust the art_quick_read_barrier_mark_introspection address in IP1 to
+       // art_quick_read_barrier_mark_introspection_gc_roots.
+       __ Add(ip1, ip1, Operand(BAKER_MARK_INTROSPECTION_GC_ROOT_ENTRYPOINT_OFFSET));
+-      __ Mov(ip0.W(), root_reg);
++      __ Mov(ip0.X(), root_reg.X());
+       __ Br(ip1);
+       __ Bind(&forwarding_address);
+       __ Lsl(root_reg, ip0.W(), LockWord::kForwardingAddressShift);
+diff --git a/compiler/optimizing/code_generator_arm64.h b/compiler/optimizing/code_generator_arm64.h
+index 6190364..86b654f 100644
+--- a/compiler/optimizing/code_generator_arm64.h
++++ b/compiler/optimizing/code_generator_arm64.h
+@@ -765,6 +765,9 @@ class CodeGeneratorARM64 : public CodeGenerator {
+ 
+   void MoveFromReturnRegister(Location trg, DataType::Type type) override;
+ 
++  // andropkg: the result of a managed call may be a compressed reference (nterp returns those).
++  void DecompressInvokeResult(HInvoke* invoke);
++
+   // Add a new boot image intrinsic patch for an instruction and return the label
+   // to be bound before the instruction. The instruction will be either the
+   // ADRP (pass `adrp_label = null`) or the ADD (pass `adrp_label` pointing
+diff --git a/compiler/optimizing/intrinsics_arm64.cc b/compiler/optimizing/intrinsics_arm64.cc
+index d2dbaa3..c1f0477 100644
+--- a/compiler/optimizing/intrinsics_arm64.cc
++++ b/compiler/optimizing/intrinsics_arm64.cc
+@@ -157,7 +157,55 @@ class ReadBarrierSystemArrayCopySlowPathARM64 : public SlowPathCodeARM64 {
+ };
+ #undef __
+ 
++#if defined(ANDROPKG)
++// andropkg: the intrinsics that have been checked for references that are not pointers. The rest
++// are ordinary calls.
++static bool AndropkgSupportsIntrinsic(Intrinsics intrinsic) {
++  switch (intrinsic) {
++    case Intrinsics::kVarHandleCompareAndExchange:
++    case Intrinsics::kVarHandleCompareAndExchangeAcquire:
++    case Intrinsics::kVarHandleCompareAndExchangeRelease:
++    case Intrinsics::kVarHandleCompareAndSet:
++    case Intrinsics::kVarHandleGet:
++    case Intrinsics::kVarHandleGetAcquire:
++    case Intrinsics::kVarHandleGetAndAdd:
++    case Intrinsics::kVarHandleGetAndAddAcquire:
++    case Intrinsics::kVarHandleGetAndAddRelease:
++    case Intrinsics::kVarHandleGetAndBitwiseAnd:
++    case Intrinsics::kVarHandleGetAndBitwiseAndAcquire:
++    case Intrinsics::kVarHandleGetAndBitwiseAndRelease:
++    case Intrinsics::kVarHandleGetAndBitwiseOr:
++    case Intrinsics::kVarHandleGetAndBitwiseOrAcquire:
++    case Intrinsics::kVarHandleGetAndBitwiseOrRelease:
++    case Intrinsics::kVarHandleGetAndBitwiseXor:
++    case Intrinsics::kVarHandleGetAndBitwiseXorAcquire:
++    case Intrinsics::kVarHandleGetAndBitwiseXorRelease:
++    case Intrinsics::kVarHandleGetAndSet:
++    case Intrinsics::kVarHandleGetAndSetAcquire:
++    case Intrinsics::kVarHandleGetAndSetRelease:
++    case Intrinsics::kVarHandleGetOpaque:
++    case Intrinsics::kVarHandleGetVolatile:
++    case Intrinsics::kVarHandleSet:
++    case Intrinsics::kVarHandleSetOpaque:
++    case Intrinsics::kVarHandleSetRelease:
++    case Intrinsics::kVarHandleSetVolatile:
++    case Intrinsics::kVarHandleWeakCompareAndSet:
++    case Intrinsics::kVarHandleWeakCompareAndSetAcquire:
++    case Intrinsics::kVarHandleWeakCompareAndSetPlain:
++    case Intrinsics::kVarHandleWeakCompareAndSetRelease:
++      return false;
++    default:
++      return true;
++  }
++}
++#endif
++
+ bool IntrinsicLocationsBuilderARM64::TryDispatch(HInvoke* invoke) {
++#if defined(ANDROPKG)
++  if (!AndropkgSupportsIntrinsic(invoke->GetIntrinsic())) {
++    return false;
++  }
++#endif
+   Dispatch(invoke);
+   LocationSummary* res = invoke->GetLocations();
+   if (res == nullptr) {
+@@ -693,6 +741,9 @@ void IntrinsicLocationsBuilderARM64::VisitThreadCurrentThread(HInvoke* invoke) {
+ void IntrinsicCodeGeneratorARM64::VisitThreadCurrentThread(HInvoke* invoke) {
+   codegen_->Load(DataType::Type::kReference, WRegisterFrom(invoke->GetLocations()->Out()),
+                  MemOperand(tr, Thread::PeerOffset<kArm64PointerSize>().Int32Value()));
++  // andropkg: that was the low half of a pointer, i.e. the compressed reference.
++  codegen_->GetAssembler()->DecompressReference(WRegisterFrom(invoke->GetLocations()->Out()),
++                                                /*can_be_null=*/ false);
+ }
+ 
+ static void GenUnsafeGet(HInvoke* invoke,
+@@ -715,7 +766,7 @@ static void GenUnsafeGet(HInvoke* invoke,
+     Register temp = WRegisterFrom(locations->GetTemp(0));
+     MacroAssembler* masm = codegen->GetVIXLAssembler();
+     // Piggy-back on the field load path using introspection for the Baker read barrier.
+-    __ Add(temp, base, offset.W());  // Offset should not exceed 32 bits.
++    __ Add(temp.X(), base.X(), offset.X());
+     codegen->GenerateFieldLoadWithBakerReadBarrier(invoke,
+                                                    trg_loc,
+                                                    base,
+@@ -1209,8 +1260,8 @@ static void EmitStoreExclusive(CodeGeneratorARM64* codegen,
+       LOG(FATAL) << "Unexpected type: " << type;
+       UNREACHABLE();
+   }
+-  if (type == DataType::Type::kReference) {
+-    assembler->MaybeUnpoisonHeapReference(new_value);
++  if (kPoisonHeapReferences && type == DataType::Type::kReference) {
++    assembler->UnpoisonHeapReference(new_value);
+   }
+ }
+ 
+@@ -1845,8 +1896,10 @@ void IntrinsicCodeGeneratorARM64::VisitStringCompareTo(HInvoke* invoke) {
+     // `temp1` will hold the compressed data pointer, `temp2` the uncompressed data pointer.
+     // Note that flags have been set by the `str` compression flag extraction to `temp3`
+     // before branching to the `different_compression` label.
+-    __ Csel(temp1, str, arg, eq);   // Pointer to the compressed string.
+-    __ Csel(temp2, str, arg, ne);   // Pointer to the uncompressed string.
++    // Pointer to the compressed string.
++    __ Csel(temp1.X(), str.X(), arg.X(), eq);
++    // Pointer to the uncompressed string.
++    __ Csel(temp2.X(), str.X(), arg.X(), ne);
+ 
+     // We want to free up the temp3, currently holding `str` compression flag, for comparison.
+     // So, we move it to the bottom bit of the iteration count `temp0` which we then need to treat
+@@ -1855,8 +1908,8 @@ void IntrinsicCodeGeneratorARM64::VisitStringCompareTo(HInvoke* invoke) {
+     __ Lsl(temp0, temp0, 1u);
+ 
+     // Adjust temp1 and temp2 from string pointers to data pointers.
+-    __ Add(temp1, temp1, Operand(value_offset));
+-    __ Add(temp2, temp2, Operand(value_offset));
++    __ Add(temp1.X(), temp1.X(), Operand(value_offset));
++    __ Add(temp2.X(), temp2.X(), Operand(value_offset));
+ 
+     // Complete the move of the compression flag.
+     __ Sub(temp0, temp0, Operand(temp3));
+diff --git a/compiler/optimizing/nodes.h b/compiler/optimizing/nodes.h
+index 28112d1..f8af1b1 100644
+--- a/compiler/optimizing/nodes.h
++++ b/compiler/optimizing/nodes.h
+@@ -8501,7 +8501,12 @@ class HIntermediateAddress final : public HExpression<2> {
+  public:
+   HIntermediateAddress(HInstruction* base_address, HInstruction* offset, uint32_t dex_pc)
+       : HExpression(kIntermediateAddress,
++#if defined(ANDROPKG)
++                    // andropkg: an address in the reference arena, which is above 4 GB.
++                    DataType::Type::kInt64,
++#else
+                     DataType::Type::kInt32,
++#endif
+                     SideEffects::DependsOnGC(),
+                     dex_pc) {
+         DCHECK_EQ(DataType::Size(DataType::Type::kInt32),
+diff --git a/compiler/optimizing/sharpening.cc b/compiler/optimizing/sharpening.cc
+index 277edff..1742225 100644
+--- a/compiler/optimizing/sharpening.cc
++++ b/compiler/optimizing/sharpening.cc
+@@ -140,7 +140,14 @@ HInvokeStaticOrDirect::DispatchInfo HSharpening::SharpenLoadMethod(
+     code_ptr_location = CodePtrLocation::kCallArtMethod;
+   }
+ 
+-  if (method_load_kind != MethodLoadKind::kRuntimeCall && callee->IsCriticalNative()) {
++#if defined(ANDROPKG)
++  // andropkg: through the generic JNI trampoline, which knows the ABI of the native code.
++  constexpr bool kDirectCriticalNativeCalls = false;
++#else
++  constexpr bool kDirectCriticalNativeCalls = true;
++#endif
++  if (kDirectCriticalNativeCalls &&
++      method_load_kind != MethodLoadKind::kRuntimeCall && callee->IsCriticalNative()) {
+     DCHECK_NE(method_load_kind, MethodLoadKind::kRecursive);
+     DCHECK(callee->IsStatic());
+     code_ptr_location = CodePtrLocation::kCallCriticalNative;
+diff --git a/compiler/utils/arm64/assembler_arm64.cc b/compiler/utils/arm64/assembler_arm64.cc
+index 26dce7c..c40c151 100644
+--- a/compiler/utils/arm64/assembler_arm64.cc
++++ b/compiler/utils/arm64/assembler_arm64.cc
+@@ -16,6 +16,10 @@
+ 
+ #include "arch/arm64/instruction_set_features_arm64.h"
+ #include "assembler_arm64.h"
++
++#if defined(ANDROPKG)
++#include "andropkg/ref_arena.h"
++#endif
+ #include "entrypoints/quick/quick_entrypoints.h"
+ #include "heap_poisoning.h"
+ #include "offsets.h"
+@@ -183,6 +187,23 @@ void Arm64Assembler::MaybeUnpoisonHeapReference(Register reg) {
+   if (kPoisonHeapReferences) {
+     UnpoisonHeapReference(reg);
+   }
++  DecompressReference(reg);
++}
++
++void Arm64Assembler::DecompressReference(Register reg ATTRIBUTE_UNUSED,
++                                         bool can_be_null ATTRIBUTE_UNUSED) {
++#if defined(ANDROPKG)
++  static_assert((kAndropkgRefArenaPreferredBase & 0xffffffffu) == 0u,
++                "A reference must be the low half of the pointer.");
++  if (can_be_null) {
++    vixl::aarch64::Label is_null;
++    ___ Cbz(reg.W(), &is_null);
++    ___ Orr(reg.X(), reg.X(), kAndropkgRefArenaPreferredBase);
++    ___ Bind(&is_null);
++  } else {
++    ___ Orr(reg.X(), reg.X(), kAndropkgRefArenaPreferredBase);
++  }
++#endif
+ }
+ 
+ void Arm64Assembler::GenerateMarkingRegisterCheck(Register temp, int code) {
+diff --git a/compiler/utils/arm64/assembler_arm64.h b/compiler/utils/arm64/assembler_arm64.h
+index f816890..5b7fbe8 100644
+--- a/compiler/utils/arm64/assembler_arm64.h
++++ b/compiler/utils/arm64/assembler_arm64.h
+@@ -26,6 +26,7 @@
+ #include "base/bit_utils_iterator.h"
+ #include "base/macros.h"
+ #include "dwarf/register.h"
++#include "heap_poisoning.h"
+ #include "offsets.h"
+ #include "utils/arm64/managed_register_arm64.h"
+ #include "utils/assembler.h"
+@@ -134,8 +135,22 @@ class Arm64Assembler final : public Assembler {
+   // Poison a heap reference contained in `reg` if heap poisoning is enabled.
+   void MaybePoisonHeapReference(vixl::aarch64::Register reg);
+   // Unpoison a heap reference contained in `reg` if heap poisoning is enabled.
++  // andropkg: also makes it a pointer, see DecompressReference().
+   void MaybeUnpoisonHeapReference(vixl::aarch64::Register reg);
+ 
++  // andropkg: heap references are 32-bit offsets into the reference arena (andropkg/ref_arena.h)
++  // and `reg` holds one, just loaded: make it the pointer that compiled code keeps in registers
++  // (null stays null, and a pointer stays itself). The arena is at its preferred base whenever
++  // compiled code runs, so this ORs the base into the X register.
++  void DecompressReference(vixl::aarch64::Register reg, bool can_be_null = true);
++  // The same for an object's class, which is never null; also unpoisons it.
++  void UnpoisonClassReference(vixl::aarch64::Register reg) {
++    if (kPoisonHeapReferences) {
++      UnpoisonHeapReference(reg);
++    }
++    DecompressReference(reg, /*can_be_null=*/ false);
++  }
++
+   // Emit code checking the status of the Marking Register, and aborting
+   // the program if MR does not match the value stored in the art::Thread
+   // object.
+diff --git a/dex2oat/dex2oat.cc b/dex2oat/dex2oat.cc
+index 6c71372..57ff9c5 100644
+--- a/dex2oat/dex2oat.cc
++++ b/dex2oat/dex2oat.cc
+@@ -73,6 +73,7 @@
+ #include "compiler_callbacks.h"
+ #include "debug/elf_debug_writer.h"
+ #include "debug/method_debug_info.h"
++#include "dex/art_dex_file_loader.h"
+ #include "dex/descriptors_names.h"
+ #include "dex/dex_file-inl.h"
+ #include "dex/dex_file_loader.h"
+@@ -1466,6 +1467,49 @@ class Dex2Oat final {
+     compiler_options_->image_classes_ = std::move(image_classes);
+   }
+ 
++#if defined(ANDROPKG)
++  // andropkg: there is no boot image, but the jars of the boot class path can be compiled, one by
++  // one: the oat file then belongs to the boot class loader (at runtime, see
++  // AndropkgAttachBootOatFiles() in oat_file_manager.cc). For that, the dex files being compiled
++  // must be the ones in the runtime's boot class path.
++  bool AndropkgPrepareBootJar(RuntimeArgumentMap* runtime_options) {
++    const std::vector<std::string> paths =
++        runtime_options->GetOrDefault(RuntimeArgumentMap::BootClassPath);
++    const std::vector<std::string> locations =
++        runtime_options->Exists(RuntimeArgumentMap::BootClassPathLocations)
++            ? std::vector<std::string>(
++                  runtime_options->GetOrDefault(RuntimeArgumentMap::BootClassPathLocations))
++            : paths;
++    if (dex_locations_.size() != 1u ||
++        paths.size() != locations.size() ||
++        !ContainsElement(locations, dex_locations_[0])) {
++      return true;
++    }
++    for (size_t i = 0; i != paths.size(); ++i) {
++      if (locations[i] == dex_locations_[0]) {
++        for (std::unique_ptr<const DexFile>& dex_file : opened_dex_files_) {
++          andropkg_boot_dex_files_.push_back(std::move(dex_file));
++        }
++        opened_dex_files_.clear();
++        continue;
++      }
++      std::string error_msg;
++      ArtDexFileLoader dex_file_loader(paths[i].c_str(), locations[i]);
++      if (!dex_file_loader.Open(/*verify=*/ false,
++                                /*verify_checksum=*/ false,
++                                &error_msg,
++                                &andropkg_boot_dex_files_)) {
++        LOG(ERROR) << "Failed to open " << paths[i] << ": " << error_msg;
++        return false;
++      }
++    }
++    // The runtime takes them.
++    runtime_options->Set(RuntimeArgumentMap::BootClassPathDexList, &andropkg_boot_dex_files_);
++    andropkg_boot_jar_ = true;
++    return true;
++  }
++#endif
++
+   // Set up the environment for compilation. Includes starting the runtime and loading/opening the
+   // boot class path.
+   dex2oat::ReturnCode Setup() {
+@@ -1561,6 +1605,11 @@ class Dex2Oat final {
+       // Note: Runtime acquires ownership of these dex files.
+       runtime_options.Set(RuntimeArgumentMap::BootClassPathDexList, &opened_dex_files_);
+     }
++#if defined(ANDROPKG)
++    if (!IsImage() && !AndropkgPrepareBootJar(&runtime_options)) {
++      return dex2oat::ReturnCode::kOther;
++    }
++#endif
+     if (!CreateRuntime(std::move(runtime_options))) {
+       return dex2oat::ReturnCode::kCreateRuntime;
+     }
+@@ -1961,7 +2010,7 @@ class Dex2Oat final {
+     ClassLinker* const class_linker = Runtime::Current()->GetClassLinker();
+ 
+     jobject class_loader = nullptr;
+-    if (!IsBootImage() && !IsBootImageExtension()) {
++    if (!IsBootImage() && !IsBootImageExtension() && !andropkg_boot_jar_) {
+       class_loader =
+           class_loader_context_->CreateClassLoader(compiler_options_->GetDexFilesForOatFile());
+     }
+@@ -2995,6 +3044,10 @@ class Dex2Oat final {
+   std::vector<MemMap> opened_dex_files_maps_;
+   std::vector<std::unique_ptr<const DexFile>> opened_dex_files_;
+ 
++  // andropkg: compiling a jar of the boot class path, see AndropkgPrepareBootJar().
++  bool andropkg_boot_jar_ = false;
++  std::vector<std::unique_ptr<const DexFile>> andropkg_boot_dex_files_;
++
+   bool avoid_storing_invocation_;
+   android::base::unique_fd invocation_file_;
+   std::string swap_file_name_;
+diff --git a/dex2oat/driver/compiler_driver.cc b/dex2oat/driver/compiler_driver.cc
+index 23bbe14..1faa796 100644
+--- a/dex2oat/driver/compiler_driver.cc
++++ b/dex2oat/driver/compiler_driver.cc
+@@ -476,7 +476,14 @@ static void CompileMethodQuick(
+     if ((access_flags & kAccNative) != 0) {
+       // Are we extracting only and have support for generic JNI down calls?
+       const CompilerOptions& compiler_options = driver->GetCompilerOptions();
+-      if (!compiler_options.IsJniCompilationEnabled() &&
++#if defined(ANDROPKG)
++      // andropkg: the generic JNI trampoline knows Apple's ABI for native code and that of an
++      // Android library; the JNI compiler knows neither here.
++      constexpr bool kAlwaysGenericJni = true;
++#else
++      constexpr bool kAlwaysGenericJni = false;
++#endif
++      if ((kAlwaysGenericJni || !compiler_options.IsJniCompilationEnabled()) &&
+           InstructionSetHasGenericJniStub(compiler_options.GetInstructionSet())) {
+         // Leaving this empty will trigger the generic JNI version
+       } else {
+diff --git a/dex2oat/linker/oat_writer.cc b/dex2oat/linker/oat_writer.cc
+index 63d2a42..1dea0fd 100644
+--- a/dex2oat/linker/oat_writer.cc
++++ b/dex2oat/linker/oat_writer.cc
+@@ -2137,6 +2137,12 @@ size_t OatWriter::InitIndexBssMappings(size_t offset) {
+     bcp_bss_info_.resize(boot_class_path.size());
+     for (size_t i = 0, size = bcp_bss_info_.size(); i != size; ++i) {
+       const DexFile* dex_file = boot_class_path[i];
++#if defined(ANDROPKG)
++      // andropkg: a compiled jar of the boot class path itself (its own mapping is above).
++      if (ContainsElement(*dex_files_, dex_file)) {
++        continue;
++      }
++#endif
+       DCHECK(!ContainsElement(*dex_files_, dex_file));
+       offset = InitIndexBssMappingsHelper(offset,
+                                           dex_file,
+@@ -3005,6 +3011,11 @@ size_t OatWriter::WriteIndexBssMappings(OutputStream* out,
+         Runtime::Current()->GetClassLinker()->GetBootClassPath());
+     for (size_t i = 0, size = bcp_bss_info_.size(); i != size; ++i) {
+       const DexFile* dex_file = boot_class_path[i];
++#if defined(ANDROPKG)
++      if (ContainsElement(*dex_files_, dex_file)) {
++        continue;  // As in InitIndexBssMappings().
++      }
++#endif
+       DCHECK(!ContainsElement(*dex_files_, dex_file));
+       relative_offset =
+           WriteIndexBssMappingsHelper(out,
+diff --git a/dexlayout/dex_ir.h b/dexlayout/dex_ir.h
+index c819c67..3b10811 100644
+--- a/dexlayout/dex_ir.h
++++ b/dexlayout/dex_ir.h
+@@ -197,7 +197,7 @@ template<class T> class Iterator : public std::iterator<std::random_access_itera
+   }
+ 
+   reference operator[](difference_type n) const {
+-    return (*vector_)[position_ + n];
++    return const_cast<reference>((*vector_)[position_ + n]);  // andropkg: as operator* does
+   }
+ 
+  private:
 diff --git a/libartbase/base/globals.h b/libartbase/base/globals.h
 index 4103154..fccc469 100644
 --- a/libartbase/base/globals.h
@@ -2069,10 +2914,207 @@ index a35152f..807dc75 100644
  #include "jni/jni_env_ext.h"
  #include "jni/jni_internal.h"
 diff --git a/runtime/oat_file.cc b/runtime/oat_file.cc
-index 558441a..69cdc31 100644
+index 558441a..247dde8 100644
 --- a/runtime/oat_file.cc
 +++ b/runtime/oat_file.cc
-@@ -1917,7 +1917,18 @@ OatFile* OatFile::Open(int zip_fd,
+@@ -73,6 +73,15 @@
+ #include "vdex_file.h"
+ #include "verifier/verifier_deps.h"
+ 
++#if defined(ANDROPKG) && defined(__APPLE__)
++#include <mach-o/dyld.h>
++#include <mach-o/getsect.h>
++#include <mach-o/loader.h>
++
++#include <mutex>
++#include <set>
++#endif
++
+ namespace art {
+ 
+ using android::base::StringPrintf;
+@@ -1051,7 +1060,14 @@ bool OatFileBase::Setup(int zip_fd,
+       return false;
+     }
+     Runtime* const runtime = Runtime::Current();
+-    ClassLinker* const linker = runtime != nullptr ? runtime->GetClassLinker() : nullptr;
++    ClassLinker* linker = runtime != nullptr ? runtime->GetClassLinker() : nullptr;
++#if defined(ANDROPKG)
++    // andropkg: a compiled jar of the boot class path is opened before the class linker has one
++    // (AndropkgAttachBootOatFile() then checks all of it).
++    if (linker != nullptr && linker->GetBootClassPath().empty()) {
++      linker = nullptr;
++    }
++#endif
+     if (linker != nullptr && UNLIKELY(number_of_bcp_dexfiles > linker->GetBootClassPath().size())) {
+       // If we compiled with more DexFiles than what we have at runtime, we expect to discard this
+       // OatFile after verifying its checksum in OatFileAssistant. Therefore, we set
+@@ -1887,6 +1903,164 @@ class OatFileBackedByVdex final : public OatFileBase {
+   DISALLOW_COPY_AND_ASSIGN(OatFileBackedByVdex);
+ };
+ 
++#if defined(ANDROPKG) && defined(__APPLE__)
++////////////////////////
++// AndropkgDyldOatFile //
++////////////////////////
++
++// andropkg: an oat file that the converter has wrapped into a signed Mach-O library (as it does
++// with the native libraries of apps, see converter/Sources/AndroPkgCore/ElfWrap.swift), because
++// that is the only code that iOS runs. dyld maps it, and the ELF file is inside of it as Android's
++// linker would have mapped it. An oat file has no relocations and needs no symbols.
++class AndropkgDyldOatFile final : public OatFileBase {
++ public:
++  AndropkgDyldOatFile(const std::string& filename, bool executable)
++      : OatFileBase(filename, executable) {}
++
++  ~AndropkgDyldOatFile() {
++    if (handle_ != nullptr) {
++      {
++        std::lock_guard<std::mutex> lock(OpenLock());
++        OpenImages().erase(handle_);
++      }
++      dlclose(handle_);
++    }
++  }
++
++  static bool IsWrapped(const std::string& filename) {
++    uint32_t magic = 0;
++    std::unique_ptr<File> file(OS::OpenFileForReading(filename.c_str()));
++    return file != nullptr &&
++           file->ReadFully(&magic, sizeof(magic)) &&
++           magic == MH_MAGIC_64;
++  }
++
++ protected:
++  const uint8_t* FindDynamicSymbolAddress(const std::string& symbol_name,
++                                          std::string* error_msg) const override {
++    // The symbol table starts with an empty symbol; there are about ten of them.
++    for (uint32_t i = 1; i < num_symbols_; ++i) {
++      if (symbols_[i].st_shndx != SHN_UNDEF && symbol_name == strings_ + symbols_[i].st_name) {
++        return elf_ + symbols_[i].st_value;
++      }
++    }
++    *error_msg = "no such symbol";
++    return nullptr;
++  }
++
++  void PreLoad() override {}
++
++  bool Load(const std::string& filename,
++            bool writable,
++            bool executable ATTRIBUTE_UNUSED,
++            bool low_4gb,
++            /*inout*/MemMap* reservation,
++            /*out*/std::string* error_msg) override {
++    if (writable || low_4gb || reservation != nullptr) {
++      *error_msg = "dyld chooses where a wrapped oat file goes";
++      return false;
++    }
++    UniqueCPtr<char> path(realpath(filename.c_str(), nullptr));
++    if (path == nullptr) {
++      *error_msg = "no such file: " + filename;
++      return false;
++    }
++    void* handle = dlopen(path.get(), RTLD_NOW | RTLD_LOCAL);
++    if (handle == nullptr) {
++      *error_msg = dlerror();
++      return false;
++    }
++    {
++      // dyld gives the same library again, and each OatFile needs a .bss of its own.
++      std::lock_guard<std::mutex> lock(OpenLock());
++      if (!OpenImages().insert(handle).second) {
++        dlclose(handle);
++        *error_msg = "already open: " + filename;
++        return false;
++      }
++      handle_ = handle;
++    }
++    const mach_header_64* header = nullptr;
++    for (uint32_t i = _dyld_image_count(); i != 0u && header == nullptr; --i) {
++      const char* name = _dyld_get_image_name(i - 1u);
++      UniqueCPtr<char> image_path(name != nullptr ? realpath(name, nullptr) : nullptr);
++      if (image_path != nullptr && strcmp(image_path.get(), path.get()) == 0) {
++        header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(i - 1u));
++      }
++    }
++    // The start of WrapInfo in ElfWrap.swift.
++    struct WrapInfo {
++      char magic[8];
++      uint32_t version;
++      uint32_t flags;
++      uint64_t elf_vm_offset;
++    };
++    unsigned long info_size = 0;  // NOLINT(runtime/int)
++    const WrapInfo* info = (header == nullptr) ? nullptr : reinterpret_cast<const WrapInfo*>(
++        getsectiondata(header, "__TEXT", "__elfwrap", &info_size));
++    if (info == nullptr || info_size < sizeof(WrapInfo) || memcmp(info->magic, "APKELF01", 8) != 0) {
++      *error_msg = "not a wrapped oat file: " + filename;
++      return false;
++    }
++    elf_ = reinterpret_cast<const uint8_t*>(header) + info->elf_vm_offset;
++    const Elf64_Ehdr* elf_header = reinterpret_cast<const Elf64_Ehdr*>(elf_);
++    const Elf64_Phdr* segments = reinterpret_cast<const Elf64_Phdr*>(elf_ + elf_header->e_phoff);
++    for (size_t i = 0; i != elf_header->e_phnum; ++i) {
++      if (segments[i].p_type != PT_DYNAMIC) {
++        continue;
++      }
++      const Elf64_Dyn* entry = reinterpret_cast<const Elf64_Dyn*>(elf_ + segments[i].p_vaddr);
++      for (; entry->d_tag != DT_NULL; ++entry) {
++        const uint8_t* address = elf_ + entry->d_un.d_ptr;
++        if (entry->d_tag == DT_SYMTAB) {
++          symbols_ = reinterpret_cast<const Elf64_Sym*>(address);
++        } else if (entry->d_tag == DT_STRTAB) {
++          strings_ = reinterpret_cast<const char*>(address);
++        } else if (entry->d_tag == DT_HASH) {
++          num_symbols_ = reinterpret_cast<const uint32_t*>(address)[1];  // "nchain"
++        }
++      }
++    }
++    if (symbols_ == nullptr || strings_ == nullptr || num_symbols_ == 0u) {
++      *error_msg = "no symbols in " + filename;
++      return false;
++    }
++    return true;
++  }
++
++  bool Load(int oat_fd ATTRIBUTE_UNUSED,
++            bool writable ATTRIBUTE_UNUSED,
++            bool executable ATTRIBUTE_UNUSED,
++            bool low_4gb ATTRIBUTE_UNUSED,
++            /*inout*/MemMap* reservation ATTRIBUTE_UNUSED,
++            /*out*/std::string* error_msg) override {
++    *error_msg = "dyld opens files by name";
++    return false;
++  }
++
++  void PreSetup(const std::string& elf_filename ATTRIBUTE_UNUSED) override {}
++
++ private:
++  static std::mutex& OpenLock() {
++    static std::mutex* lock = new std::mutex();
++    return *lock;
++  }
++
++  static std::set<void*>& OpenImages() {
++    static std::set<void*>* images = new std::set<void*>();
++    return *images;
++  }
++
++  void* handle_ = nullptr;
++  const uint8_t* elf_ = nullptr;
++  const Elf64_Sym* symbols_ = nullptr;
++  const char* strings_ = nullptr;
++  uint32_t num_symbols_ = 0u;
++
++  DISALLOW_COPY_AND_ASSIGN(AndropkgDyldOatFile);
++};
++#endif  // ANDROPKG
++
+ //////////////////////////
+ // General OatFile code //
+ //////////////////////////
+@@ -1917,7 +2091,34 @@ OatFile* OatFile::Open(int zip_fd,
      *error_msg = StringPrintf("File %s does not exist.", vdex_filename.c_str());
      return nullptr;
    }
@@ -2085,13 +3127,29 @@ index 558441a..69cdc31 100644
 +  }
 +#endif
  
++#if defined(ANDROPKG) && defined(__APPLE__)
++  if (AndropkgDyldOatFile::IsWrapped(oat_filename)) {
++    return OatFileBase::OpenOatFile<AndropkgDyldOatFile>(zip_fd,
++                                                         vdex_filename,
++                                                         oat_filename,
++                                                         oat_location,
++                                                         /*writable=*/false,
++                                                         executable,
++                                                         low_4gb,
++                                                         dex_filenames,
++                                                         dex_fds,
++                                                         reservation,
++                                                         error_msg);
++  }
++#endif
++
 +#if defined(__APPLE__)
 +  OatFile* with_dlopen = nullptr;
 +#else
    // Try dlopen first, as it is required for native debuggability. This will fail fast if dlopen is
    // disabled.
    OatFile* with_dlopen = OatFileBase::OpenOatFile<DlOpenOatFile>(zip_fd,
-@@ -1931,6 +1942,7 @@ OatFile* OatFile::Open(int zip_fd,
+@@ -1931,6 +2132,7 @@ OatFile* OatFile::Open(int zip_fd,
                                                                   dex_fds,
                                                                   reservation,
                                                                   error_msg);
@@ -2118,7 +3176,7 @@ index c735afa..88e0002 100644
      return odex_;
    }
 diff --git a/runtime/oat_file_manager.cc b/runtime/oat_file_manager.cc
-index 63e005d..1e29b8e 100644
+index 63e005d..72014be 100644
 --- a/runtime/oat_file_manager.cc
 +++ b/runtime/oat_file_manager.cc
 @@ -34,7 +34,12 @@
@@ -2134,7 +3192,15 @@ index 63e005d..1e29b8e 100644
  #include "dex/art_dex_file_loader.h"
  #include "dex/dex_file-inl.h"
  #include "dex/dex_file_loader.h"
-@@ -174,6 +179,289 @@ bool OatFileManager::ShouldLoadAppImage(const OatFile* source_oat_file) const {
+@@ -48,6 +53,7 @@
+ #include "mirror/class_loader.h"
+ #include "mirror/object-inl.h"
+ #include "oat_file.h"
++#include "oat.h"
+ #include "oat_file_assistant.h"
+ #include "obj_ptr-inl.h"
+ #include "runtime_image.h"
+@@ -174,6 +180,343 @@ bool OatFileManager::ShouldLoadAppImage(const OatFile* source_oat_file) const {
    return kEnableAppImage && (!runtime->IsJavaDebuggableAtInit() || source_oat_file->IsDebuggable());
  }
  
@@ -2308,16 +3374,70 @@ index 63e005d..1e29b8e 100644
 +}
 +}  // namespace
 +
++// A boot class path jar that was compiled ahead of time (scripts/aot-compile.sh, on the Mac): its
++// dex files get the machine code in oat/<isa>/<jar>.odex. There is no boot image, so the code finds
++// everything through its .bss, as an app's does. It has parts of other jars inlined: all of the
++// boot class path must be what it was compiled with.
++static bool AndropkgAttachBootOatFile(const std::string& jar,
++                                      const std::vector<const DexFile*>& dex_files,
++                                      const std::string& bcp_checksums) {
++  static const bool disabled = getenv("ANDROPKG_NO_AOT") != nullptr;
++  std::string odex_path, error_msg;
++  if (disabled ||
++      !OatFileAssistant::DexLocationToOdexFilename(jar, kRuntimeISA, &odex_path, &error_msg) ||
++      !OS::FileExists(odex_path.c_str())) {
++    return false;
++  }
++  std::unique_ptr<OatFile> oat(OatFile::Open(/*zip_fd=*/ -1,
++                                             odex_path,
++                                             odex_path,
++                                             /*executable=*/ true,
++                                             /*low_4gb=*/ false,
++                                             ArrayRef<const std::string>(&jar, 1u),
++                                             /*dex_fds=*/ {},
++                                             /*reservation=*/ nullptr,
++                                             &error_msg));
++  if (oat == nullptr) {
++    LOG(WARNING) << "andropkg: could not open " << odex_path << ": " << error_msg;
++    return false;
++  }
++  const char* checksums = oat->GetOatHeader().GetStoreValueByKey(OatHeader::kBootClassPathChecksumsKey);
++  const std::vector<const OatDexFile*>& oat_dex_files = oat->GetOatDexFiles();
++  bool matches = checksums != nullptr &&
++                 bcp_checksums == checksums &&
++                 oat->GetOatHeader().IsConcurrentCopying() == gUseReadBarrier &&
++                 oat_dex_files.size() == dex_files.size();
++  for (size_t i = 0; matches && i < dex_files.size(); i++) {
++    matches = oat_dex_files[i]->GetDexFileLocationChecksum() == dex_files[i]->GetLocationChecksum();
++  }
++  if (!matches) {
++    LOG(WARNING) << "andropkg: " << odex_path << " was compiled for another boot class path";
++    return false;
++  }
++  for (size_t i = 0; i < dex_files.size(); i++) {
++    dex_files[i]->SetOatDexFile(oat_dex_files[i]);
++  }
++  VLOG(oat) << "andropkg: " << jar << " is compiled";
++  Runtime::Current()->GetOatFileManager().RegisterOatFile(std::move(oat));
++  std::lock_guard<std::mutex> g(gAndropkgBootVdexLock);
++  gAndropkgBootVdexAttached.insert(jar);
++  return true;
++}
++
 +// Called while the runtime starts, before any class is loaded: each boot class path jar with a
 +// verification cache (written by an earlier launch, dex checksums matching) is backed by it.
 +void AndropkgAttachBootVerificationCache(const std::vector<std::unique_ptr<const DexFile>>& bcp) {
-+  if (AndropkgVdexMode() == 0) return;
++  // (dex2oat verifies and compiles for itself.)
++  if (AndropkgVdexMode() == 0 || Runtime::Current()->IsAotCompiler()) return;
 +  std::vector<const DexFile*> dex_ptrs;
 +  for (const auto& d : bcp) dex_ptrs.push_back(d.get());
++  const std::string bcp_checksums = gc::space::ImageSpace::GetBootClassPathChecksums(
++      /*image_spaces=*/ {}, ArrayRef<const DexFile* const>(dex_ptrs));
 +  size_t attached = 0;
 +  for (const auto& [jar, dex_files] : AndropkgBootJars(dex_ptrs)) {
 +    std::string vdex_path, error_msg;
 +    if (AndropkgPreverify("boot")) continue;  // (rewriting them)
++    if (AndropkgAttachBootOatFile(jar, dex_files, bcp_checksums)) continue;
 +    // The bundled vdex (complete, from the build) or this device's (classes launches used).
 +    if (!AndropkgBundledVdexPath(jar, &vdex_path) || !OS::FileExists(vdex_path.c_str())) {
 +      if (!AndropkgVdexPath(jar, &vdex_path) || !OS::FileExists(vdex_path.c_str())) continue;
@@ -2424,7 +3544,7 @@ index 63e005d..1e29b8e 100644
  std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
      const char* dex_location,
      jobject class_loader,
-@@ -199,7 +487,15 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
+@@ -199,7 +542,15 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
    if (class_loader == nullptr) {
      LOG(WARNING) << "Opening an oat file without a class loader. "
                   << "Are you using the deprecated DexFile APIs?";
@@ -2441,7 +3561,7 @@ index 63e005d..1e29b8e 100644
      auto oat_file_assistant = std::make_unique<OatFileAssistant>(dex_location,
                                                                   kRuntimeISA,
                                                                   context.get(),
-@@ -461,6 +757,36 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
+@@ -461,6 +812,36 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
        error_msgs->push_back("Failed to open dex files from " + std::string(dex_location)
                              + " because: " + error_msg);
      }
@@ -2494,6 +3614,21 @@ index 7e52a50..d82845f 100644
  
  // It turns out that most of the performance overhead comes from copying. Don't validate for now.
  // This defers finding stale ObjPtr objects until they are used.
+diff --git a/runtime/quick_exception_handler.cc b/runtime/quick_exception_handler.cc
+index fd57b4a..447a9b4 100644
+--- a/runtime/quick_exception_handler.cc
++++ b/runtime/quick_exception_handler.cc
+@@ -628,7 +628,9 @@ class DeoptimizeStackVisitor final : public StackVisitor {
+         }
+       }
+       if (is_reference) {
+-        new_frame->SetVRegReference(vreg, reinterpret_cast<mirror::Object*>(value));
++        // andropkg: `value` is the low half of a pointer, or a stack slot: a compressed reference.
++        new_frame->SetVRegReference(
++            vreg, mirror::PtrCompression</*kPoisonReferences=*/ false, mirror::Object>::Decompress(value));
+       } else {
+         new_frame->SetVReg(vreg, value);
+       }
 diff --git a/runtime/reflection.cc b/runtime/reflection.cc
 index bfe9c8f..cfa940e 100644
 --- a/runtime/reflection.cc
