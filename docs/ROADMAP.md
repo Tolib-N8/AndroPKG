@@ -242,7 +242,9 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
     calls run 3 to 18 times faster than in the interpreter.
   - ✅ The Java library (a jar of the boot class path is compiled on its own, with no boot image):
     30 MB of code; a hash map test runs 23 times faster.
-  - ⏳ The Android framework.
+  - ✅ The Android framework and andropkg's services (`scripts/aot-boot.sh`): all 35 jars, 146 MB of
+    code. All app tests pass on the Mac with everything compiled; a small app's launch takes half
+    the processor time.
   - ⏳ On the iPhone: packaging, measurements, apps compiled where they are installed.
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
 - ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays

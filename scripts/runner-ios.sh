@@ -30,6 +30,13 @@ if [ -z "${ANDROPKG_NO_PREVERIFY:-}" ]; then
     done
   fi
 fi
+# ANDROPKG_AOT=1: the framework, the services and the app as machine code (about 150 MB more).
+if [ -n "${ANDROPKG_AOT:-}" ]; then
+  fw="$root/build/aot/ios-root/system/framework/oat/arm64/framework.odex"
+  if [ ! -f "$fw" ] || [ "$root/build/runtime-macos/dex2oat" -nt "$fw" ]; then
+    "$root/scripts/aot-boot.sh" --platform ios -o "$root/build/aot/ios-root" >/dev/null
+  fi
+fi
 # Only the app being run goes to the iPhone (its storage is limited); ANDROPKG_STAGE_ALL=1
 # bundles every APK in build/apps and build/apps-ext.
 if [ -z "${ANDROPKG_STAGE_ALL:-}" ]; then
@@ -54,7 +61,7 @@ if [ "${1:-}" = --apk ]; then
   [ -n "${ANDROPKG_INTERACTIVE:-}" ] || envs="$envs, \"ANDROPKG_AUTOFINISH\": \"1\""
   # Test hooks (ANDROPKG_TEST_TAP=x,y in window pixels, _TYPE, _SWIPE, _BACK, _BACKGROUND)
   # are passed through to the app.
-  for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_GPU|NO_RENDER_THREAD|SOFTWARE_VIEWS|REDRAW_ALL|GL_READBACK|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
+  for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_AOT|NO_GPU|NO_RENDER_THREAD|SOFTWARE_VIEWS|REDRAW_ALL|GL_READBACK|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
     envs="$envs, \"$v\": \"$(printenv "$v")\""
   done
 else

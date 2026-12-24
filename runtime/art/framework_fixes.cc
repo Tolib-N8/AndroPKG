@@ -10,7 +10,9 @@
 #include "dex/code_item_accessors-inl.h"
 #include "dex/dex_file-inl.h"
 #include "dex/dex_instruction-inl.h"
+#include "instrumentation.h"
 #include "jni/jni_internal.h"
+#include "runtime.h"
 #include "scoped_thread_state_change-inl.h"
 
 namespace art {
@@ -55,6 +57,8 @@ static bool FixGenericPointerDispatch(JNIEnv* env) {
   }
   second[1] = static_cast<uint16_t>(dex.GetIndexForMethodId(*y));
   mprotect(reinterpret_cast<void*>(page), length, PROT_READ);
+  // Machine code made ahead of time comes from the jar as it is: this method is interpreted.
+  Runtime::Current()->GetInstrumentation()->InitializeMethodsCode(method, /*aot_code=*/ nullptr);
   return true;
 }
 

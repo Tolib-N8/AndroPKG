@@ -30,7 +30,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
 }
 run hello "^done" -cp build/tests/hello/classes.dex Hello
 # The same program interpreted and compiled ahead of time (tests/aot): the output must be the same.
-run aot-interpreted "^aot ok" -cp build/tests/aot/classes.dex AotTest
+(export ANDROPKG_NO_AOT=1; run aot-interpreted "^aot ok" -cp build/tests/aot/classes.dex AotTest)
 mkdir -p build/tests/aot-compiled
 cp build/tests/aot/classes.dex build/tests/aot-compiled/classes.dex
 ANDROPKG_BCP=full scripts/aot-compile.sh -o build/tests/aot-compiled/oat/arm64 "$root/build/tests/aot-compiled/classes.dex"
