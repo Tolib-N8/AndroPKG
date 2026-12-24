@@ -79,6 +79,12 @@ public class MainActivity extends Activity {
             out.write("файл ok".getBytes(StandardCharsets.UTF_8));
         }
         log("file " + f.length() + " bytes, cache dir exists=" + getCacheDir().isDirectory());
+        // What paths resolve to is what Android calls them, not iOS.
+        java.io.File shared = new java.io.File("/sdcard/Download/../Download");
+        log("paths " + f.getCanonicalPath().equals(f.getPath()) + " " + f.toPath().toRealPath().toString().equals(f.getPath()) + " "
+                + shared.getCanonicalPath() + " " + android.system.Os.class.getMethod("realpath", String.class).invoke(null, "/sdcard") + " "
+                + new java.io.File("/system/framework").getCanonicalPath() + " " + new java.io.File(getFilesDir(), "none/x").getCanonicalFile()
+                        .equals(new java.io.File(getFilesDir(), "none/x")));
     }
 
     /** AndroidKeyStore: an AES key that survives restarts (apps encrypt credentials with it). */

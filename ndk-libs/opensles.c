@@ -1,15 +1,17 @@
 // andropkg NDK layer — OpenSL ES (libOpenSLES): engine, output mix, PCM audio players fed by
-// a (Android simple) buffer queue, on Core Audio's AudioQueue.
+// a (Android simple) buffer queue, on Core Audio's AudioQueue; recorders into such a queue, on the
+// runtime's microphone (runtime/media/audio_input.mm).
 //
 // Objects and interfaces are OpenSL's: a handle points at a vtable pointer inside our object.
 // The app's buffers are copied into the queue's own as they are consumed; the buffer queue
 // callback (the app enqueuing its next buffer) runs on the AudioQueue thread, as on Android it
-// runs on AudioTrack's. URI/FD players, recorders, MIDI, 3D and effects are not supported
+// runs on AudioTrack's. URI/FD players, MIDI, 3D and effects are not supported
 // (SL_RESULT_FEATURE_UNSUPPORTED).
 //
 // ABI note: Android (AAPCS64) callers don't extend 8/16-bit arguments; Darwin callees assume it.
 // Parameters narrower than 32 bits (SLmillibel, SLpermille) are taken as 32-bit and truncated.
 #include <AudioToolbox/AudioToolbox.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -74,15 +76,18 @@ static bool iid_is(SLInterfaceID id, int idx) {
 typedef struct Object Object;
 typedef void (*SlotCallback)(void *caller, void *context);
 
-typedef struct {  // a PCM buffer queue player
-    AudioQueueRef queue;
+typedef struct {  // a PCM buffer queue player or recorder
+    AudioQueueRef queue;       // (player)
+    void *_Atomic mic;         // (recorder) while it records
+    uint32_t channels, bits;
+    bool isFloat;
     AudioQueueBufferRef bufs[3];
     uint32_t bufBytes, frameBytes, maxBuffers;
     pthread_mutex_t lock;
-    struct { const void *data; uint32_t size; } fifo[64];
+    struct { void *data; uint32_t size; } fifo[64];
     uint32_t head, count, offset;  // the app's buffers; bytes of fifo[head] consumed
     uint32_t played;               // buffers consumed so far (the queue state's index)
-    _Atomic uint32_t playState;
+    _Atomic uint32_t playState;    // or the record state: the same values
     SlotCallback bqCallback;
     void *bqContext;
     void (*playCallback)(void *caller, void *context, uint32_t event);
@@ -94,11 +99,11 @@ typedef struct {  // a PCM buffer queue player
     uint32_t rate;
 } Player;
 
-enum { KIND_ENGINE, KIND_OUTPUTMIX, KIND_PLAYER };
+enum { KIND_ENGINE, KIND_OUTPUTMIX, KIND_PLAYER, KIND_RECORDER };
 
 struct Object {
     const void *objectItf;  // each interface handle is the address of its vtable pointer
-    const void *engineItf, *playItf, *bqItf, *volumeItf, *outputMixItf, *effectSendItf, *configItf;
+    const void *engineItf, *playItf, *recordItf, *bqItf, *volumeItf, *outputMixItf, *effectSendItf, *configItf;
     int kind;
     uint32_t state;
     Player player;
@@ -156,6 +161,11 @@ static void *interface_of(Object *o, SLInterfaceID iid) {
         if (iid_is(iid, IDX_BUFFERQUEUE) || iid_is(iid, IDX_ANDROIDSIMPLEBUFFERQUEUE)) return &o->bqItf;
         if (iid_is(iid, IDX_VOLUME)) return &o->volumeItf;
         if (iid_is(iid, IDX_EFFECTSEND)) return &o->effectSendItf;
+        if (iid_is(iid, IDX_ANDROIDCONFIGURATION)) return &o->configItf;
+        break;
+    case KIND_RECORDER:
+        if (iid_is(iid, IDX_RECORD)) return &o->recordItf;
+        if (iid_is(iid, IDX_BUFFERQUEUE) || iid_is(iid, IDX_ANDROIDSIMPLEBUFFERQUEUE)) return &o->bqItf;
         if (iid_is(iid, IDX_ANDROIDCONFIGURATION)) return &o->configItf;
         break;
     }
@@ -284,6 +294,96 @@ static const struct { void *f[12]; } kPlayVt = {{play_SetPlayState, play_GetPlay
                                                  play_GetCallbackEventsMask, play_SetMs, play_Clear, play_GetMs,
                                                  play_SetMs, play_GetMs}};
 
+// ---- the recorder and SLRecordItf ----------------------------------------------------------
+typedef void (*MicFn)(void *ctx, const float *pcm, int frames, int64_t time_ns);
+
+static void recorder_input(void *ctx, const float *pcm, int frames, int64_t t) {
+    Object *o = ctx;
+    Player *p = &o->player;
+    uint32_t samples = (uint32_t)frames * p->channels, bps = p->bits / 8;
+    SlotCallback cbs[64];
+    int ncb = 0;
+    pthread_mutex_lock(&p->lock);
+    // (Without a buffer to fill, the sound is lost.)
+    for (uint32_t i = 0; i < samples && p->count > 0; i++) {
+        float v = pcm[i] < -1.f ? -1.f : pcm[i] > 1.f ? 1.f : pcm[i];
+        uint8_t *to = (uint8_t *)p->fifo[p->head].data + p->offset;
+        if (p->isFloat) {
+            memcpy(to, &v, 4);
+        } else if (p->bits == 16) {
+            int16_t s = (int16_t)lrintf(v * 32767.f);
+            memcpy(to, &s, 2);
+        } else if (p->bits == 32) {
+            int32_t s = (int32_t)lrint((double)v * 2147483647.);
+            memcpy(to, &s, 4);
+        } else {
+            *to = (uint8_t)(lrintf(v * 127.f) + 128);
+        }
+        p->offset += bps;
+        if (p->offset + bps <= p->fifo[p->head].size) continue;
+        p->head = (p->head + 1) % 64;  // the app's buffer is full
+        p->count--;
+        p->offset = 0;
+        p->played++;
+        if (p->bqCallback && ncb < 64) cbs[ncb++] = p->bqCallback;
+    }
+    p->framesPlayed += (uint64_t)frames;
+    void *cbCtx = p->bqContext;
+    pthread_mutex_unlock(&p->lock);
+    for (int i = 0; i < ncb; i++) cbs[i](&o->bqItf, cbCtx);  // outside the lock: it enqueues, or stops
+}
+
+static void recorder_stop(Player *p) {  // (also from its own callback)
+    void (*close)(void *) = dlsym(RTLD_DEFAULT, "andropkg_mic_close");
+    void *mic = atomic_exchange(&p->mic, NULL);
+    if (mic && close) close(mic);
+}
+
+static SLresult rec_SetRecordState(const void *self, SLuint32 state) {
+    Object *o = FROM(recordItf, self);
+    Player *p = &o->player;
+    if (state < SL_PLAYSTATE_STOPPED || state > SL_PLAYSTATE_PLAYING) return SL_RESULT_PARAMETER_INVALID;
+    uint32_t old = atomic_exchange(&p->playState, state);
+    if (state == old) return SL_RESULT_SUCCESS;
+    if (state != SL_PLAYSTATE_PLAYING) {  // (3 is SL_RECORDSTATE_RECORDING)
+        recorder_stop(p);
+        if (state == SL_PLAYSTATE_STOPPED) {
+            pthread_mutex_lock(&p->lock);
+            p->framesPlayed = 0;
+            pthread_mutex_unlock(&p->lock);
+        }
+        return SL_RESULT_SUCCESS;
+    }
+    void *(*open)(int, int, int, MicFn, void *) = dlsym(RTLD_DEFAULT, "andropkg_mic_open");
+    void *mic = open ? open((int)p->rate, (int)p->channels, (int)p->rate / 100, recorder_input, o) : NULL;
+    if (!mic) {
+        atomic_store(&p->playState, old);
+        return SL_RESULT_RESOURCE_ERROR;
+    }
+    atomic_store(&p->mic, mic);
+    if (atomic_load(&p->playState) != SL_PLAYSTATE_PLAYING) recorder_stop(p);  // (its callback stopped it)
+    return SL_RESULT_SUCCESS;
+}
+static SLresult rec_GetRecordState(const void *self, SLuint32 *state) {
+    if (!state) return SL_RESULT_PARAMETER_INVALID;
+    *state = atomic_load(&FROM(recordItf, self)->player.playState);
+    return SL_RESULT_SUCCESS;
+}
+static SLresult rec_GetPosition(const void *self, SLuint32 *ms) {
+    Player *p = &FROM(recordItf, self)->player;
+    if (ms) *ms = (SLuint32)(p->framesPlayed * 1000 / p->rate);
+    return SL_RESULT_SUCCESS;
+}
+static SLresult rec_Set(const void *self, SLuint32 v) { return SL_RESULT_SUCCESS; }  // limits, markers: no effect
+static SLresult rec_Get(const void *self, SLuint32 *v) {
+    if (v) *v = 0;
+    return SL_RESULT_SUCCESS;
+}
+static SLresult rec_RegisterCallback(const void *self, void *cb, void *ctx) { return SL_RESULT_SUCCESS; }
+static const struct { void *f[12]; } kRecordVt = {{rec_SetRecordState, rec_GetRecordState, rec_Set /* DurationLimit */,
+                                                   rec_GetPosition, rec_RegisterCallback, rec_Set, rec_Get, rec_Set,
+                                                   rec_Set, rec_Get, rec_Set, rec_Get}};
+
 // ---- SLBufferQueueItf / SLAndroidSimpleBufferQueueItf --------------------------------------
 static SLresult bq_Enqueue(const void *self, const void *data, SLuint32 size) {
     Player *p = &FROM(bqItf, self)->player;
@@ -294,7 +394,7 @@ static SLresult bq_Enqueue(const void *self, const void *data, SLuint32 size) {
         return SL_RESULT_BUFFER_INSUFFICIENT;
     }
     uint32_t tail = (p->head + p->count) % 64;
-    p->fifo[tail].data = data;
+    p->fifo[tail].data = (void *)data;
     p->fifo[tail].size = size;
     p->count++;
     pthread_mutex_unlock(&p->lock);
@@ -406,6 +506,13 @@ static const struct { void *f[4]; } kConfigVt = {{ok_any, config_Get, config_Acq
 static SLresult obj_Realize(const void *self, SLboolean async) {
     Object *o = FROM(objectItf, self);
     if (o->state == SL_OBJECT_STATE_REALIZED) return SL_RESULT_PRECONDITIONS_VIOLATED;
+    if (o->kind == KIND_RECORDER) {
+        int (*allowed)(void) = dlsym(RTLD_DEFAULT, "andropkg_mic_allowed");
+        if (!allowed || !allowed()) {
+            ndk_log(NDK_LOG_WARN, "OpenSL ES: the app does not have the RECORD_AUDIO permission");
+            return SL_RESULT_CONTENT_UNSUPPORTED;
+        }
+    }
     o->state = SL_OBJECT_STATE_REALIZED;
     return SL_RESULT_SUCCESS;
 }
@@ -416,6 +523,11 @@ static void obj_Destroy(const void *self) {
         o->state = SL_OBJECT_STATE_UNREALIZED;
         AudioQueueStop(o->player.queue, true);
         AudioQueueDispose(o->player.queue, true);
+        pthread_mutex_destroy(&o->player.lock);
+    }
+    if (o->kind == KIND_RECORDER) {
+        o->state = SL_OBJECT_STATE_UNREALIZED;
+        recorder_stop(&o->player);
         pthread_mutex_destroy(&o->player.lock);
     }
     free(o);
@@ -480,6 +592,7 @@ static SLresult engine_CreateAudioPlayer(const void *self, const void **out, con
     atomic_store(&p->playState, SL_PLAYSTATE_STOPPED);
     p->maxBuffers = loc->numBuffers > 0 && loc->numBuffers <= 64 ? loc->numBuffers : 64;
     p->frameBytes = channels * bits / 8;
+    p->channels = channels;
     p->rate = rate;
     p->bufBytes = 1024 * p->frameBytes;
     AudioStreamBasicDescription f = {0};
@@ -503,6 +616,44 @@ static SLresult engine_CreateAudioPlayer(const void *self, const void **out, con
     return SL_RESULT_SUCCESS;
 }
 
+static SLresult engine_CreateAudioRecorder(const void *self, const void **out, const DataSource *src,
+                                           const DataSource *sink, SLuint32 n, const SLInterfaceID *ids,
+                                           const SLboolean *req) {
+    if (!out || !sink || !sink->pLocator || !sink->pFormat) return SL_RESULT_PARAMETER_INVALID;
+    const LocatorBQ *loc = sink->pLocator;
+    const FormatPCM *fmt = sink->pFormat;
+    if ((loc->locatorType != SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE && loc->locatorType != SL_DATALOCATOR_BUFFERQUEUE) ||
+        (fmt->formatType != SL_DATAFORMAT_PCM && fmt->formatType != SL_ANDROID_DATAFORMAT_PCM_EX))
+        return SL_RESULT_CONTENT_UNSUPPORTED;
+    bool isFloat = fmt->formatType == SL_ANDROID_DATAFORMAT_PCM_EX && fmt->representation == SL_ANDROID_PCM_REPRESENTATION_FLOAT;
+    uint32_t bits = fmt->bitsPerSample, channels = fmt->numChannels, rate = fmt->samplesPerSec / 1000;  // milliHz
+    if (channels < 1 || channels > 8 || rate == 0 || (bits != 8 && bits != 16 && bits != 32) || (isFloat && bits != 32))
+        return SL_RESULT_CONTENT_UNSUPPORTED;
+    Object *o = new_object(KIND_RECORDER);
+    if (!o) return SL_RESULT_MEMORY_FAILURE;
+    o->recordItf = &kRecordVt;
+    o->bqItf = &kBqVt;
+    o->configItf = &kConfigVt;
+    SLresult r = check_required(o, n, ids, req);
+    if (r != SL_RESULT_SUCCESS) {
+        free(o);
+        return r;
+    }
+    Player *p = &o->player;
+    pthread_mutex_init(&p->lock, NULL);
+    atomic_store(&p->playState, SL_PLAYSTATE_STOPPED);
+    p->maxBuffers = loc->numBuffers > 0 && loc->numBuffers <= 64 ? loc->numBuffers : 64;
+    p->channels = channels;
+    p->bits = bits;
+    p->isFloat = isFloat;
+    p->frameBytes = channels * bits / 8;
+    p->rate = rate;
+    ndk_log(NDK_LOG_INFO, "OpenSL ES: recorder %u Hz x%u, %u-bit%s, %u buffers", rate, channels, bits,
+            isFloat ? " float" : "", p->maxBuffers);
+    *out = &o->objectItf;
+    return SL_RESULT_SUCCESS;
+}
+
 static SLresult engine_QueryNumSupportedInterfaces(const void *self, SLuint32 objectId, SLuint32 *n) {
     if (n) *n = 0;
     return SL_RESULT_SUCCESS;
@@ -519,7 +670,7 @@ static const struct { void *f[15]; } kEngineVt = {{
     engine_unsupported,         // CreateLEDDevice
     engine_unsupported,         // CreateVibraDevice
     engine_CreateAudioPlayer,   //
-    engine_unsupported,         // CreateAudioRecorder
+    engine_CreateAudioRecorder,
     engine_unsupported,         // CreateMidiPlayer
     engine_unsupported,         // CreateListener
     engine_unsupported,         // Create3DGroup

@@ -10,6 +10,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <dispatch/dispatch.h>
+#include <locale.h>
+#include <xlocale.h>
+
 #include "ndk_internal.h"
 
 void ndk_va_from_list(ndk_va *v, ndk_aapcs_va_list *ap, uint64_t *gr_buf, double *fr_buf, int max) {
@@ -143,4 +147,15 @@ int ndk_printf_args(const char *fmt, ndk_va *v, uint64_t *slots, int max_slots, 
 #undef PUT
 #undef SLOT
     return n;
+}
+
+struct _xlocale *ndk_utf8_locale(void) {
+    static struct _xlocale *l;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        l = newlocale(LC_CTYPE_MASK, "UTF-8", NULL);
+        if (!l) l = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", NULL);
+        if (!l) ndk_log(NDK_LOG_WARN, "no UTF-8 locale");
+    });
+    return l;  // (NULL: the C locale)
 }

@@ -10,8 +10,9 @@ SDK=${ANDROID_PLATFORM_JAR:-$HOME/Library/Android/sdk/platforms/android-37.0/and
 d8() { JAVA_HOME=$J "$BT/d8" --min-api 34 --lib "$SDK" "$@"; }
 javac() { "$J/bin/javac" --release 8 -nowarn -Xlint:-options "$@"; }
 
-out="$root/build/services"; rm -rf "$out"; mkdir -p "$out/classes"
-javac -cp "$SDK" -d "$out/classes" $(find "$root/services/src" -name '*.java')
+out="$root/build/services"; rm -rf "$out"; mkdir -p "$out/classes" "$out/stubs"
+javac -cp "$SDK" -d "$out/stubs" $(find "$root/services/stubs" -name '*.java')  # (not in the dex)
+javac -cp "$out/stubs:$SDK" -d "$out/classes" $(find "$root/services/src" -name '*.java')
 d8 --output "$out" $(find "$out/classes" -name '*.class')
 mv "$out/classes.dex" "$out/services.dex"
 
@@ -23,6 +24,12 @@ for app in "$root"/tests/apps/*/; do
   name=$(basename "$app"); w="$root/build/apps/$name"; rm -rf "$w"; mkdir -p "$w/classes" "$w/res"
   "$BT/aapt2" compile --dir "$app/res" -o "$w/res.zip"
   assets=""; [ -d "$app/assets" ] && assets="-A $app/assets -0 bin"  # .bin stored: openFd-able
+  if [ -f "$app/inner/AndroidManifest.xml" ]; then  # an APK in the APK (no code): assets/inner.apk
+    mkdir -p "$w/assets"
+    "$BT/aapt2" link -I "$SDK" --manifest "$app/inner/AndroidManifest.xml" -o "$w/assets/inner.apk" \
+      --min-sdk-version 24 --target-sdk-version 34
+    assets="-A $w/assets"
+  fi
   "$BT/aapt2" link -I "$SDK" --manifest "$app/AndroidManifest.xml" -o "$w/base.apk" "$w/res.zip" \
     --java "$w/gen" --min-sdk-version 24 --target-sdk-version 34 $assets
   cp "$w/base.apk" "$root/build/apps/$name.apk"
@@ -39,11 +46,13 @@ for app in "$root"/tests/apps/*/; do
       lname=$(basename "$lib")
       cxx=$(ls "$lib"*.cpp 2>/dev/null | head -1)
       cc="$NDK_BIN/aarch64-linux-android24-clang"; [ -n "$cxx" ] && cc="$NDK_BIN/aarch64-linux-android24-clang++"
+      [ -f "$lib/API34" ] && cc=$(echo "$cc" | sed 's/android24/android34/')  # API34 marker: newer functions of the NDK
       kind="-shared -Wl,-soname,lib$lname.so"
       [ -f "$lib/EXECUTABLE" ] && kind="-pie"  # an executable the app runs (shipped as lib<x>.so)
       extra=""  # GLUE marker: an android_native_app_glue NativeActivity; GLES marker: EGL/GLES 2+
       [ -f "$lib/GLUE" ] && extra="-I$NDK/sources/android/native_app_glue $NDK/sources/android/native_app_glue/android_native_app_glue.c -u ANativeActivity_onCreate"
       [ -f "$lib/GLES" ] && extra="$extra -lEGL -lGLESv2"
+      [ -f "$lib/MEDIA" ] && extra="$extra -lmediandk -lcamera2ndk"  # MEDIA marker: codecs and cameras
       page=16384; [ -f "$lib/PAGE4K" ] && page=4096  # PAGE4K marker: linked for 4 KB pages (old NDKs)
       "$cc" $kind -fPIC -O2 -fstack-protector-strong -Wl,-z,max-page-size=$page \
         -o "$w/lib/arm64-v8a/lib$lname.so" $(ls "$lib"*.c "$lib"*.cpp 2>/dev/null) $extra -llog -landroid -ljnigraphics -lOpenSLES

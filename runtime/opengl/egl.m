@@ -2,19 +2,23 @@
 // (libandropkg_ndk resolves libEGL/libGLES* imports here: andropkg_gl_symbol) and for the
 // framework's GL JNI (gl_redirect.h).
 //
-// iOS: Apple's OpenGL ES (EAGL contexts; ES 1.1, 2.0 and 3.0). The gl* entry points are Apple's
+// iOS: Apple's OpenGL ES (EAGL contexts; ES 1.1 and 3.0). The gl* entry points are Apple's
 // own: GLES is a plain C API without variadics, so Android code calls them directly (resolved
-// by name, ndk_gl_proc) except where the calling conventions differ (below).
+// by name, ndk_gl_proc) except where the calling conventions differ (below). Who asks for ES 2.0
+// gets ES 3.0, as from Android's drivers, with the extensions those have (external.mm).
 // macOS (development loop): OpenGL 2.1 (legacy CGL profile) stands in for GLES 2.0 — GLSL ES
 // 1.00 shaders are rewritten to GLSL 1.20, the few ES-only entry points are emulated.
 // Both: external textures (GL_TEXTURE_EXTERNAL_OES) are emulated with 2D ones (external.mm).
 //
 // A window surface is an offscreen framebuffer (color + depth/stencil renderbuffers): the app's
-// framebuffer 0 is mapped onto it (glBindFramebuffer), and eglSwapBuffers reads it back into the
-// ANativeWindow (window_jni.cc), which posts the frame like any other window content.
+// framebuffer 0 is mapped onto it (glBindFramebuffer). eglSwapBuffers copies it on the GPU into an
+// IOSurface, which the window system draws from (iOS), or reads it back into the ANativeWindow
+// (window_jni.cc), which posts the frame like any other window content.
 #include <TargetConditionals.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +30,10 @@
 
 #if TARGET_OS_IPHONE
 #define GLES_SILENCE_DEPRECATION 1
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
 #import <OpenGLES/EAGL.h>
+#import <OpenGLES/EAGLIOSurface.h>
 #include <OpenGLES/ES2/glext.h>
 #include <OpenGLES/ES3/gl.h>
 #define GL_FRAMEWORK "/System/Library/Frameworks/OpenGLES.framework/OpenGLES"
@@ -40,6 +47,7 @@
 
 #include <android/log.h>
 
+#include "../graphics/hardware_buffer.h"
 #include "external.h"
 
 #define NDK_EXPORT __attribute__((visibility("default")))
@@ -67,6 +75,8 @@ static struct {
     int32_t (*lock)(void *, NdkWindowBuffer *, void *), (*unlockAndPost)(void *);
     int32_t (*setGeometry)(void *, int32_t, int32_t, int32_t);
     void (*setTimestamp)(void *, int64_t);
+    bool (*isConsumer)(void *), (*keepsAlpha)(void *), (*takesFrames)(void *);
+    void (*postFrame)(void *, void *);
 } W;
 static void *g_gl;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
@@ -77,6 +87,10 @@ static void init_once(void) {
     W.unlockAndPost = dlsym(RTLD_DEFAULT, "ANativeWindow_unlockAndPost");
     W.setGeometry = dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersGeometry");
     W.setTimestamp = dlsym(RTLD_DEFAULT, "andropkg_window_set_timestamp");
+    W.isConsumer = dlsym(RTLD_DEFAULT, "andropkg_window_is_consumer");
+    W.keepsAlpha = dlsym(RTLD_DEFAULT, "andropkg_window_keeps_alpha");
+    W.takesFrames = dlsym(RTLD_DEFAULT, "andropkg_window_takes_gl_frames");
+    W.postFrame = dlsym(RTLD_DEFAULT, "andropkg_window_post_gl_frame");
     g_gl = dlopen(GL_FRAMEWORK, RTLD_NOW | RTLD_GLOBAL);
     if (!g_gl) ndk_log(NDK_LOG_ERROR, "GLES: %s", dlerror());
 }
@@ -125,7 +139,8 @@ static const Config kConfigs[] = {
 
 typedef struct Context {
     const Config *cfg;
-    int version;
+    int version;  // asked for
+    int gl;       // got
 #if TARGET_OS_IPHONE
     EAGLContext *eagl;
 #else
@@ -133,15 +148,35 @@ typedef struct Context {
 #endif
     bool viewport_set;
     External *external;
+    struct Waiter *waiter;  // (fences)
 } Context;
+static void waiter_unref(struct Waiter *w);
+
+#if TARGET_OS_IPHONE
+// The frames of a window surface: pixel buffers from a pool, each with a texture on its memory.
+typedef struct {
+    IOSurfaceRef memory;
+    GLuint texture, fbo;
+} Slot;
+enum { SLOTS = 8, AHEAD = 2 };
+#endif
 
 typedef struct Surface {
     const Config *cfg;
+#if TARGET_OS_IPHONE
+    CVPixelBufferPoolRef pool;
+    Slot slots[SLOTS];
+    int next_slot;
+    GLsync ahead[AHEAD];  // the last frames given to the GPU: it is never further behind than this
+    unsigned frame;
+    bool no_frames;  // they can't be shared: read back
+#endif
     void *window;  // ANativeWindow*, or NULL for a pbuffer
     int w, h;
     Context *fbo_ctx;  // the context the framebuffer objects belong to (FBOs aren't shared)
     GLuint fbo, color, depth;
     int interval;
+    bool consumer;  // an ImageReader's or an encoder's: no display to wait for
     uint64_t next_frame_ns;
     uint8_t *readback;
     size_t readback_size;
@@ -162,6 +197,12 @@ static bool dpy_ok(EGLDisplay d) {
 static const Config *cfg_of(EGLConfig c) {
     intptr_t i = (intptr_t)c;
     return i >= 1 && i <= NCONFIGS ? &kConfigs[i - 1] : NULL;
+}
+
+// A GL error for the app's glGetError. (GL has no function to set one: something that fails with it.)
+static void gl_error(GLenum error) {
+    if (error == GL_INVALID_OPERATION) glUniform1i(0x7ffffff0, 0);
+    else glEnable(0xffffffffu);
 }
 
 // ---- display, configs -----------------------------------------------------------------------------
@@ -188,7 +229,9 @@ NDK_EXPORT const char *bionic_eglQueryString(EGLDisplay d, EGLint name) {
     case EGL_CLIENT_APIS: return "OpenGL_ES";
     case EGL_EXTENSIONS:
         return "EGL_KHR_create_context EGL_KHR_get_all_proc_addresses EGL_KHR_surfaceless_context "
-               "EGL_ANDROID_presentation_time EGL_KHR_no_config_context";
+               "EGL_ANDROID_presentation_time EGL_KHR_no_config_context EGL_KHR_fence_sync EGL_KHR_wait_sync "
+               "EGL_KHR_swap_buffers_with_damage EGL_KHR_image EGL_KHR_image_base "
+               "EGL_ANDROID_image_native_buffer EGL_ANDROID_get_native_client_buffer";
     }
     t_error = EGL_BAD_PARAMETER;
     return NULL;
@@ -338,9 +381,15 @@ NDK_EXPORT EGLContext bionic_eglCreateContext(EGLDisplay d, EGLConfig config, EG
         t_error = EGL_BAD_MATCH;
         return EGL_NO_CONTEXT;
     }
-    EAGLRenderingAPI api = (EAGLRenderingAPI)version;
-    EAGLContext *e = sh ? [[EAGLContext alloc] initWithAPI:api sharegroup:sh->eagl.sharegroup]
-                        : [[EAGLContext alloc] initWithAPI:api];
+    static int plain = -1;  // ANDROPKG_GLES2=1: ES 2.0 as it is
+    if (plain < 0) plain = getenv("ANDROPKG_GLES2") != NULL;
+    EAGLContext *e = nil;
+    ctx->gl = version == 2 && !plain ? 3 : version;
+    for (;; ctx->gl--) {
+        EAGLRenderingAPI api = (EAGLRenderingAPI)ctx->gl;
+        e = sh ? [[EAGLContext alloc] initWithAPI:api sharegroup:sh->eagl.sharegroup] : [[EAGLContext alloc] initWithAPI:api];
+        if (e || ctx->gl == version) break;
+    }
     if (!e) {
         free(ctx);
         t_error = EGL_BAD_MATCH;
@@ -365,8 +414,9 @@ NDK_EXPORT EGLContext bionic_eglCreateContext(EGLDisplay d, EGLConfig config, EG
         return EGL_NO_CONTEXT;
     }
     CGLDestroyPixelFormat(pf);
+    ctx->gl = version;
 #endif
-    ctx->external = external_new(sh ? sh->external : NULL, version);
+    ctx->external = external_new(sh ? sh->external : NULL, ctx->gl);
     ndk_log(NDK_LOG_INFO, "EGL: context GLES %d (config %d)", version, c ? c->id : 0);
     return (EGLContext)ctx;
 }
@@ -382,6 +432,7 @@ NDK_EXPORT EGLBoolean bionic_eglDestroyContext(EGLDisplay d, EGLContext context)
     CGLDestroyContext(ctx->cgl);
 #endif
     external_free(ctx->external);
+    waiter_unref(ctx->waiter);
     free(ctx);
     return EGL_TRUE;
 }
@@ -419,6 +470,7 @@ NDK_EXPORT EGLSurface bionic_eglCreateWindowSurface(EGLDisplay d, EGLConfig conf
     // Frames go to the window as RGBA (the app's geometry kept; format per the config).
     W.setGeometry(win, W.getWidth(win), W.getHeight(win), c->a ? 1 : 2);
     Surface *s = new_surface(c, win, W.getWidth(win), W.getHeight(win));
+    s->consumer = W.isConsumer && W.isConsumer(win);
     ndk_log(NDK_LOG_INFO, "EGL: window surface %dx%d (config %d)", s->w, s->h, c->id);
     return (EGLSurface)s;
 }
@@ -439,7 +491,33 @@ NDK_EXPORT EGLSurface bionic_eglCreatePbufferSurface(EGLDisplay d, EGLConfig con
     return (EGLSurface)new_surface(c, NULL, w, h);
 }
 
+#if TARGET_OS_IPHONE
+static void free_frames(Surface *s) {
+    bool mine = t_ctx && t_ctx == s->fbo_ctx;
+    for (int i = 0; i < SLOTS; i++) {
+        Slot *f = &s->slots[i];
+        if (!f->memory) continue;
+        if (mine) {
+            glDeleteFramebuffers(1, &f->fbo);
+            glDeleteTextures(1, &f->texture);
+        }
+        CFRelease(f->memory);
+        *f = (Slot){0};
+    }
+    for (int i = 0; i < AHEAD; i++) {
+        if (s->ahead[i] && mine) glDeleteSync(s->ahead[i]);
+        s->ahead[i] = NULL;
+    }
+    if (s->pool) CVPixelBufferPoolRelease(s->pool);
+    s->pool = NULL;
+    s->no_frames = false;
+}
+#endif
+
 static void free_fbo(Surface *s) {
+#if TARGET_OS_IPHONE
+    free_frames(s);
+#endif
     if (!s->fbo) return;
     if (t_ctx == s->fbo_ctx) {
         glDeleteFramebuffers(1, &s->fbo);
@@ -487,7 +565,13 @@ NDK_EXPORT EGLBoolean bionic_eglSurfaceAttrib(EGLDisplay d, EGLSurface s, EGLint
 }
 
 // The surface's framebuffer in the current context (created, or resized, on demand).
+#if TARGET_OS_IPHONE
+static void free_frames(Surface *s);
+#endif
 static void ensure_fbo(Surface *s) {
+#if TARGET_OS_IPHONE
+    free_frames(s);  // (another size, or another context)
+#endif
     if (s->fbo && s->fbo_ctx != t_ctx) {  // made current with another context: FBOs aren't shared
         s->fbo = s->color = s->depth = 0;
     }
@@ -563,7 +647,7 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-// Reads the surface back into its window (bottom-up rows; alpha forced opaque for the compositor).
+// Reads the surface back into its window (bottom-up rows).
 static void present(Surface *s) {
     size_t row = (size_t)s->w * 4, need = row * (size_t)s->h;
     if (s->readback_size < need) {
@@ -576,7 +660,7 @@ static void present(Surface *s) {
     glGetIntegerv(GL_PACK_ALIGNMENT, &prev_align);
 #if TARGET_OS_IPHONE
     GLint prev_pbo = 0, prev_row = 0, prev_skip_r = 0, prev_skip_p = 0;
-    if (t_ctx->version >= 3) {
+    if (t_ctx->gl >= 3) {
         glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prev_pbo);
         glGetIntegerv(GL_PACK_ROW_LENGTH, &prev_row);
         glGetIntegerv(GL_PACK_SKIP_ROWS, &prev_skip_r);
@@ -592,7 +676,7 @@ static void present(Surface *s) {
     glReadPixels(0, 0, s->w, s->h, GL_RGBA, GL_UNSIGNED_BYTE, s->readback);
     glPixelStorei(GL_PACK_ALIGNMENT, prev_align);
 #if TARGET_OS_IPHONE
-    if (t_ctx->version >= 3) {
+    if (t_ctx->gl >= 3) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prev_pbo);
         glPixelStorei(GL_PACK_ROW_LENGTH, prev_row);
         glPixelStorei(GL_PACK_SKIP_ROWS, prev_skip_r);
@@ -604,13 +688,118 @@ static void present(Surface *s) {
     NdkWindowBuffer buf;
     if (W.lock(s->window, &buf, NULL) != 0) return;
     int w = buf.width < s->w ? buf.width : s->w, h = buf.height < s->h ? buf.height : s->h;
+    uint32_t opaque = s->cfg->a && W.keepsAlpha && W.keepsAlpha(s->window) ? 0 : 0xFF000000u;
     for (int y = 0; y < h; y++) {
         const uint32_t *src = (const uint32_t *)(s->readback + (size_t)(s->h - 1 - y) * row);
         uint32_t *dst = (uint32_t *)buf.bits + (size_t)y * (size_t)buf.stride;
-        for (int x = 0; x < w; x++) dst[x] = src[x] | 0xFF000000u;
+        for (int x = 0; x < w; x++) dst[x] = src[x] | opaque;
     }
     W.unlockAndPost(s->window);
 }
+
+#if TARGET_OS_IPHONE
+// The slot of a pixel buffer: its texture, made when the pool hands it out for the first time.
+static Slot *slot_of(Surface *s, CVPixelBufferRef pb) {
+    IOSurfaceRef memory = CVPixelBufferGetIOSurface(pb);
+    for (int i = 0; i < SLOTS; i++) {
+        if (s->slots[i].memory == memory) return &s->slots[i];
+    }
+    Slot *f = &s->slots[s->next_slot++ % SLOTS];
+    if (f->memory) {
+        glDeleteFramebuffers(1, &f->fbo);
+        glDeleteTextures(1, &f->texture);
+        CFRelease(f->memory);
+        *f = (Slot){0};
+    }
+    GLint bound = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    glGenTextures(1, &f->texture);
+    glBindTexture(GL_TEXTURE_2D, f->texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    bool ok = [t_ctx->eagl texImageIOSurface:memory
+                                      target:GL_TEXTURE_2D
+                              internalFormat:GL_RGBA
+                                       width:(uint32_t)s->w
+                                      height:(uint32_t)s->h
+                                      format:GL_BGRA
+                                        type:GL_UNSIGNED_BYTE
+                                       plane:0];
+    glGenFramebuffers(1, &f->fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f->fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, f->texture, 0);
+    ok = ok && glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+    if (!ok) {
+        glDeleteFramebuffers(1, &f->fbo);
+        glDeleteTextures(1, &f->texture);
+        *f = (Slot){0};
+        return NULL;
+    }
+    f->memory = memory;
+    CFRetain(memory);
+    return f;
+}
+
+// The frame copied on the GPU, upright, into memory that Metal, Core Animation and the encoders
+// read. False: it has to be read back.
+static bool share(Surface *s) {
+    static int readback = -1;  // ANDROPKG_GL_READBACK=1: for comparison
+    if (readback < 0) readback = getenv("ANDROPKG_GL_READBACK") != NULL;
+    if (readback || s->no_frames || t_ctx->gl < 3 || !W.postFrame || !W.takesFrames(s->window)) return false;
+    @autoreleasepool {
+        if (!s->pool) {
+            NSDictionary *attrs = @{
+                (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+                (id)kCVPixelBufferWidthKey : @(s->w),
+                (id)kCVPixelBufferHeightKey : @(s->h),
+                (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+                (id)kCVPixelBufferMetalCompatibilityKey : @YES,
+                (id)kCVPixelBufferOpenGLESCompatibilityKey : @YES,
+            };
+            NSDictionary *pool = @{(id)kCVPixelBufferPoolMinimumBufferCountKey : @3};
+            CVPixelBufferPoolCreate(NULL, (CFDictionaryRef)pool, (CFDictionaryRef)attrs, &s->pool);
+        }
+        GLsync *behind = &s->ahead[s->frame++ % AHEAD];
+        if (*behind) {
+            glClientWaitSync(*behind, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+            glDeleteSync(*behind);
+            *behind = NULL;
+        }
+        CVPixelBufferRef pb = NULL;
+        if (s->pool) CVPixelBufferPoolCreatePixelBuffer(NULL, s->pool, &pb);
+        GLint draw = 0, read = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+        Slot *f = pb ? slot_of(s, pb) : NULL;
+        if (!f) {
+            ndk_log(NDK_LOG_WARN, "EGL: frames of %dx%d are read back", s->w, s->h);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+            if (pb) CVPixelBufferRelease(pb);
+            s->no_frames = true;
+            return false;
+        }
+        GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+        GLint source = GL_COLOR_ATTACHMENT0;
+        if (scissor) glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
+        glGetIntegerv(GL_READ_BUFFER, &source);
+        if (source != GL_COLOR_ATTACHMENT0) glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f->fbo);
+        glBlitFramebuffer(0, 0, s->w, s->h, 0, s->h, s->w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (source != GL_COLOR_ATTACHMENT0) glReadBuffer((GLenum)source);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+        if (scissor) glEnable(GL_SCISSOR_TEST);
+        *behind = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+        W.postFrame(s->window, pb);
+        CVPixelBufferRelease(pb);
+    }
+    return true;
+}
+#else
+static bool share(Surface *s) { return false; }
+#endif
 
 NDK_EXPORT EGLBoolean bionic_eglSwapBuffers(EGLDisplay d, EGLSurface surface) {
     if (!dpy_ok(d)) return EGL_FALSE;
@@ -618,7 +807,7 @@ NDK_EXPORT EGLBoolean bionic_eglSwapBuffers(EGLDisplay d, EGLSurface surface) {
     if (!s) return fail(EGL_BAD_SURFACE);
     if (!t_ctx || s != t_draw) return fail(EGL_BAD_SURFACE);
     if (!s->window) return EGL_TRUE;  // pbuffer, or a window already destroyed
-    if (s->fbo) present(s);
+    if (s->fbo && !share(s)) present(s);
     // The window may have been resized: the next frame is drawn at its new size.
     int nw = W.getWidth(s->window), nh = W.getHeight(s->window);
     if (nw != s->w || nh != s->h) {
@@ -630,7 +819,7 @@ NDK_EXPORT EGLBoolean bionic_eglSwapBuffers(EGLDisplay d, EGLSurface surface) {
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
     }
     // Pace to the display (60 Hz) like a real swap chain: games loop on eglSwapBuffers.
-    if (s->interval > 0) {
+    if (s->interval > 0 && !s->consumer) {
         uint64_t period = 16666667ull * (uint64_t)s->interval, now = now_ns();
         if (s->next_frame_ns > now) {
             uint64_t wait = s->next_frame_ns - now;
@@ -679,13 +868,248 @@ NDK_EXPORT EGLSurface bionic_eglCreatePixmapSurface(EGLDisplay d, EGLConfig c, E
     return EGL_NO_SURFACE;
 }
 NDK_EXPORT EGLint bionic_eglDupNativeFenceFDANDROID(EGLDisplay d, EGLSyncKHR s) { return -1; }
+
+// ---- fences (EGL_KHR_fence_sync, EGL 1.5): GL's own sync objects ---------------------------------
+// They belong to a share group. A thread without a context of it may wait for one too (frame
+// pacing libraries have a thread for that): it borrows a context made for waiting.
+#define FENCE_COMPLETE 0x9117  // GL_SYNC_GPU_COMMANDS_COMPLETE
+typedef struct {
+    void *(*fence)(GLenum, GLbitfield);
+    GLenum (*client_wait)(void *, GLbitfield, uint64_t);
+    void (*wait)(void *, GLbitfield, uint64_t);
+    void (*del)(void *);
+} SyncGl;
+static const SyncGl *sync_gl(int version) {
+    static SyncGl core, apple;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        core = (SyncGl){ndk_gl_proc("glFenceSync"), ndk_gl_proc("glClientWaitSync"), ndk_gl_proc("glWaitSync"),
+                        ndk_gl_proc("glDeleteSync")};
+        apple = (SyncGl){ndk_gl_proc("glFenceSyncAPPLE"), ndk_gl_proc("glClientWaitSyncAPPLE"),
+                         ndk_gl_proc("glWaitSyncAPPLE"), ndk_gl_proc("glDeleteSyncAPPLE")};
+    });
+    return version < 3 && apple.fence ? &apple : &core;  // (iOS: OpenGL ES 2 has them as an extension)
+}
+
+typedef struct Waiter {
+#if TARGET_OS_IPHONE
+    EAGLContext *gl;
+#else
+    CGLContextObj gl;
+#endif
+    pthread_mutex_t lock;  // one thread at a time has it
+    _Atomic int refs;      // the context's and its fences'
+} Waiter;
+static void waiter_unref(Waiter *w) {
+    if (!w || atomic_fetch_sub(&w->refs, 1) != 1) return;
+#if TARGET_OS_IPHONE
+    [w->gl release];
+#else
+    CGLDestroyContext(w->gl);
+#endif
+    pthread_mutex_destroy(&w->lock);
+    free(w);
+}
+
+typedef struct {
+    void *gl;
+    const SyncGl *f;
+    Waiter *waiter;
+    _Atomic bool signaled;
+} Fence;
+
+static EGLSyncKHR fence_new(EGLDisplay d, EGLenum type) {
+    if (!dpy_ok(d)) return EGL_NO_SYNC_KHR;
+    if (type != EGL_SYNC_FENCE_KHR) { t_error = EGL_BAD_ATTRIBUTE; return EGL_NO_SYNC_KHR; }
+    if (!t_ctx) { t_error = EGL_BAD_MATCH; return EGL_NO_SYNC_KHR; }
+    if (!t_ctx->waiter) {
+        Waiter *w = calloc(1, sizeof *w);
+#if TARGET_OS_IPHONE
+        w->gl = [[EAGLContext alloc] initWithAPI:t_ctx->eagl.API sharegroup:t_ctx->eagl.sharegroup];
+#else
+        CGLCreateContext(CGLGetPixelFormat(t_ctx->cgl), t_ctx->cgl, &w->gl);
+#endif
+        pthread_mutex_init(&w->lock, NULL);
+        atomic_store(&w->refs, 1);
+        t_ctx->waiter = w;
+    }
+    const SyncGl *f = sync_gl(t_ctx->gl);
+    void *gl = f->fence ? f->fence(FENCE_COMPLETE, 0) : NULL;
+    if (!gl) { t_error = EGL_BAD_ALLOC; return EGL_NO_SYNC_KHR; }
+    glFlush();  // another thread's wait couldn't
+    Fence *s = calloc(1, sizeof *s);
+    s->gl = gl;
+    s->f = f;
+    s->waiter = t_ctx->waiter;
+    atomic_fetch_add(&s->waiter->refs, 1);
+    return (EGLSyncKHR)s;
+}
+
+// Runs with a context of the fence's group.
+static void with_fence(Fence *s, void (^what)(void)) {
+    Waiter *w = s->waiter;
+#if TARGET_OS_IPHONE
+    EAGLContext *mine = [EAGLContext currentContext];
+    if (mine && mine.sharegroup == w->gl.sharegroup) return what();
+    pthread_mutex_lock(&w->lock);
+    [EAGLContext setCurrentContext:w->gl];
+    what();
+    [EAGLContext setCurrentContext:mine];
+#else
+    CGLContextObj mine = CGLGetCurrentContext();
+    if (mine && CGLGetShareGroup(mine) == CGLGetShareGroup(w->gl)) return what();
+    pthread_mutex_lock(&w->lock);
+    CGLSetCurrentContext(w->gl);
+    what();
+    CGLSetCurrentContext(mine);
+#endif
+    pthread_mutex_unlock(&w->lock);
+}
+
+static EGLint fence_wait(Fence *s, uint64_t timeout) {
+    __block GLenum r = 0x911A;  // GL_ALREADY_SIGNALED
+    if (!s->signaled) with_fence(s, ^{ r = s->f->client_wait(s->gl, 1 /* flush */, timeout); });
+    if (r == 0x911A || r == 0x911C /* GL_CONDITION_SATISFIED */) {
+        s->signaled = true;
+        return EGL_CONDITION_SATISFIED_KHR;
+    }
+    return r == 0x911B ? EGL_TIMEOUT_EXPIRED_KHR : EGL_FALSE;
+}
+
+NDK_EXPORT EGLSyncKHR bionic_eglCreateSyncKHR(EGLDisplay d, EGLenum type, const EGLint *a) { return fence_new(d, type); }
+NDK_EXPORT EGLSync bionic_eglCreateSync(EGLDisplay d, EGLenum type, const EGLAttrib *a) { return fence_new(d, type); }
+NDK_EXPORT EGLBoolean bionic_eglDestroySyncKHR(EGLDisplay d, EGLSyncKHR sync) {
+    Fence *s = (Fence *)sync;
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s) return fail(EGL_BAD_PARAMETER);
+    with_fence(s, ^{ s->f->del(s->gl); });
+    waiter_unref(s->waiter);
+    free(s);
+    return EGL_TRUE;
+}
+NDK_EXPORT EGLBoolean bionic_eglDestroySync(EGLDisplay d, EGLSync s) { return bionic_eglDestroySyncKHR(d, s); }
+NDK_EXPORT EGLint bionic_eglClientWaitSyncKHR(EGLDisplay d, EGLSyncKHR s, EGLint flags, EGLTimeKHR timeout) {
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s) return fail(EGL_BAD_PARAMETER);
+    // (Apple's GL takes no endless wait: a long one, again and again.)
+    if (timeout != EGL_FOREVER_KHR) return fence_wait((Fence *)s, timeout);
+    EGLint r;
+    while ((r = fence_wait((Fence *)s, 1000000000ull)) == EGL_TIMEOUT_EXPIRED_KHR) {}
+    return r;
+}
+NDK_EXPORT EGLint bionic_eglClientWaitSync(EGLDisplay d, EGLSync s, EGLint flags, EGLTime timeout) {
+    return bionic_eglClientWaitSyncKHR(d, s, flags, timeout);
+}
+NDK_EXPORT EGLint bionic_eglWaitSyncKHR(EGLDisplay d, EGLSyncKHR sync, EGLint flags) {
+    Fence *s = (Fence *)sync;
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s) return fail(EGL_BAD_PARAMETER);
+    if (!t_ctx) return fail(EGL_BAD_MATCH);
+    if (!s->signaled) s->f->wait(s->gl, 0, ~0ull /* GL_TIMEOUT_IGNORED */);
+    return EGL_TRUE;
+}
+NDK_EXPORT EGLBoolean bionic_eglWaitSync(EGLDisplay d, EGLSync s, EGLint flags) {
+    return (EGLBoolean)bionic_eglWaitSyncKHR(d, s, flags);
+}
+static bool fence_attrib(EGLSyncKHR s, EGLint name, EGLAttrib *value) {
+    switch (name) {
+    case EGL_SYNC_TYPE_KHR: *value = EGL_SYNC_FENCE_KHR; return true;
+    case EGL_SYNC_CONDITION_KHR: *value = EGL_SYNC_PRIOR_COMMANDS_COMPLETE_KHR; return true;
+    case EGL_SYNC_STATUS_KHR:
+        *value = fence_wait((Fence *)s, 0) == EGL_CONDITION_SATISFIED_KHR ? EGL_SIGNALED_KHR : EGL_UNSIGNALED_KHR;
+        return true;
+    }
+    return false;
+}
+NDK_EXPORT EGLBoolean bionic_eglGetSyncAttribKHR(EGLDisplay d, EGLSyncKHR s, EGLint name, EGLint *value) {
+    EGLAttrib v;
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s || !value) return fail(EGL_BAD_PARAMETER);
+    if (!fence_attrib(s, name, &v)) return fail(EGL_BAD_ATTRIBUTE);
+    *value = (EGLint)v;
+    return EGL_TRUE;
+}
+NDK_EXPORT EGLBoolean bionic_eglGetSyncAttrib(EGLDisplay d, EGLSync s, EGLint name, EGLAttrib *value) {
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s || !value) return fail(EGL_BAD_PARAMETER);
+    return fence_attrib(s, name, value) ? EGL_TRUE : fail(EGL_BAD_ATTRIBUTE);
+}
 NDK_EXPORT EGLBoolean bionic_eglBindTexImage(EGLDisplay d, EGLSurface s, EGLint b) { return fail(EGL_BAD_MATCH); }
 NDK_EXPORT EGLBoolean bionic_eglReleaseTexImage(EGLDisplay d, EGLSurface s, EGLint b) { return fail(EGL_BAD_MATCH); }
+
+// ---- images: AHardwareBuffers for textures (external.mm) ------------------------------------------
+// (EGL_GL_TEXTURE_2D_KHR, another context's texture, would need textures to change their memory.)
+typedef struct Image { AHardwareBuffer *buffer; } Image;
+static EGLImageKHR image_new(EGLDisplay d, EGLenum target, EGLClientBuffer buffer) {
+    if (!dpy_ok(d)) return EGL_NO_IMAGE_KHR;
+    if (target != EGL_NATIVE_BUFFER_ANDROID || !buffer) {
+        ndk_log(NDK_LOG_WARN, "EGL: no image of target 0x%x", target);
+        t_error = EGL_BAD_PARAMETER;
+        return EGL_NO_IMAGE_KHR;
+    }
+    Image *i = malloc(sizeof *i);
+    i->buffer = (AHardwareBuffer *)buffer;
+    AHardwareBuffer_acquire(i->buffer);
+    return i;
+}
+NDK_EXPORT EGLImageKHR bionic_eglCreateImageKHR(EGLDisplay d, EGLContext c, EGLenum target, EGLClientBuffer buffer,
+                                                const EGLint *attrs) {
+    return image_new(d, target, buffer);
+}
+NDK_EXPORT EGLImage bionic_eglCreateImage(EGLDisplay d, EGLContext c, EGLenum target, EGLClientBuffer buffer,
+                                          const EGLAttrib *attrs) {
+    return image_new(d, target, buffer);
+}
+NDK_EXPORT EGLBoolean bionic_eglDestroyImageKHR(EGLDisplay d, EGLImageKHR image) {
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!image) return fail(EGL_BAD_PARAMETER);
+    external_images_flush();
+    AHardwareBuffer_release(((Image *)image)->buffer);  // (textures made of it keep the buffer)
+    free(image);
+    return EGL_TRUE;
+}
+NDK_EXPORT EGLBoolean bionic_eglDestroyImage(EGLDisplay d, EGLImage image) { return bionic_eglDestroyImageKHR(d, image); }
+NDK_EXPORT EGLClientBuffer bionic_eglGetNativeClientBufferANDROID(const AHardwareBuffer *b) {
+    if (!b) t_error = EGL_BAD_PARAMETER;
+    return (EGLClientBuffer)b;
+}
+NDK_EXPORT EGLClientBuffer bionic_eglCreateNativeClientBufferANDROID(const EGLint *attrs) {
+    t_error = EGL_BAD_PARAMETER;
+    return NULL;
+}
+NDK_EXPORT void bionic_glEGLImageTargetTexture2DOES(GLenum target, void *image) {
+    if (!image || !external_image_target(target, ((Image *)image)->buffer)) gl_error(GL_INVALID_OPERATION);
+}
+NDK_EXPORT void bionic_glEGLImageTargetTexStorageEXT(GLenum target, void *image, const GLint *attrs) {
+    bionic_glEGLImageTargetTexture2DOES(target, image);
+}
+NDK_EXPORT void bionic_glEGLImageTargetRenderbufferStorageOES(GLenum target, void *image) {
+    ndk_log(NDK_LOG_WARN, "GLES: no renderbuffer in the memory of an EGL image (a texture works)");
+    gl_error(GL_INVALID_OPERATION);
+}
+#if !TARGET_OS_IPHONE
+NDK_EXPORT void bionic_glFlush(void) { external_images_flush(); glFlush(); }
+NDK_EXPORT void bionic_glFinish(void) { glFinish(); external_images_flush(); }
+#endif
 
 NDK_EXPORT void *bionic_eglGetProcAddress(const char *name) {
     if (!name) return NULL;
     void *p = andropkg_gl_symbol(name);  // our wrappers (bionic_gl*, bionic_egl*) first
     if (!p && strncmp(name, "gl", 2) == 0) p = ndk_gl_proc(name);
+#if TARGET_OS_IPHONE
+    // The ES 2 extensions that became part of ES 3, by their old names.
+    static const char *const kSuffixes[] = {"OES", "EXT", "ANGLE", "NV", "KHR", "ARM"};
+    size_t n = strlen(name);
+    for (size_t i = 0; !p && i < sizeof kSuffixes / sizeof *kSuffixes; i++) {
+        size_t k = strlen(kSuffixes[i]);
+        char core[96];
+        if (strncmp(name, "gl", 2) != 0 || n <= k + 2 || n - k >= sizeof core || strcmp(name + n - k, kSuffixes[i]) != 0) continue;
+        memcpy(core, name, n - k);
+        core[n - k] = 0;
+        p = andropkg_gl_symbol(core);
+        if (!p) p = ndk_gl_proc(core);
+    }
+#endif
     return p;
 }
 
@@ -717,7 +1141,7 @@ NDK_EXPORT void bionic_glInvalidateFramebuffer(GLenum target, GLsizei n, const G
     GLenum m[8];
     if (n > 8) return;
     map_default_attachments(n, att, m);
-    if (t_ctx && t_ctx->version >= 3) glInvalidateFramebuffer(target, n, m);
+    if (t_ctx && t_ctx->gl >= 3) glInvalidateFramebuffer(target, n, m);
     else glDiscardFramebufferEXT(target, n, m);
 }
 NDK_EXPORT void bionic_glDiscardFramebufferEXT(GLenum target, GLsizei n, const GLenum *att) {
@@ -725,6 +1149,35 @@ NDK_EXPORT void bionic_glDiscardFramebufferEXT(GLenum target, GLsizei n, const G
     if (n > 8) return;
     map_default_attachments(n, att, m);
     glDiscardFramebufferEXT(target, n, m);
+}
+
+NDK_EXPORT void bionic_glInvalidateSubFramebuffer(GLenum target, GLsizei n, const GLenum *att, GLint x, GLint y,
+                                                  GLsizei w, GLsizei h) {
+    GLenum m[8];
+    if (n > 8) return;
+    map_default_attachments(n, att, m);
+    glInvalidateSubFramebuffer(target, n, m, x, y, w, h);
+}
+// GL_BACK: framebuffer 0's color buffer.
+static GLenum map_back(GLenum buffer) {
+    GLint fb = 0;
+    if (buffer != GL_BACK) return buffer;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+    return t_draw && (GLuint)fb == t_draw->fbo ? GL_COLOR_ATTACHMENT0 : buffer;
+}
+NDK_EXPORT void bionic_glDrawBuffers(GLsizei n, const GLenum *buffers) {
+    GLenum one;
+    if (n == 1 && buffers) {
+        one = map_back(buffers[0]);
+        buffers = &one;
+    }
+    glDrawBuffers(n, buffers);
+}
+NDK_EXPORT void bionic_glReadBuffer(GLenum buffer) {
+    GLint fb = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &fb);
+    if (buffer == GL_BACK && t_draw && (GLuint)fb == t_draw->fbo) buffer = GL_COLOR_ATTACHMENT0;
+    glReadBuffer(buffer);
 }
 
 // AAPCS64 gives every stack argument an 8-byte slot; Darwin packs them by size. Entry points
@@ -752,7 +1205,7 @@ NDK_EXPORT const GLubyte *bionic_glGetString(GLenum name) {
         return (const GLubyte *)"GL_OES_vertex_array_object GL_OES_standard_derivatives GL_OES_texture_npot "
                                 "GL_OES_depth24 GL_OES_packed_depth_stencil GL_OES_rgb8_rgba8 "
                                 "GL_OES_element_index_uint GL_EXT_texture_format_BGRA8888 "
-                                "GL_OES_EGL_image_external GL_OES_EGL_image_external_essl3";
+                                "GL_OES_EGL_image_external GL_OES_EGL_image_external_essl3 GL_OES_EGL_image";
     }
     return glGetString(name);
 }

@@ -8,17 +8,125 @@
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<!-- Asked when an Android app asks for its CAMERA permission, or opens the camera. -->
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>The Android app wants to use Bluetooth devices around you.</string>
+	<!-- (The first for reading and changing them; the second is for iOS's own screen of a new event.) -->
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>The Android app wants to see and change your calendars.</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>The Android app wants to add events to your calendar.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>The Android app wants to take pictures.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>The Android app wants to see and change your contacts.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>The Android app wants to make sure that it is you.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>The Android app wants to know where you are.</string>
+	<!-- Asked when an Android app first listens to the barometer or the step counter. -->
+	<key>NSMotionUsageDescription</key>
+	<string>The Android app wants to count your steps or measure the air pressure.</string>
+	<!-- Asked at an Android app's first look around the local network (NsdManager), or its first
+	     connection to a device there. iOS looks only for the kinds of services listed. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>The Android app wants to find devices around you.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_http._tcp</string>
+		<string>_https._tcp</string>
+		<string>_googlecast._tcp</string>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+		<string>_spotify-connect._tcp</string>
+		<string>_sonos._tcp</string>
+		<string>_amzn-wplay._tcp</string>
+		<string>_androidtvremote._tcp</string>
+		<string>_androidtvremote2._tcp</string>
+		<string>_adb-tls-connect._tcp</string>
+		<string>_adb-tls-pairing._tcp</string>
+		<string>_nvstream._tcp</string>
+		<string>_steam-lan._udp</string>
+		<string>_ipp._tcp</string>
+		<string>_ipps._tcp</string>
+		<string>_printer._tcp</string>
+		<string>_pdl-datastream._tcp</string>
+		<string>_privet._tcp</string>
+		<string>_uscan._tcp</string>
+		<string>_uscans._tcp</string>
+		<string>_scanner._tcp</string>
+		<string>_hap._tcp</string>
+		<string>_hap._udp</string>
+		<string>_matter._tcp</string>
+		<string>_matterc._udp</string>
+		<string>_matterd._udp</string>
+		<string>_miio._udp</string>
+		<string>_yandexio._tcp</string>
+		<string>_hue._tcp</string>
+		<string>_esphomelib._tcp</string>
+		<string>_home-assistant._tcp</string>
+		<string>_mqtt._tcp</string>
+		<string>_wled._tcp</string>
+		<string>_shelly._tcp</string>
+		<string>_ewelink._tcp</string>
+		<string>_smb._tcp</string>
+		<string>_nfs._tcp</string>
+		<string>_webdav._tcp</string>
+		<string>_webdavs._tcp</string>
+		<string>_ftp._tcp</string>
+		<string>_sftp-ssh._tcp</string>
+		<string>_ssh._tcp</string>
+		<string>_rfb._tcp</string>
+		<string>_rdp._tcp</string>
+		<string>_workstation._tcp</string>
+		<string>_plexmediasvr._tcp</string>
+		<string>_jellyfin._tcp</string>
+		<string>_xbmc-jsonrpc-h._tcp</string>
+		<string>_xbmc-jsonrpc._tcp</string>
+		<string>_daap._tcp</string>
+		<string>_dacp._tcp</string>
+		<string>_touch-able._tcp</string>
+		<string>_mpd._tcp</string>
+		<string>_roon._tcp</string>
+		<string>_kdeconnect._udp</string>
+		<string>_localsend._tcp</string>
+		<string>_snapdrop._tcp</string>
+		<string>_syncthing._tcp</string>
+		<string>_nearby._tcp</string>
+		<string>_companion-link._tcp</string>
+		<string>_FC9F5ED42C8A._tcp</string>
+	</array>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>The Android app wants to understand what you say.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>The Android app wants to record video with sound.</string>
+	<string>The Android app wants to record sound.</string>
 	<!-- "Save Image" in the share sheet. -->
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>To save a picture that the Android app shares.</string>
+	<!-- A mouse or trackpad is one (not a finger), and game controllers are of use. -->
+	<key>UIApplicationSupportsIndirectInputEvents</key>
+	<true/>
+	<key>GCSupportsControllerUserInteraction</key>
+	<true/>
+	<!-- The answer of SideStore or AltStore with the certificate (Launcher.mm). A converted app has
+	     its own schemes instead (scripts/convert-ipa.sh). -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.andropkg</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>andropkg</string>
+			</array>
+		</dict>
+	</array>
 	<!-- Links to other apps (tg:, whatsapp:, ...): Android apps look whether one opens them, and
 	     iOS answers only for the schemes listed (at most 50). -->
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
+		<!-- (The stores that may have installed AndroPkg: they have its certificate.) -->
+		<string>sidestore</string>
+		<string>altstore-classic</string>
 		<string>tg</string>
 		<string>whatsapp</string>
 		<string>viber</string>
@@ -55,10 +163,12 @@
 		<string>github</string>
 		<string>steam</string>
 	</array>
-	<!-- Android music apps keep playing from a service while the app is in the background. -->
+	<!-- Android music apps keep playing from a service while the app is in the background, and
+	     apps for watches and sensors stay connected to them. -->
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>bluetooth-central</string>
 	</array>
 	<!-- APKs open in AndroPkg (Files, Safari downloads, the share sheet): the launcher installs them. -->
 	<key>CFBundleDocumentTypes</key>
@@ -110,9 +220,15 @@
 			</dict>
 		</dict>
 	</array>
-	<!-- MediaPlayer streams plain-http radio and podcasts (AVFoundation is subject to ATS). -->
+	<!-- MediaPlayer streams plain-http radio and podcasts (AVFoundation is subject to ATS). Web
+	     pages, too: whether an app may load http ones is Android's to decide (the app's network
+	     security config), as is a server of the app's own at localhost. -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
 		<key>NSAllowsArbitraryLoadsInMedia</key>
 		<true/>
 	</dict>

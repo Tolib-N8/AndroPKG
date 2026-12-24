@@ -33,6 +33,7 @@
 
 #include <android/log.h>
 
+#include "../graphics/hardware_buffer.h"
 #include "external.h"
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
@@ -49,6 +50,16 @@ struct Shared {  // by a share group's contexts
   std::map<GLuint, std::vector<std::string>> shaders;  // external samplers by name ("name[]": an array)
   std::map<GLuint, std::vector<GLint>> programs;       // and by location
   std::set<GLuint> textures;                           // external ones
+  std::map<GLuint, AHardwareBuffer*> images;           // (references) textures made of EGL images
+  void DropImage(GLuint texture) {
+    auto it = images.find(texture);
+    if (it == images.end()) return;
+    AHardwareBuffer_release(it->second);
+    images.erase(it);
+  }
+  ~Shared() {
+    while (!images.empty()) DropImage(images.begin()->first);
+  }
 };
 
 }  // namespace
@@ -228,8 +239,6 @@ void Upload(const External* e, const void* pixels, int width, int height, size_t
 
 }  // namespace
 
-const char kExternalExtensions[] = "GL_OES_EGL_image_external GL_OES_EGL_image_external_essl3";
-
 External* external_new(External* share, int gl_version) {
   auto* e = new External;
   e->version = gl_version;
@@ -299,6 +308,7 @@ EXPORT void bionic_glDeleteTextures(GLsizei n, const GLuint* textures) {
   if (External* e = external_current(); e && textures) {
     std::lock_guard<std::mutex> g(e->shared->lock);
     for (GLsizei i = 0; i < n; i++) {
+      e->shared->DropImage(textures[i]);
       if (textures[i] == 0 || e->shared->textures.erase(textures[i]) == 0) continue;
       for (GLuint& b : e->bound) {
         if (b == textures[i]) {
@@ -409,15 +419,6 @@ EXPORT void bionic_glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum ty
   DrawScope s;
   glDrawElementsInstanced(mode, count, type, indices, instances);
 }
-EXPORT void bionic_glDrawArraysInstancedEXT(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
-  DrawScope s;
-  glDrawArraysInstancedEXT(mode, first, count, instances);
-}
-EXPORT void bionic_glDrawElementsInstancedEXT(GLenum mode, GLsizei count, GLenum type, const void* indices,
-                                              GLsizei instances) {
-  DrawScope s;
-  glDrawElementsInstancedEXT(mode, count, type, indices, instances);
-}
 
 EXPORT void bionic_glShaderSource(GLuint shader, GLsizei count, const GLchar* const* strings, const GLint* lengths) {
   std::string source;
@@ -430,36 +431,293 @@ EXPORT void bionic_glShaderSource(GLuint shader, GLsizei count, const GLchar* co
   glShaderSource(shader, 1, &one, nullptr);
 }
 
-// The extensions, with ours.
-constexpr int kOurExtensions = 2;
+// ---- ES 2.0 on ES 3.0 ------------------------------------------------------------------------------
+// ES 3 contexts still take what ES 2 apps do, but not what ES 2's extensions added under names of
+// their own: those become ES 3's here (as in Android's drivers, which offer both).
+
+constexpr GLenum kHalfFloatOes = 0x8D61, kEtc1 = 0x8D64, kEtc2 = GL_COMPRESSED_RGB8_ETC2, kSrgb = 0x8C40, kSrgbAlpha = 0x8C42;
+
+bool OnEs3() {
+  External* e = external_current();
+  return e && e->version >= 3;
+}
+
+void ModernFormat(GLint* internal, GLenum* format, GLenum* type) {
+  if (*internal == GL_BGRA) *internal = GL_RGBA;  // (EXT_texture_format_BGRA8888; Apple's is asked for like this)
+  if (!OnEs3()) return;
+  if (*type == kHalfFloatOes) *type = GL_HALF_FLOAT;
+  if (*format == kSrgb) *format = GL_RGB;
+  if (*format == kSrgbAlpha) *format = GL_RGBA;
+  struct {
+    GLenum internal, type, sized;
+  } static const kSized[] = {
+      {GL_RGBA, GL_HALF_FLOAT, GL_RGBA16F},
+      {GL_RGB, GL_HALF_FLOAT, GL_RGB16F},
+      {GL_RG, GL_HALF_FLOAT, GL_RG16F},
+      {GL_RED, GL_HALF_FLOAT, GL_R16F},
+      {GL_RGBA, GL_FLOAT, GL_RGBA32F},
+      {GL_RGB, GL_FLOAT, GL_RGB32F},
+      {GL_RG, GL_FLOAT, GL_RG32F},
+      {GL_RED, GL_FLOAT, GL_R32F},
+      {GL_RG, GL_UNSIGNED_BYTE, GL_RG8},
+      {GL_RED, GL_UNSIGNED_BYTE, GL_R8},
+      {kSrgb, GL_UNSIGNED_BYTE, GL_SRGB8},
+      {kSrgbAlpha, GL_UNSIGNED_BYTE, GL_SRGB8_ALPHA8},
+      {GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, GL_DEPTH_COMPONENT16},
+      {GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, GL_DEPTH_COMPONENT24},
+      {GL_DEPTH_COMPONENT, GL_FLOAT, GL_DEPTH_COMPONENT32F},
+      {GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, GL_DEPTH24_STENCIL8},
+  };
+  for (const auto& s : kSized) {
+    if (s.internal == static_cast<GLenum>(*internal) && s.type == *type) {
+      *internal = static_cast<GLint>(s.sized);
+      return;
+    }
+  }
+}
+
+EXPORT void bionic_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border,
+                                GLenum format, GLenum type, const void* pixels) {
+  ModernFormat(&internal, &format, &type);
+  glTexImage2D(target, level, internal, w, h, border, format, type, pixels);
+}
+EXPORT void bionic_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format,
+                                   GLenum type, const void* pixels) {
+  GLint internal = GL_RGBA;
+  ModernFormat(&internal, &format, &type);
+  glTexSubImage2D(target, level, x, y, w, h, format, type, pixels);
+}
+// ETC1 is a part of ETC2.
+EXPORT void bionic_glCompressedTexImage2D(GLenum target, GLint level, GLenum internal, GLsizei w, GLsizei h, GLint border,
+                                          GLsizei size, const void* data) {
+  glCompressedTexImage2D(target, level, internal == kEtc1 && OnEs3() ? kEtc2 : internal, w, h, border, size, data);
+}
+EXPORT void bionic_glCompressedTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
+                                             GLenum format, GLsizei size, const void* data) {
+  glCompressedTexSubImage2D(target, level, x, y, w, h, format == kEtc1 && OnEs3() ? kEtc2 : format, size, data);
+}
+EXPORT void bionic_glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
+                                         const void* pointer) {
+  glVertexAttribPointer(index, size, type == kHalfFloatOes && OnEs3() ? GL_HALF_FLOAT : type, normalized, stride, pointer);
+}
+EXPORT void bionic_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* pixels) {
+  glReadPixels(x, y, w, h, format, type == kHalfFloatOes && OnEs3() ? GL_HALF_FLOAT : type, pixels);
+}
+
+EXPORT void bionic_glGenVertexArraysOES(GLsizei n, GLuint* a) {
+  if (OnEs3()) glGenVertexArrays(n, a);
+  else glGenVertexArraysOES(n, a);
+}
+EXPORT void bionic_glBindVertexArrayOES(GLuint a) {
+  if (OnEs3()) glBindVertexArray(a);
+  else glBindVertexArrayOES(a);
+}
+EXPORT void bionic_glDeleteVertexArraysOES(GLsizei n, const GLuint* a) {
+  if (OnEs3()) glDeleteVertexArrays(n, a);
+  else glDeleteVertexArraysOES(n, a);
+}
+EXPORT GLboolean bionic_glIsVertexArrayOES(GLuint a) { return OnEs3() ? glIsVertexArray(a) : glIsVertexArrayOES(a); }
+EXPORT void* bionic_glMapBufferOES(GLenum target, GLenum access) {
+  if (!OnEs3()) return glMapBufferOES(target, access);
+  GLint size = 0;
+  glGetBufferParameteriv(target, GL_BUFFER_SIZE, &size);
+  return glMapBufferRange(target, 0, size, GL_MAP_WRITE_BIT);
+}
+EXPORT GLboolean bionic_glUnmapBufferOES(GLenum target) { return OnEs3() ? glUnmapBuffer(target) : glUnmapBufferOES(target); }
+EXPORT void bionic_glVertexAttribDivisorEXT(GLuint index, GLuint divisor) {
+  if (OnEs3()) glVertexAttribDivisor(index, divisor);
+  else glVertexAttribDivisorEXT(index, divisor);
+}
+EXPORT void bionic_glDrawArraysInstancedEXT(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
+  DrawScope s;
+  if (OnEs3()) glDrawArraysInstanced(mode, first, count, instances);
+  else glDrawArraysInstancedEXT(mode, first, count, instances);
+}
+EXPORT void bionic_glDrawElementsInstancedEXT(GLenum mode, GLsizei count, GLenum type, const void* indices,
+                                              GLsizei instances) {
+  DrawScope s;
+  if (OnEs3()) glDrawElementsInstanced(mode, count, type, indices, instances);
+  else glDrawElementsInstancedEXT(mode, count, type, indices, instances);
+}
+
+// The extensions, with ours, and with those of ES 2 that Apple's ES 3 has but doesn't list.
+constexpr const char* kOurs[] = {"GL_OES_EGL_image_external", "GL_OES_EGL_image_external_essl3", "GL_OES_EGL_image"};
+constexpr const char* kModern[] = {
+    "GL_OES_texture_npot", "GL_OES_compressed_ETC1_RGB8_texture", "GL_OES_vertex_array_object",
+    "GL_OES_standard_derivatives", "GL_OES_element_index_uint", "GL_OES_rgb8_rgba8", "GL_OES_depth24",
+    "GL_OES_packed_depth_stencil", "GL_OES_depth_texture", "GL_OES_texture_half_float",
+    "GL_OES_texture_half_float_linear", "GL_OES_texture_float", "GL_OES_vertex_half_float", "GL_OES_mapbuffer",
+    "GL_OES_texture_3D", "GL_OES_fbo_render_mipmap", "GL_EXT_texture_format_BGRA8888", "GL_EXT_texture_rg",
+    "GL_EXT_blend_minmax", "GL_EXT_sRGB", "GL_EXT_texture_storage", "GL_EXT_instanced_arrays", "GL_EXT_draw_instanced",
+    "GL_EXT_occlusion_query_boolean", "GL_EXT_map_buffer_range",
+};
+// Those to add to the current context's.
+const std::vector<const char*>& Added() {
+  static std::mutex lock;
+  static std::map<std::string, std::vector<const char*>> all;
+  const auto* own = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+  std::lock_guard<std::mutex> g(lock);
+  std::vector<const char*>& added = all[own ? own : ""];
+  if (added.empty()) {
+    std::string padded = std::string(" ") + (own ? own : "") + " ";
+    auto add = [&](const char* name) {
+      if (padded.find(std::string(" ") + name + " ") == std::string::npos) added.push_back(name);
+    };
+    for (const char* name : kOurs) add(name);
+    if (OnEs3()) for (const char* name : kModern) add(name);
+  }
+  return added;
+}
+
 EXPORT void bionic_glGetIntegerv(GLenum name, GLint* value) {
   if (external_get_integer(name, value)) return;
   glGetIntegerv(name, value);
-  if (name == GL_NUM_EXTENSIONS) *value += kOurExtensions;
+  if (name == GL_NUM_EXTENSIONS) *value += static_cast<GLint>(Added().size());
+  if ((name == GL_NUM_COMPRESSED_TEXTURE_FORMATS || name == GL_COMPRESSED_TEXTURE_FORMATS) && OnEs3()) {
+    GLint own = 0;
+    glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &own);
+    if (name == GL_NUM_COMPRESSED_TEXTURE_FORMATS) *value = own + 1;
+    else value[own] = kEtc1;
+  }
 }
 EXPORT const GLubyte* bionic_glGetString(GLenum name) {
   const GLubyte* s = glGetString(name);
   if (name != GL_EXTENSIONS || !s) return s;
   static std::mutex lock;
   static std::map<std::string, std::string> all;  // (the strings returned stay)
+  const std::vector<const char*>& added = Added();
   std::lock_guard<std::mutex> g(lock);
   std::string own = reinterpret_cast<const char*>(s);
   std::string& with = all[own];
-  if (with.empty()) with = own + (own.empty() || own.back() == ' ' ? "" : " ") + kExternalExtensions;
+  if (with.empty()) {
+    with = own;
+    for (const char* a : added) {
+      if (!with.empty() && with.back() != ' ') with += ' ';
+      with += a;
+    }
+  }
   return reinterpret_cast<const GLubyte*>(with.c_str());
 }
 EXPORT const GLubyte* bionic_glGetStringi(GLenum name, GLuint index) {
   if (name == GL_EXTENSIONS) {
     GLint own = 0;
     glGetIntegerv(GL_NUM_EXTENSIONS, &own);
-    static const char* const kOurs[kOurExtensions] = {"GL_OES_EGL_image_external", "GL_OES_EGL_image_external_essl3"};
-    if (index >= static_cast<GLuint>(own) && index < static_cast<GLuint>(own + kOurExtensions)) {
-      return reinterpret_cast<const GLubyte*>(kOurs[index - static_cast<GLuint>(own)]);
+    const std::vector<const char*>& added = Added();
+    if (index >= static_cast<GLuint>(own) && index - static_cast<GLuint>(own) < added.size()) {
+      return reinterpret_cast<const GLubyte*>(added[index - static_cast<GLuint>(own)]);
     }
   }
   return glGetStringi(name, index);
 }
 #endif
+
+// ---- EGL images (egl.m): HardwareBuffers as textures ---------------------------------------------
+
+bool external_image_target(uint32_t target, AHardwareBuffer* buffer) {
+  External* e = external_current();
+  if (!e || !buffer) return false;
+  GLint bound = 0;
+  if (target == GL_TEXTURE_2D) glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+  GLuint texture = target == kTextureExternal ? BoundExternal(e) : static_cast<GLuint>(bound);
+  if (texture == 0) return false;
+  AHardwareBuffer_Desc d;
+  AHardwareBuffer_describe(buffer, &d);
+  Bound2D b(texture);
+  bool done = false;
+#if TARGET_OS_IPHONE
+  struct {
+    OSType layout;
+    GLenum format, type;
+  } static const kFormats[] = {
+      {kCVPixelFormatType_32BGRA, GL_BGRA, GL_UNSIGNED_BYTE},
+      {kCVPixelFormatType_32RGBA, GL_RGBA, GL_UNSIGNED_BYTE},
+      {kCVPixelFormatType_16LE565, GL_RGB, GL_UNSIGNED_SHORT_5_6_5},
+      {kCVPixelFormatType_64RGBAHalf, GL_RGBA, GL_HALF_FLOAT},
+      {kCVPixelFormatType_OneComponent8, GL_RED, GL_UNSIGNED_BYTE},
+  };
+  IOSurfaceRef surface = andropkg_hardware_buffer_surface(buffer);
+  OSType layout = andropkg_hardware_buffer_layout(buffer);
+  for (const auto& f : kFormats) {
+    if (!surface || f.layout != layout) continue;
+    GLenum internal = f.format == GL_BGRA ? GL_RGBA : f.format;
+    GLenum type = f.type == GL_HALF_FLOAT && e->version < 3 ? GL_HALF_FLOAT_OES : f.type;
+    done = [[EAGLContext currentContext] texImageIOSurface:surface
+                                                    target:GL_TEXTURE_2D
+                                            internalFormat:internal
+                                                     width:d.width
+                                                    height:d.height
+                                                    format:f.format
+                                                      type:type
+                                                     plane:0];
+    if (!done) LOGW("EGLImage: no texture on a buffer of format 0x%x", d.format);
+  }
+  if (!done && surface) {  // YUV: a copy in RGB
+    AHardwareBuffer_Desc rgb = {d.width, d.height, 1, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                                AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 0, 0, 0};
+    AHardwareBuffer* copy = nullptr;
+    void* pixels = nullptr;
+    if (AHardwareBuffer_allocate(&rgb, &copy) == 0) {
+      AHardwareBuffer_describe(copy, &rgb);
+      if (AHardwareBuffer_lock(copy, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr, &pixels) == 0) {
+        done = andropkg_hardware_buffer_read_rgba(buffer, pixels, static_cast<size_t>(rgb.stride) * 4);
+        AHardwareBuffer_unlock(copy, nullptr);
+      }
+      done = done && external_image_target(target, copy);
+      AHardwareBuffer_release(copy);  // (the texture has it)
+      if (done) return true;
+    }
+  }
+#endif
+  if (!done) {  // a copy (YUV; all of them on macOS)
+    std::vector<uint32_t> pixels(static_cast<size_t>(d.width) * d.height);
+    if (!andropkg_hardware_buffer_read_rgba(buffer, pixels.data(), static_cast<size_t>(d.width) * 4)) return false;
+    Upload(e, pixels.data(), static_cast<int>(d.width), static_cast<int>(d.height), static_cast<size_t>(d.width) * 4, GL_RGBA);
+  }
+  // A texture without mipmaps: to be of use with the default filter, as on Android.
+  GLint filter = 0;
+  glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &filter);
+  if (filter != GL_NEAREST && filter != GL_LINEAR) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  AHardwareBuffer_acquire(buffer);
+  std::lock_guard<std::mutex> g(e->shared->lock);
+  e->shared->DropImage(texture);
+  e->shared->images[texture] = buffer;
+  return true;
+}
+
+void external_images_flush() {
+#if !TARGET_OS_IPHONE
+  External* e = external_current();
+  if (!e) return;
+  std::map<GLuint, AHardwareBuffer*> images;
+  {
+    std::lock_guard<std::mutex> g(e->shared->lock);
+    images = e->shared->images;
+  }
+  for (const auto& [texture, buffer] : images) {
+    AHardwareBuffer_Desc d;
+    AHardwareBuffer_describe(buffer, &d);
+    IOSurfaceRef surface = andropkg_hardware_buffer_surface(buffer);
+    if (!(d.usage & AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER) || !surface ||
+        andropkg_hardware_buffer_layout(buffer) != kCVPixelFormatType_32RGBA) {
+      continue;
+    }
+    Bound2D b(texture);
+    GLint w = 0, h = 0, pack = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+    if (w != static_cast<GLint>(d.width) || h != static_cast<GLint>(d.height)) continue;  // (it has another image now)
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+    glPixelStorei(GL_PACK_ROW_LENGTH, static_cast<GLint>(d.stride));
+    IOSurfaceLock(surface, 0, nullptr);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, IOSurfaceGetBaseAddress(surface));
+    IOSurfaceUnlock(surface, 0, nullptr);
+    glPopClientAttrib();
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(pack));
+  }
+#endif
+}
 
 // ---- SurfaceTexture ---------------------------------------------------------------------------
 

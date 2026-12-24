@@ -24,12 +24,21 @@
 #include <mutex>
 #include <vector>
 
+#include "audio_input.h"
+#include "host_permissions.h"
 #include "jni_defaults.h"
 
+void andropkg_register_audio_record(JNIEnv* env);  // audio_input.mm
 void andropkg_bind_notifications(JNIEnv* env, jclass c);  // notifications.mm
 void andropkg_bind_host_bridge(JNIEnv* env, jclass c);    // host_bridge.mm
 void andropkg_bind_camera(JNIEnv* env, jclass c);  // camera.mm
+void andropkg_bind_device(JNIEnv* env, jclass c);  // device.mm
 void andropkg_bind_legacy_camera(JNIEnv* env, jclass c);  // legacy_camera.cc
+void andropkg_bind_nsd(JNIEnv* env, jclass c);  // service_discovery.cc
+void andropkg_bind_bluetooth(JNIEnv* env, jclass c);  // bluetooth.mm
+void andropkg_bind_speech(JNIEnv* env, jclass c);  // speech.mm
+void andropkg_bind_contacts(JNIEnv* env, jclass c);  // contacts.mm
+void andropkg_bind_calendar(JNIEnv* env, jclass c);  // calendar.mm
 
 namespace {
 
@@ -76,17 +85,6 @@ float SampleAt(const uint8_t* p, int format) {
     case 4: { float v; memcpy(&v, p, 4); return v; }
   }
   return 0;
-}
-
-void ActivateAudioSession() {
-#if TARGET_OS_IPHONE
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    AVAudioSession* s = [AVAudioSession sharedInstance];
-    [s setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [s setActive:YES error:nil];
-  });
-#endif
 }
 
 /// A JNIEnv for the current thread; threads the VM does not know (GCD workers, Core Audio)
@@ -152,7 +150,7 @@ class Track {
   // ---- control -----------------------------------------------------------------------------
   // Core Audio control calls are made without lock_ held: they may run buffer callbacks.
   void Start() {
-    ActivateAudioSession();
+    andropkg_audio_session_play();
     {
     std::lock_guard<std::recursive_mutex> l(lock_);
     if (state_ == kPlaying) return;
@@ -545,8 +543,6 @@ int ChannelCount(int position_mask, int index_mask) {
 
 // ---- AudioTrack natives --------------------------------------------------------------------
 
-extern "C" void andropkg_media_bind_services(JNIEnv* env);
-
 jint at_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attributes*/, jintArray jrate, jint position_mask,
               jint index_mask, jint format, jint buffer_bytes, jint mode, jintArray jsession, jobject /*attribution*/,
               jlong /*native_track*/, jboolean /*offload*/, jint, jobject, jstring) {
@@ -765,13 +761,21 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
   }
   gSessionClass = static_cast<jclass>(env->NewGlobalRef(c));
   gHostCommand = env->GetStaticMethodID(c, "hostCommand", "(Ljava/lang/String;J)V");
-  if (jclass n = LoadServicesClass(env, "dev.andropkg.system.NotificationManagerImpl")) {
+  if (jclass n = LoadServicesClass(env, "dev.andropkg.system.HostNotifications")) {
     andropkg_bind_notifications(env, n);  // (notifications.mm)
     env->DeleteLocalRef(n);
   }
   if (jclass h = LoadServicesClass(env, "dev.andropkg.system.HostBridge")) {
     andropkg_bind_host_bridge(env, h);  // (host_bridge.mm)
     env->DeleteLocalRef(h);
+  }
+  if (jclass p = LoadServicesClass(env, "dev.andropkg.system.HostPermissions")) {
+    andropkg_bind_permissions(env, p);  // (host_permissions.mm)
+    env->DeleteLocalRef(p);
+  }
+  if (jclass d = LoadServicesClass(env, "dev.andropkg.system.Device")) {
+    andropkg_bind_device(env, d);  // (device.mm)
+    env->DeleteLocalRef(d);
   }
   if (jclass h = LoadServicesClass(env, "dev.andropkg.system.CameraHal")) {
     andropkg_bind_camera(env, h);  // (camera.mm)
@@ -780,6 +784,26 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
   if (jclass l = LoadServicesClass(env, "dev.andropkg.system.LegacyCamera")) {
     andropkg_bind_legacy_camera(env, l);  // (legacy_camera.cc)
     env->DeleteLocalRef(l);
+  }
+  if (jclass n = LoadServicesClass(env, "dev.andropkg.system.NsdManagerImpl")) {
+    andropkg_bind_nsd(env, n);  // (service_discovery.cc)
+    env->DeleteLocalRef(n);
+  }
+  if (jclass b = LoadServicesClass(env, "dev.andropkg.system.BluetoothImpl")) {
+    andropkg_bind_bluetooth(env, b);  // (bluetooth.mm)
+    env->DeleteLocalRef(b);
+  }
+  if (jclass s = LoadServicesClass(env, "dev.andropkg.system.Speech")) {
+    andropkg_bind_speech(env, s);  // (speech.mm)
+    env->DeleteLocalRef(s);
+  }
+  if (jclass p = LoadServicesClass(env, "dev.andropkg.system.ContactsProvider")) {
+    andropkg_bind_contacts(env, p);  // (contacts.mm)
+    env->DeleteLocalRef(p);
+  }
+  if (jclass p = LoadServicesClass(env, "dev.andropkg.system.CalendarProvider")) {
+    andropkg_bind_calendar(env, p);  // (calendar.mm)
+    env->DeleteLocalRef(p);
   }
   InstallRemoteCommands();
   env->CallStaticVoidMethod(c, env->GetStaticMethodID(c, "onHostReady", "()V"));
@@ -804,14 +828,14 @@ int register_andropkg_audio(JNIEnv* env) {
   andropkg_media::RegisterNativeDefaults(env, "android/media/AudioSystem");
   RegisterDeclared(env, "android/media/AudioSystem", kAudioSystem, sizeof kAudioSystem / sizeof kAudioSystem[0]);
   // The rest of libandroid_runtime's media natives: a device whose audio policy has no
-  // strategies, groups or ports to report, no recorder input, no tone/JET synthesis yet.
-  for (const char* c : {"android/media/AudioRecord", "android/media/audiopolicy/AudioProductStrategy",
-                        "android/media/audiopolicy/AudioVolumeGroup",
+  // strategies, groups or ports to report, no tone/JET synthesis yet.
+  for (const char* c : {"android/media/audiopolicy/AudioProductStrategy", "android/media/audiopolicy/AudioVolumeGroup",
                         "android/media/audiopolicy/AudioVolumeGroupChangeHandler", "android/media/AudioPortEventHandler",
                         "android/media/audio/common/AidlConversion", "android/media/MediaMetrics",
                         "android/media/ToneGenerator", "android/media/JetPlayer"}) {
     andropkg_media::RegisterNativeDefaults(env, c);
   }
+  andropkg_register_audio_record(env);
   return 0;
 }
 }  // namespace android

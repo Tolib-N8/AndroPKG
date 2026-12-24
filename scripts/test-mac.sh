@@ -22,7 +22,9 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   # POSIX sh: "VAR=x run ..." assignments outlive the function call; reset them per test.
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
-        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST
+        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH ANDROPKG_TEST_SPEECH \
+        ANDROPKG_TEST_CONTACTS ANDROPKG_TEST_CALENDAR \
+        ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_TEST_LAYERS ANDROPKG_LINK ANDROPKG_NO_GPU
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
 }
@@ -51,7 +53,8 @@ ANDROPKG_DEBUG_IME=1 ANDROPKG_TEST_TAP=400,680 ANDROPKG_TEST_TYPE="typed" \
   run ime "ime: keyboard shown" $(apk widgets)
 # SQLite (CursorWindow), SharedPreferences, files, HTTP over loopback (okhttp + sockets).
 run storage "\[storage\] done" $(apk storage)
-for want in "sqlite 1 rows: alpha;гамма;" "prefs name=andropkg" "http 200 body=hello" "roundtrip=true ec=true"; do
+for want in "sqlite 1 rows: alpha;гамма;" "prefs name=andropkg" "http 200 body=hello" "roundtrip=true ec=true" \
+    "paths true true /storage/emulated/0/Download /storage/emulated/0 /system/framework true"; do
   grep -q "$want" "$log/storage.log" || fail "storage: $want" storage
 done
 echo "ok   storage checks"
@@ -99,7 +102,8 @@ for want in "hello: n=42 d=2.50 hex=0x2a str=ok big=1099511627776" "callback: 36
     "direct: cap=16 sum=136 written=11223344 setjmp=42 count=2" \
     "stackargs: 1 2 3 4 5 6 7 8 9 10 -11 12 65 1.5 2.5" \
     "aaudio: open=0,0 start=0 callbacks>0=1 frames>0=1 state=STOPPED rate=48000 write=4800" \
-    "opensl: results=00000 callbacks>0=1 played>0=1 volume=-300 recorder=12" \
+    "opensl: results=00000 callbacks>0=1 played>0=1 volume=-300 recorder=2" \
+    "mic: aaudio open=0,0 start=0 callback=1000 read=1000 counted=1 opensl=0 heard=1000" \
     "net: opt=0 bind=0 connect=0 accept>0=1 peer=2 idle=0 events=3 recv=ping/4 eventfd=5 so_error=0 gai=0 127.0.0.1:443 fam=2" \
     "platform: asset=asset read by native code(25) density>0=1 looper=1 bitmap=4x3 fmt=1 pixel=ffff0000" "cpp: static-init caught=\[too big: 5\] threads=15 seen=5 sum=15" \
     "page4k: counter=8 table=6 bss=523776 names=alpha,beta fns=10,15 catch=Custom(42),logic_error(range)" \
@@ -109,6 +113,29 @@ for want in "hello: n=42 d=2.50 hex=0x2a str=ok big=1099511627776" "callback: 36
 done
 grep -q "unimplemented NDK function" "$log/ndk.log" && fail "ndk: unimplemented function called" ndk
 echo "ok   ndk checks"
+# What native code asks the platform itself, and the sensors (a script moves them).
+scripts/prepare-native-libs.sh build/apps/native.apk build/android-root/data/app/native/lib macos >/dev/null
+ANDROPKG_TEST_SENSORS=1 ANDROPKG_TEST_SCRIPT="wait 1500; sensor 1 1,2,3; sensor 2 10,20,-30 1; sensor 8 5; sensor 11 0.1,0.2,0.3,0.9,-1; sensor 19 1234; sensor 18 1; sensor 1 4,5,6; wait 2000; sensor 1 7,8,9" \
+  run native "\[native\] done" $(apk native)
+for want in "java sensors 1 4 2 9 10 11 15 20 3 16 14 6 8w/1 19/1 18/3" "native sensors 15: .* mode=0 | proximity wakes=1 light=0" \
+    "native heard polled=1 | 1 n=2 4.00,5.00,6.00,3.00 version=1 | 11 n=1 0.10,0.20,0.30,0.90 version=1 | 19 n=1 steps=1234 version=1" \
+    "java heard 1 n=2 4.00,5.00,6.00 accuracy=3" "java heard 2 n=1 10.00,20.00,-30.00 accuracy=1" "java heard 19 n=1 1234.00" \
+    "late listener 5.00" "by callback polled=0 | 1 n=1 7.00,8.00,9.00" \
+    "frames frames=31 wrong=0 period ok=1 delayed=7 after 200ms=1 vsync=1 rate told=1 hz=60" \
+    "fences extension=1 without context=1 waited here=10 elsewhere=10 red=1 gl=0 egl=0x3000" \
+    "pictures compress=0 png=1 buffer=0 8x4 image/png fmt=1 srgb=1 animated=0 crop=0 stride=8 .* decode=0 pixel=ffff0000 | gif=0 animated=1 repeat=1 \[0 ff0000ff 50ms\] \[0 ffff0000 100ms\] end=ANDROID_IMAGE_DECODER_FINISHED junk=ANDROID_IMAGE_DECODER_UNSUPPORTED_FORMAT" \
+    "fonts some=1 all readable=1 bold: Roboto-Regular.ttf weight=700" \
+    "phone thermal=1 told=1 listeners=0,22,0 headroom=nan | permissions 0,0 internet=0 contacts=0 | hints rate=-1 session=0 | obb state=21 mounted=0 info=0" \
+    "networks handle=1 set=0 same=1 gai=0 family=2 socket=0 tag=0,0" \
+    "timers posix=0,0 ticks ok=1 value=7 left ok=1 stopped=1 | timerfd none=-1,1 woken=1 after ok=1 read=8,1 several=1 | itimer=0 alarms=1 left=1 Alarm clock" \
+    "threads count=4000 results=10 once=1 dtors=4 recursive=1 timed out=1" \
+    "texts a b o=out.txt o=value flag long300=3 ? rest,file1,file2,-n verbose=1 | getopt a -1 at 2 | glob \[0 g/a1.txt g/a2.txt\] \[0 g/a2.txt g/b.txt\] \[0 g/sub/c.txt\] \[0 g/sub/\] \[-3\] | nftw 0 c.txt:0@1 sub:3@0 | statx 0 dir=1 time=1 | regex 0 6-8 fnmatch=0 | iconv 0 160431 c16 4,-3 d83dde00 back 0,4 1" \
+    "system ifaddrs=0 loopback=1 v6=1 any=1 host_r=0 127.0.0.1 small=1 mmsg=2,2 one four 4 | ram ok=1 free ok=1 up=1 rss ok=1 cpu ok=1 cpus=1 api=34 target=34 props>5=1 fdsan=sqlite,1234 | vm=4 4242 bad=-1,1 mremap=kept memfd=4 abcd | wait=-1,1 spawn=1 trace=0 tty=-1,1 setuid=0,-1 | logged=2 min=1 info=0 error=1 | tree=3 fenv=1,1 ns=a.bc,1 b64=YWJj long=-1.00 ntohs=3412 wide=Ж-9"; do
+  grep -q "\[native\] $want" "$log/native.log" || fail "native: $want" native
+done
+grep -q "test: sensor 1 on 20000" "$log/native.log" && grep -q "test: sensor 1 off" "$log/native.log" || fail "native: sensors run as fast as asked, and stop" native
+grep -q "unimplemented NDK function" "$log/native.log" && fail "native: unimplemented function called" native
+echo "ok   native platform checks"
 # NativeActivity (android_native_app_glue): ANativeWindow software frames (RGB_565, scaled), AInputQueue.
 scripts/prepare-native-libs.sh build/apps/nativeact.apk build/android-root/data/app/nativeact/lib macos >/dev/null
 ANDROPKG_TEST_TAP=200,300 run nativeact "\[nat\] exit" $(apk nativeact)
@@ -135,6 +162,34 @@ for want in "540,200 = ffffff" "50,520 = 00ff00" "540,1500 = ff0000" "1000,2300 
   grep -q "test: pixel $want" "$log/surfaceview.log" || fail "surfaceview: pixel $want" surfaceview
 done
 echo "ok   surfaceview checks"
+# What views draw is recorded once (RenderNode) and played by the runtime: who draws again, shadows,
+# outlines, ripples, vector drawables, layers, effects, holes, textures, animated images, frame
+# callbacks; the same without a GPU. Then old picture APIs of the same library.
+renderer_checks() {  # renderer_checks <log name> <what moved while the app was busy>
+  for want in "views: hardware=true canvas=RecordingCanvas ffff0000,ff00ff00 -> ff0000ff,ff00ff00 drawn=1,0 moved: ffffffff,ff(80ff80|7fff7f) drawn=0" \
+      "scrolling: ffff0000 -> ff0000ff drawn again=0" "shadow: under it darker=true far=255 without=255" "clip: ffff0000,ffffffff" \
+      "reveal: ff0000ff,ffffffff ended=true in time=true then ff0000ff" "ripple: ff00ff00 pressed darker=true after=ff00ff00" \
+      "vector: ff00ff00,ffffffff -> ffffffff,ff00ff00 ended=true events=11 running=false" \
+      "layers: ffff0000,ffffffff moved ffffffff,ffff(8080|7f7f) drawn=0 changed ff(8080|7f7f)ff software ff0000ff hardware=false" \
+      "effect: edge=true outside=true without=ffff0000,ffffffff" "node: ffff0000 -> ff0000ff,ffffffff drawn=0" \
+      "surface canvas hardware=true" "surface moved to 500" "surface view: 0,ffffffff" \
+      "texture view: ffff0000 ff0000ff scaled ff0000ff,ffffffff updates=2" \
+      "animated image: ffff0000>ff00ff00>ff0000ff ends=1 running=false" "storm: rounds>50=true then ffffffff" \
+      "movie: 8x8 900 ms ffff0000 ff00ff00 ff0000ff ffff0000 stream=900 bad=null" \
+      "region: PNG 400x200 part 100x50 red=true blue=true; JPEG 400x200 part 100x50 red=true blue=true" \
+      "callbacks: commits=1 metrics>1=true total>0=true after=0" "sync group: added=true done=true" \
+      "window: accelerated=true canvas=true" "speed: "; do
+    grep -qE "\[renderer\] $want" "$log/$1.log" || fail "$1: $want" "$1"
+  done
+  # The app's thread is busy: the render thread goes on by itself (a vector, an animated image), or
+  # nothing moves until it is not, without a GPU.
+  grep -q "\[renderer\] busy: ff00ff00,ffff0000 meanwhile $2 busy=true ended=true" "$log/$1.log" || fail "$1: busy" "$1"
+  echo "ok   $1 checks"
+}
+ANDROPKG_TEST_SCRIPT="wait 60000; exit" run renderer "\[renderer\] done" $(apk renderer)
+renderer_checks renderer ffffffff,ff0000ff
+ANDROPKG_NO_GPU=1 ANDROPKG_TEST_SCRIPT="wait 60000; exit" run renderer-cpu "\[renderer\] done" $(apk renderer)
+renderer_checks renderer-cpu ff00ff00,ffff0000
 # Video: MediaCodec (VideoToolbox) H.264 with B-frames and HEVC onto two SurfaceViews, H.264
 # through a TextureView's SurfaceTexture, an MP4 (H.264 + AAC) demuxed by MediaExtractor, and
 # an MP4 played by MediaPlayer in a VideoView (which keeps 4:3, at the left).
@@ -195,12 +250,381 @@ for want in 135,480=ffffff 405,480=ff0000 405,840=00ff00 135,840=0000ff 810,600=
   grep -qF "test: pixel ${want%=*} = ${want#*=}" "$log/oldcamera.log" || fail "oldcamera: pixel $want" oldcamera
 done
 echo "ok   oldcamera checks"
+# Recording, on the test microphone (a 1 kHz tone) and the test camera: AudioRecord, the encoders from
+# buffers, a Canvas and OpenGL, MediaMuxer, MediaRecorder. Every file is read back.
+ANDROPKG_TEST_CAMERA=ask ANDROPKG_TEST_MIC=ask run recorder "\[rec\] done" $(apk recorder)
+aac="audio/mp4a-latm"; tone="tone=1000 peak=0.5"
+for want in "features mic=true touch=true tv=false listed=true" "without permission: state=0" \
+            "without permission: setAudioSource failed." "permissions [0, 0]" \
+            "audiorecord 44100x1 state=1 realtime=true $tone timestamp=true" \
+            "audiorecord 48000x2 state=1 realtime=true $tone timestamp=true" \
+            "audiorecord events marker=1 periods=true without waiting=true" \
+            "encoders c2.android.avc.encoder c2.android.hevc.encoder c2.android.aac.encoder c2.android.opus.encoder null encoder=true surface=true flexible=true 1080p=true" \
+            "avc buffers end=true packets=30 keys=true config=1 video/avc 320x240 rotation=90 location=null key first=true frames=ok seconds=ok top=R bottom=B" \
+            "hevc canvas end=true problem=none video/hevc 640x480 rotation=0 location=null key first=true frames=ok start=G later=B" \
+            "gl transcode end=true faster than real time=true $aac 44100x2 $tone seconds=ok top=R bottom=W" \
+            "opus end=true audio/opus 48000x1 $tone" "remux tracks=2 $aac 44100x2 $tone seconds=ok top=R" \
+            "voice voice.m4a amplitude=true $aac 44100x1 $tone seconds=ok" \
+            "voice voice.3gp amplitude=true $aac 8000x1 $tone seconds=ok" \
+            "voice voice.aac amplitude=true $aac 44100x1 $tone seconds=ok" \
+            "voice voice.ogg amplitude=true audio/opus 48000x1 $tone seconds=ok" \
+            "nothing recorded: stop failed: -1007" "limit told=true seconds=ok" \
+            "screen video/avc 640x360 rotation=0 location=+41.3111-069.2796/ key first=true frames=ok $aac 44100x1 $tone start=G end=R seconds=ok" \
+            "camera video/avc 720x480 rotation=90 location=null key first=true frames=ok $aac 48000x1 $tone quarters=W,R,G,B seconds=ok"; do
+  grep -qF "[rec] $want" "$log/recorder.log" || fail "recorder: $want" recorder
+done
+grep -qF "[rec] WRONG" "$log/recorder.log" && fail "recorder: $(grep -F "[rec] WRONG" "$log/recorder.log" | head -1)" recorder
+echo "ok   recorder checks"
+# The phone itself, played by ANDROPKG_TEST_DEVICE: clipboard, vibration, power, battery, alarms
+# (also one set by the last run), Face ID, location, the geocoder. Then a user who cancels, and a
+# phone without any of it.
+device() { ANDROPKG_TEST_DEVICE=$2 run "$1" "\[device\] destroyed" $(apk device); }
+device device0 "battery=80"
+device device "battery=42,charging;biometry=ok;location=41.3111,69.2797;location-ask=1;clip=from another app"
+for want in "[device] location not allowed yet" "permissions [0, 0]" "alarm from the last run: hello again" \
+    'clip from outside: has=true text=true text/plain "from another app"' "clip own: a label, own text" \
+    "clip html: <b>bold</b> true" "device: copied pass sensitive" "clip uri: https://example.com/a" \
+    "type of a picture image/png at once=true" "clip picture: image/png true" "device: copied - image" \
+    "clip cleared: has=false told=6" "vibrator has=true amplitude=true effects=[1, 1] primitives=true" \
+    "device: vibrate tap@0*0.70" "device: vibrate buzz@0+300*0.50" "vibrate buzz@0+100*0.70 buzz@150+200*0.70" \
+    "vibrate buzz@500+500*0.70 loop 0-1000" "device: vibration cancelled" "haptic feedback true" \
+    "power interactive=true save=false unrestricted=true proximity=true" "device: screen stays on" \
+    "device: brightness 0.25" "device: brightness -1.00" "battery 42/100 status=2 plugged=2 capacity=42 charging=true" \
+    "alarm listener true in time=true exact=true" "alarm intent second" "alarm repeating count=3" "alarm clock true" \
+    "alarm clock cancelled true more=0" "biometrics strong=0 weak=0 passcode=0 secure=truetrue locked=false" \
+    "prompt succeeded by 2" "prompt with passcode succeeded by 2" "location last network 41.31,69.28 accurate=true recent=true" \
+    "location updates gps 41.31,69.28 accurate=true recent=true more=true" "location removed true" \
+    "location current fused 41.31,69.28" "location intent gps 41.31,69.28" "geocoder true UZ, City: Street 1, City"; do
+  grep -qF -- "$want" "$log/device.log" || fail "device: $want" device
+done
+device device2 "battery=9;biometry=cancel;location=41.3111,69.2797;location-coarse=1"
+for want in "permissions [0, -1]" "prompt password" "prompt with passcode error 10" "location on precise=0"; do
+  grep -qF -- "$want" "$log/device2.log" || fail "device: $want" device2
+done
+device device3 "biometry=none;location=denied"
+for want in "permissions [-1, -1]" "biometrics strong=12 weak=12 passcode=14 secure=falsefalse" "prompt error 12" \
+    "location refused"; do
+  grep -qF -- "$want" "$log/device3.log" || fail "device: $want" device3
+done
+for l in device0 device device2 device3; do
+  grep -qF "[device] WRONG" "$log/$l.log" && fail "device: $(grep -F "[device] WRONG" "$log/$l.log" | head -1)" $l
+done
+echo "ok   device checks"
+# Notifications as the host gets them (ANDROPKG_TEST_NOTIFICATIONS: allowed once asked), what the
+# user does with them, links from other iOS apps, an alarm clock's time while the app is in the
+# back. Then the app started by a link, and answers to what its last run had shown.
+n=dev.andropkg.test.notify; rm -rf build/android-root/data/app/notify
+ANDROPKG_TEST_NOTIFICATIONS=ask ANDROPKG_TEST_SCRIPT="wait 2300; notify last 0 See you at 5; wait 500; notify last 2; wait 700; notify $n::2 open; wait 700; link ANDROPKG-notify://page/7?x=1; wait 600; link andropkg-inner://a; wait 300; link nobody:1; wait 300; bg; wait 300; fg; wait 300; link andropkg-notify://page/8; wait 500; exit" \
+  run notify "test: script done" $(apk notify)
+for want in "created allowed=false enabled=false" "asked 7 [0] enabled=true" \
+    '{"actions":[],"badge":1,"body":"of the day","key":"dev.andropkg.test.notify::2","passive":true,"picture":"320x200","sound":false,"subtitle":"News","thread":"news","title":"Picture"}' \
+    '"body":"a much longer text"' '"badge":2,"body":"one\ntwo\nthree"' '"passive":false,"sound":true,"subtitle":"","thread":"unseen","title":"Mail"' \
+    '"actions":[{"answer":"Your answer","deletes":false,"locked":false,"opens":false,"title":"Reply"},' '"opens":true,"title":"Open"}]' \
+    '"badge":3,"body":"Hello?"' '"picture":"48x48","sound":true,"subtitle":"","thread":"ann","title":"Ann"' \
+    "active now: null/2 null/3 null/4 null/5 null/6 chat/1" "active later: null/2 null/3 null/5 null/6 chat/1" \
+    "answer reply text=See you at 5" '"body":"me: See you at 5"' '"sound":false,"subtitle":"","thread":"ann"' \
+    "page created from button root=false" "notification $n::2 gone, badge 2" "page told from news" \
+    "page told andropkg-notify://page/7?x=1 android.intent.action.VIEW {android.intent.category.BROWSABLE}" \
+    "link nobody: nothing opens it" "scheduled notification alarm: " "page told andropkg-notify://page/8"; do
+  grep -qF -- "$want" "$log/notify.log" || fail "notify: $want" notify
+done
+ANDROPKG_LINK="https://notify.example/start" ANDROPKG_TEST_SCRIPT="wait 500; notify $n:chat:1 0 Late; wait 600; notify $n:chat:1 dismiss; wait 500; exit" \
+  run notify-again "test: script done" $(apk notify)
+for want in "page created https://notify.example/start android.intent.action.VIEW {android.intent.category.BROWSABLE} root=true" \
+    "answer reply text=Late" "answer swiped text=none"; do
+  grep -qF -- "$want" "$log/notify-again.log" || fail "notify: $want" notify-again
+done
+grep -qF "[notify] created" "$log/notify-again.log" && fail "notify: a link opened the launcher activity, too" notify-again
+ANDROPKG_TEST_NOTIFICATIONS=denied ANDROPKG_TEST_SCRIPT="wait 500; exit" run notify-denied "asked 7 \[-1\] enabled=false" $(apk notify)
+grep -q "\[notify\] active now:$" "$log/notify-denied.log" || fail "notify: shown though denied" notify-denied
+for l in notify notify-again notify-denied; do
+  grep -qF "[notify] WRONG" "$log/$l.log" && fail "notify: $(grep -F "[notify] WRONG" "$log/$l.log" | head -1)" $l
+done
+echo "ok   notify checks"
+# The display turned: by the device, by what activities ask for; created again or told, with state,
+# results, a SurfaceView, the whole screen and a dialog; then with an iPhone's cutout.
+ANDROPKG_TEST_SCRIPT="wait 800; turn 90; wait 1200; pixel 50,1030; pixel 2350,1030; tap 2300,1000; wait 1200; pixel 1200,600; turn 270; wait 700; turn 0; wait 1000; pixel 540,1200; tap 100,1200; wait 1200; pixel 50,50; pixel 1200,600; tap 100,500; wait 1200; tap 1800,620; wait 800; tap 100,500; wait 1500; tap 500,1200; wait 1200; tap 1200,500; wait 1200; turn 90; wait 1200; tap 1200,500; wait 1200; turn 0; wait 600; turn 90; wait 600; tap 500,1200; wait 1200; tap 1200,500" \
+  run rotation "\[rotation\] main destroyed for good" $(apk rotation)
+for want in "main created 0 portrait upright rotation=0 real=1080x2400 size=1080x2400 window=1080x2400 metrics=1080 dp=411x890 sw=411 app=portrait" \
+    "main created 1 landscape sideways rotation=1 real=2400x1080 size=2400x1080 window=2400x1080 metrics=2400 dp=914x387 sw=411 app=landscape" \
+    "main drawn 2400x1017 at 0,63" "display changed: rotation 1" "display changed: rotation 3" "display changed: rotation 0" \
+    "pixel 50,1030 = 0000ff" "pixel 2350,1030 = ffff00" "main touched 2300,937" "surface 1800x417" "pixel 1200,600 = ff00ff" \
+    "player told portrait upright rotation=0" "surface 480x1737" "pixel 540,1200 = 00ffff" "player asks for 0" \
+    "player told landscape sideways rotation=1" "system bars: status hidden, navigation hidden" \
+    "player drawn 2400x1080 at 0,0 bars=0,0,0,0 status=false" "pixel 50,50 = ff0000" "dialog answered" \
+    "main created 2 portrait" "main result 1 played" "landscape created landscape" "main result 2 sideways" \
+    "main created 3 landscape" "portrait created portrait" "main result 3 upright"; do
+  grep -qF -- "$want" "$log/rotation.log" || fail "rotation: $want" rotation
+done
+grep -qE "created AGAIN|main created 4|was not drawn" "$log/rotation.log" && fail "rotation: created or waited for too often" rotation
+ANDROPKG_TEST_SCRIPT="wait 800; turn 90; wait 1200; tap 1200,500; wait 1000; tap 800,500; wait 1000; tap 800,500; wait 1200; tap 1810,560; wait 700; tap 800,500; wait 1200; tap 800,500; wait 1200; exit" \
+  run rotation-cutout "test: script done" -Dandropkg.display.insetTop=155 -Dandropkg.display.insetBottom=89 -Dandropkg.display.cutout=155 \
+    -Dandropkg.display.landscapeInsetTop=0 -Dandropkg.display.landscapeInsetBottom=55 $(apk rotation)
+for want in "size=1080x2156 window=1080x2400 metrics=1080 dp=411x821" "main drawn 1080x2156 at 0,155 bars=0,155,0,89 status=true cutout=0,155,0,0" \
+    "size=2245x1025 window=2400x1080 metrics=2245 dp=855x390" "main drawn 2245x1025 at 155,0 bars=0,0,0,55 status=false cutout=none" \
+    "landscape drawn 2400x1080 at 0,0 bars=0,0,0,55 status=false cutout=155,0,0,0"; do
+  grep -qF -- "$want" "$log/rotation-cutout.log" || fail "rotation: $want" rotation-cutout
+done
+echo "ok   rotation checks"
+# The phone's settings (languages, time zone, 12/24 hours, dark mode, text size, bold text) at the
+# start and changed later: activities created again or told, broadcasts, the app's own language and
+# night mode, kept for the next run; content observers; an android_id of its own.
+rm -rf build/android-root/data/app/settings build/android-root/data/app/settings_android_id
+phone="-Dandropkg.phone=locales=ru-RU,en-US zone=Asia/Tashkent hour24=1 night=0 font=1.00 bold=0"
+ANDROPKG_TEST_SCRIPT="wait 800; phone night=1; wait 700; phone locales=ar-EG,en-US zone=Asia/Tokyo hour24=0; wait 800; phone font=1.30 bold=1; wait 700; tap 500,300; wait 800; phone locales=en-GB night=0 font=1.00 bold=0; wait 700; bg; wait 300; phone night=1; wait 200; fg; wait 500; tap 500,1200; wait 900; tap 500,1200; wait 900; phone night=0; wait 700; tap 500,2100; wait 900; exit" \
+  run settings "test: script done" "$phone" $(apk settings)
+for want in "main 0 Привет ru-RU,en-US default=ru-RU ltr light ffffffff mode=1 font=1.0 16sp=16.0dp bold=0 Asia/Tashkent 24h=true 03:13 / 03:13" \
+    "id ok" "agent Dalvik/2.1.0 (Linux; U; Android 14; arm64 Build/UE1A" "build UE1A.230829.036.A1 Apple/andropkg/andropkg:14/UE1A" \
+    "observer list: [content://dev.andropkg.test.settings.notes/notes] flags=8" "observer tree: [content://dev.andropkg.test.settings.notes/notes/0] flags=1" \
+    "observer row 0: [content://dev.andropkg.test.settings.notes/notes] flags=8" "cursor changed: 1 note(s)" \
+    "main 1 Привет ru-RU,en-US default=ru-RU ltr dark ff101010 mode=2" "main 2 مرحبا ar-EG,en-US default=ar-EG rtl dark" \
+    "told TIMEZONE_CHANGED Asia/Tokyo" "told TIME_SET" "told LOCALE_CHANGED" "font=1.3 16sp=20.2dp bold=300" "kept created" \
+    "kept told Hello en-GB default=en-GB ltr light ffffffff mode=1 font=1.0" "view told en-GB font=1.0" \
+    "kept told Hello en-GB default=en-GB ltr dark" "main 4 Hello en-GB default=en-GB ltr dark" "7:13 am / 7:13 am" \
+    "own language fr-CA of the phone's en-GB" "main 5 Bonjour fr-CA,en-GB default=fr-CA" "main 6 Bonjour fr-CA,en-GB default=fr-CA ltr light" \
+    "main 7 Bonjour fr-CA,en-GB default=fr-CA ltr dark ff101010 mode=1"; do
+  grep -qF -- "$want" "$log/settings.log" || fail "settings: $want" settings
+done
+grep -qE "observer other|observer list: .*notes/0|main 8|WRONG" "$log/settings.log" && fail "settings: told too much" settings
+ANDROPKG_TEST_SCRIPT="wait 500; exit" run settings-again "test: script done" "$phone" $(apk settings)
+grep -qF "main 0 Bonjour fr-CA,ru-RU,en-US default=fr-CA ltr dark" "$log/settings-again.log" || fail "settings: the app's own are lost" settings-again
+[ "$(grep -o "id ok .*" "$log/settings.log")" = "$(grep -o "id ok .*" "$log/settings-again.log")" ] || fail "settings: another android_id" settings-again
+echo "ok   settings checks"
+# The network as the host tells of it (lost, cellular, Low Data Mode); DownloadManager: names,
+# redirects, errors, going on after a cut and in the next run; jobs and downloads that wait for a
+# network; installing and removing a downloaded APK.
+rm -rf build/android-root/data/app/downloads
+wifi="net=wifi,if=en0,ip=192.168.1.5/24,ip=fe80::1/64,gw=192.168.1.1,dns=192.168.1.1,dns=1.1.1.1"
+host="install=yes;installed=;install-failed=;uninstall=yes;open="
+ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_NOTIFICATIONS=1 ANDROPKG_TEST_SCRIPT="wait 15000; phone net=none; wait 1500; phone net=cell,if=pdp_ip0,ip=10.1.2.3/32,tech=nr; wait 2000; phone $wifi; wait 1500; phone $wifi,low; wait 500; phone $wifi; wait 3500; exit" \
+  run downloads "\[downloads\] done" "-Dandropkg.phone=$wifi" $(apk downloads)
+for want in "network WIFI wifi=true cell=false validated=true metered=false saver=1" "interface there: true addresses=true dns=true route=true" \
+    "wifi on=true ssid=<unknown ssid> ip=truetrue mask=24 gateway=true" "wifi: link 2 address(es), 2 dns, 1 route(s)" "bluetooth: unavailable" \
+    "plain 8/0 10 of 10, text/plain, привет.txt, content://downloads/all_downloads/1 = plain text text/plain true" "GET /plain X-Test=a: b" \
+    "agent AndroidDownloadManager/14 (Linux; U; Android 14; arm64 Build/UE1A" "GET /plain?after=redirect" "moved 8/0 10 of 10, text/plain, Moved" \
+    "missing 16/404 0 of -1" "loop 16/1005" "file:///storage/emulated/0/Download/andropkg-test.dat true" "Download/andropkg-test-1.dat true" \
+    "changes true" "cut 4/1 450000 of 900001" "GET /cut bytes=450000- if \"v1\"" "cut 8/0 900001 of 900001 true" "remove 2 1 gone file=false" \
+    "failed ones 2" "added 8/0 3 of 3, text/plain, Own" "default: lost" "wifi: lost" "CONNECTIVITY_CHANGE (sticky) WIFI CONNECTED none=false" "CONNECTIVITY_CHANGE WIFI DISCONNECTED none=true" \
+    "network none" "job 1 waits for a network" "waits 4/2" "default: capabilities other metered" "CONNECTIVITY_CHANGE MOBILE CONNECTED none=false" \
+    "job started, network=true" "network MOBILE/NR wifi=false cell=true validated=true metered=true" "waits 4/3" "network WIFI wifi=true cell=false validated=true metered=false saver=1; waits 8/0" \
+    "job stopped" "wifi: capabilities wifi metered" "apk application/vnd.android.package-archive application/vnd.android.package-archive" \
+    "installer ComponentInfo{com.android.packageinstaller/com.android.packageinstaller.InstallStart} may=true" "before none" \
+    "host request install label=Inner app version=1.3" "host request installed label=Inner app path=" "PACKAGE_ADDED package:dev.andropkg.test.inner" \
+    "install -1 -> 1.3" "again -1 1 -> 1.3" "PACKAGE_REPLACED package:dev.andropkg.test.inner" "bad 1 -2" "uninstall -1 -> none" "nothing to uninstall 1" \
+    "\"title\":\"inner.apk\"" "left 2/0"; do
+  grep -qF -- "$want" "$log/downloads.log" || fail "downloads: $want" downloads
+done
+grep -q "WRONG" "$log/downloads.log" && fail "downloads" downloads
+[ "$(grep -c "default: lost" "$log/downloads.log")" = 1 ] || fail "downloads: the default network lost more than once" downloads
+ANDROPKG_TEST_SCRIPT="wait 25000; exit" run downloads-again "\[downloads\] done" $(apk downloads)
+for want in "goes on at" "left 8/0 900001 of 900001 true" "cleared true true"; do
+  grep -qF -- "$want" "$log/downloads-again.log" || fail "downloads: $want" downloads-again
+done
+echo "ok   downloads checks"
+# A keyboard, a game controller, a mouse and a pen, as devices and events: typing, shortcuts, focus,
+# key repeat and long presses, keys that fall back to others, sticks, hover, wheel, context click.
+rm -rf build/android-root/data/app/input
+ANDROPKG_TEST_DEVICE=1 ANDROPKG_TEST_SCRIPT="wait 800; phone kbd=1; wait 500; tap 500,190; wait 400; hwkey 36; hwkey 37,1; hwkey 21; hwkey 29; hwkey 29,0x3000; hwkey 67; hwkey 30,0,900; wait 200; hwkey 61; wait 200; hwkey 66; hwkey 22; hwkey 62; hwkey 47,0x3000; hwkey 111; wait 300; hwkey 44,0,300; wait 500; hwkey 66; wait 500; hwkey 44,0,300; wait 400; device id=10 kind=gamepad vendor=1118 product=736 battery=80 rumble=1 name=Xbox Wireless Controller; wait 400; pad 96; wait 400; pad 97; pad 108; stick 0=0.4 1=-0.25 11=0.1 14=0 15=0 16=0 17=0.7 18=0; wait 200; stick 15=-1; wait 100; stick 15=0; wait 200; pad 96; wait 200; phone mouse=1; wait 300; mouse 7,500,1900; wait 50; mouse 7,510,1910; wait 100; click 500,1900; wait 100; click 500,1900,2; wait 100; mouse 7,500,1000; mouse 8,500,1000,0,0,-5; wait 500; mouse 8,500,1900,0,0,1; wait 100; mouse 10,0,0; stylus 0,500,1900,0.6; wait 50; stylus 1,500,1900,0; wait 200; tap 500,1900; wait 200; device id=10; wait 200; phone kbd=0 mouse=0; wait 400; exit" \
+  run input "test: script done" $(apk input)
+for want in "devices \[-1, 2\]" "added device 3 \"Keyboard\" sources=101 keyboard=2" "config changed: keyboard=2 hidden=1" \
+    "text \"haI\" at 0-3" "text \"\" at 0-0" "key down B 'b' device=3 long" "text \"b{5,}\" at .* repeated=true" "A focus true" "clicked A" "clicked B" \
+    "shortcut KEYCODE_S" "key down BACK device=3 fallback" "key up P 'p' device=3 cancelled" "resumed" \
+    "added device 10 \"Xbox Wireless Controller\" sources=1000511 .* vendor=045e product=02e0 number=1 keys=\[true, true, false\] battery=true 0.80 rumble=true" \
+    "device: vibrate 10 buzz@0\+200\*0.50" "key down BUTTON_B device=10" "key down BACK device=10 fallback" "key down DPAD_CENTER device=10 fallback" \
+    "stick device=10 x=0.40 y=-0.25 z=0.10 rz=0.00 hat=0,0 triggers=0.70,0.00" "key down DPAD_LEFT device=10 fallback" \
+    "added device 4 \"Mouse\" sources=2002" "hover ACTION_HOVER_ENTER .* tool=3 .* device=4" "hover ACTION_HOVER_EXIT" \
+    "touch ACTION_DOWN .* tool=3 buttons=1 device=4" "generic ACTION_BUTTON_PRESS .* button=2 device=4" "pad context click" \
+    "generic ACTION_SCROLL 500,137" "first row [1-9]" "touch ACTION_DOWN .* tool=2 buttons=0 device=2 pressure=0.6 tilt=0.5" \
+    "touch ACTION_DOWN .* tool=1 buttons=0 device=2 pressure=1.0" "removed 10" "removed 3" "removed 4" "config changed: keyboard=1 hidden=2"; do
+  grep -qE -- "$want" "$log/input.log" || fail "input: $want" input
+done
+grep -q "\[input\].*WRONG" "$log/input.log" && fail "input" input
+echo "ok   input checks"
+# The iOS keyboard as the input method (a pretend text view that edits as iOS's does): typing, a
+# correction as one replacement, emoji, marked text, selections, the app's own changes, the kinds of
+# fields and their actions, showing and hiding (InputMethodManager, insets controller, back, the
+# user, a dialog), and the window that makes room for it.
+rm -rf build/android-root/data/app/keyboard
+ANDROPKG_TEST_DEVICE=1 ANDROPKG_DEBUG_IME=1 ANDROPKG_TEST_KEYBOARD=900 ANDROPKG_TEST_SCRIPT="wait 600; phone kbd=1; wait 300; hwkey 131; wait 700; hwkey 139; ime type teh; ime type  ; wait 200; ime correct 4,the ; ime type 😀x; ime back 1; ime back 2; wait 300; hwkey 139; ime mark n; ime mark ni; ime mark 你; wait 200; hwkey 139; ime unmark; ime select 0,3; ime type A; wait 300; hwkey 139; hwkey 135; wait 300; hwkey 136; wait 300; ime type !; wait 200; hwkey 139; ime enter; wait 400; ime type 12; wait 200; ime type .5; ime enter; wait 500; hwkey 139; hwkey 131; wait 500; hwkey 131; wait 500; ime type secret; ime enter; wait 300; hwkey 131; wait 300; ime type a@b.c; wait 200; hwkey 131; wait 300; ime type 2; ime type 0; ime type 2; ime type 5; ime type 5; ime type 5; wait 300; ime type 0; wait 300; hwkey 139; hwkey 131; wait 300; ime type 1234567; wait 300; ime type 8; wait 300; hwkey 139; hwkey 131; wait 300; ime type ab; ime back 1; ime back 1; ime enter; wait 300; hwkey 131; wait 500; ime type Hi; ime enter; wait 300; ime type more; wait 300; hwkey 139; hwkey 131; wait 400; ime type Hello; ime enter; wait 300; ime type again; wait 300; hwkey 139; hwkey 138; wait 300; hwkey 132; wait 700; hwkey 139; hwkey 133; wait 700; hwkey 139; back; wait 700; hwkey 139; hwkey 133; wait 700; hwkey 134; wait 700; hwkey 139; hwkey 133; wait 700; ime away; wait 700; hwkey 139; hwkey 137; wait 800; ime type Bob; wait 200; ime enter; wait 700; hwkey 139; hwkey 133; wait 700; hwkey 137; wait 800; ime type Ann; wait 200; ime enter; wait 700; hwkey 139; hwkey 132; wait 500; back; wait 500; exit" \
+  run keyboard "test: script done" $(apk keyboard)
+for want in "shown: kind=text corrects=1 caps=sentences action=next label=Next" "window 1437 message bottom 1500 ime=true" \
+    "text \"the \" at 1: 3 -> 3" "text \"the 😀x\" at 4: 0 -> 3" "text \"the \" at 4: 2 -> 0" "text \"the 你\" 5-5 composing 4-5" \
+    "text \"A 你\" 1-1 composing -1--1" "text 2 \"from the app\" 0-0" "text 3 \"from the app\" 4-4" "text \"from! the app\" 5-5" \
+    "text action 5" "shown: kind=decimal caps=none action=done label=Done" "decimal \"12.5\" at 2: 0 -> 2" "decimal action 6" \
+    "window 2337 message bottom 2400 ime=false" "shown: kind=ascii secret=1 .* action=go content=passwordAuto label=Go" "password action 2$" \
+    "shown: kind=email .* content=username" "shown: kind=phone .* action=search" "phone \"202-5550\" 8-8" "text 13 \"12345\" 5-5" \
+    "keys \"ab\"" "keys KEYCODE_DEL" "keys KEYCODE_ENTER" "shown: kind=text corrects=1 caps=none action=newline" "sent \"Hello\"" \
+    "hide true" "insets ime false 0" "animation from 0 to 900" "animation over at 900, steps: many" "message back before the keyboard, 1" \
+    "dialog bottom 1027" "named \"Bob\"" "named \"Ann\"" "hide false" "\[keyboard\] back$"; do
+  grep -qE -- "$want" "$log/keyboard.log" || fail "keyboard: $want" keyboard
+done
+[ "$(grep -c "\[keyboard\] back$" "$log/keyboard.log")" = 1 ] || fail "keyboard: back went to the app" keyboard
+echo "ok   keyboard checks"
+# NsdManager on Bonjour, within this Mac only: a service announced, found, resolved, connected to,
+# followed, a second one of the same name, and both gone.
+ANDROPKG_TEST_NSD=local ANDROPKG_TEST_SCRIPT="wait 6000; exit" run nearby "\[nearby\] done" $(apk nearby)
+for want in "resolver resolved .* attributes={empty=, path=/a b, raw=..ф} host=true network=true" "connected: hello from the service" \
+    "second announced Тест 1 – кухня \(2\)" "follower lost" "bad start failed http error=6" "patient stopped" "\[nearby\] quiet"; do
+  grep -qE -- "$want" "$log/nearby.log" || fail "nearby: $want" nearby
+done
+grep -qE "\[nearby\] (WRONG|FAILED)" "$log/nearby.log" && fail "nearby: see WRONG/FAILED" nearby
+echo "ok   nearby checks"
+# Speech: iOS's voices as TextToSpeech's engine (their words as they are said, a stop, files that are
+# shorter when they speak faster), without a sound; SpeechRecognizer and the dialog of
+# RecognizerIntent with a pretend recognizer, and when nobody says anything. What an app finds of its
+# own services and receivers through the package manager.
+ANDROPKG_TEST_SPEECH="hello big world" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run speech "\[speech\] done" $(apk speech)
+for want in 'queries: Parts\$High0,Parts\$Low-500 best=Parts\$High0 meta=low receivers=Parts\$Heard0 by name=Parts\$Low0 none=0 elsewhere=0' \
+    "engine: status=0 engines=1 default=true voices>5=true voice=true" "languages: 1,1,0,0,-2, set=0 ru_RU set=1 en_GB voice=0 true english=1" \
+    "speak: start a, range 0-5, range 6-9, range 10-15, done a, start b, done b speaking=true" \
+    "stop: began=true stopped=true speaking=false" "file: seconds=true twice as fast=true" "old check: result=1 eng-USA=true" \
+    "recognizer: available=true dialog=1 heard: ready, sound, begins, .*\[hello big world\], ends, results \[hello big world, HELLO BIG WORLD\] 2" \
+    "one result: ready, sound, begins, ends, results \[hello big world\] 1" "no such language: error 12" "cancelled: ready, sound(, begins)?$" \
+    "from a file: ready, .*results \[hello big world, HELLO BIG WORLD\] 2" "dialog: result=-1 \[hello big world, HELLO BIG WORLD\]"; do
+  grep -qE "\[speech\] $want" "$log/speech.log" || fail "speech: $want" speech
+done
+ANDROPKG_TEST_SPEECH="" ANDROPKG_TEST_SCRIPT="wait 90000; exit" run speech-silence "\[speech\] done" $(apk speech)
+for want in "recognizer: .* heard: ready, sound, error 6" "from a file: ready, sound, error 6" "dialog: result=1 null"; do
+  grep -qE "\[speech\] $want" "$log/speech-silence.log" || fail "speech: $want" speech-silence
+done
+echo "ok   speech checks"
+# ContactsContract on (pretend) contacts of iOS: lists, numbers, who calls, search, photos, business
+# cards; a contact made, changed and deleted; one picked, and a number. Then without the permission:
+# only the contact that the user picks, until iOS has asked.
+ANDROPKG_TEST_HOST="pick-contact=A1,+1 415 555 0102;new-contact=C3" ANDROPKG_TEST_SCRIPT="wait 30000; exit" \
+  run contacts "\[contacts\] done" $(apk contacts)
+for want in "list: Ada Lovelace/1/Lovelace, Ada/40/A \| Pizza Place/1/Pizza Place/30/P \| Юрий Алексеевич Гагарин/1/Гагарин, Юрий/40/Ю" \
+    "numbers: .*Ada Lovelace/\+1 415 555 0102/3/null/\+14155550102 \| .*/8 \(916\) 555-01-08/0/Звёздный/" "one's: \+1 415 555 0102$" \
+    "name: Юрий/Алексеевич/Гагарин" "birthdays: Ada Lovelace/1815-12-10" "address: Ленинский пр., 1~Москва/Москва/Ленинский пр., 1" \
+    "who calls: Ada Lovelace/2; Ada Lovelace/3; Pizza Place/12; ; $" \
+    "search: Ada Lovelace; Юрий Алексеевич Гагарин; Ada Lovelace; Pizza Place; Pizza Place; ; .*0101 \| .*0102; ada@example.com; Ada Lovelace" \
+    "photo: 8x8 ffff0000, 8x8 ffff0000, 8x8 ffff0000, 8x8 ffff0000, 74 bytes, none=null" \
+    "card: vnd.android.cursor.item/contact true true true same=true" "sections: \[A, P, Ю\]\[1, 1, 1\]" "limits: .* \| .*; groups ; me ; directories 0" \
+    "new: 5 Grace Brewster Hopper 4x4 ff00ff00 Grace Brewster Hopper \| \+1 212 555 0133 \| grace@example.com" "told: change" \
+    "changed: 1 1 1 1 Grace Brewster Murray \| \+1 212 555 0134; starred Grace Brewster Murray" "gone: 1  3" "pick: Ada Lovelace" \
+    "pick a number: vnd.android.cursor.item/phone_v2 \+1 415 555 0102/Ada Lovelace" "add: Pizza Place"; do
+  grep -qE "\[contacts\] $want" "$log/contacts.log" || fail "contacts: $want" contacts
+done
+grep -qF 'new-contact json={"name":{"given":"Alan","family":"Turing"},"phones":[{"v":"+44 20 7946 0000","t":3}]}' "$log/contacts.log" ||
+  fail "contacts: what the new contact's screen is given" contacts
+ANDROPKG_TEST_CONTACTS=ask ANDROPKG_TEST_HOST="pick-contact=A1,+1 415 555 0102;new-contact=C3" ANDROPKG_TEST_SCRIPT="wait 30000; exit" \
+  run contacts-ask "\[contacts\] done" $(apk contacts)
+for want in "denied: SecurityException" "picked without it: Ada Lovelace" "permissions \[0, 0\]" "list: Ada Lovelace.*Pizza Place.*Гагарин"; do
+  grep -qE "\[contacts\] $want" "$log/contacts-ask.log" || fail "contacts: $want" contacts-ask
+done
+echo "ok   contacts checks"
+# CalendarContract on (pretend) calendars of iOS, after iOS has asked: calendars, an event with its
+# reminders and guests, a series and its occurrences, whole days, search; events made, changed and
+# deleted, a series with exceptions, other years, a calendar of the app's own; iOS's screens.
+ANDROPKG_TEST_CALENDAR=ask ANDROPKG_TEST_HOST="new-event=E1|;show-event=;open=" ANDROPKG_TEST_SCRIPT="wait 60000; exit" \
+  run calendar "\[calendar\] done" $(apk calendar)
+for want in "refused: SecurityException$" "asked: 2 0 0$" \
+    "calendars: \[Home iCloud com.apple.caldav 700 1 1; Holidays Subscribed com.apple.subscribed 200 1 0\]$" \
+    "event: Dentist Main St 1 Bring the card Europe/Berlin 0 1 ada@example.com 1 1 Home 1 03-02 09:00 03-02 10:00 ff1badf8 vnd.android.cursor.item/event$" \
+    "reminders: \[30 1; 1440 1\]$" "guests: \[Ada ada@example.com 1 2 Dentist; Bob bob@example.com 3 1 Dentist\]$" \
+    "series: \[FREQ=WEEKLY;COUNT=6;BYDAY=MO,WE P900S null\]$" \
+    "agenda: \[Spring 03-02 00:00, Dentist 03-02 09:00, Стендап 03-02 10:00, Стендап 03-04 10:00, .*, Стендап 03-18 10:00\]$" \
+    "whole days: \[Spring 2461102 2461103 0 1440 1\]$" "minutes: true true 60$" "search: \[Dentist\]\[Dentist\]\[\]$" \
+    "made: 3 Lunch Café dev.andropkg.test.calendar 1 1 Europe/Berlin \[10; 60\] \[Lunch 03-05 11:00\]$" "told: true$" \
+    "changed: 1 1 Long lunch Café 03-05 13:30 \[10\]$" "own things: \[color blue\] 1 \[Eve 1 Long lunch\]$" "removed: 1 \[\] \[\]$" \
+    "new series: FREQ=DAILY;UNTIL=20260405T235959Z.* P5400S null \[Gym 04-01 16:00, Gym 04-03 16:00, Gym 04-04 16:00, Gym 04-05 16:00\]$" \
+    "one less: true \[Gym 04-01 16:00, Gym 04-04 16:00, Gym 04-05 16:00\]$" \
+    "one other: Pool true 04-04 16:00 04-04 18:00 04-04 19:30 \[Gym 04-01 16:00, Pool 04-04 18:00, Gym 04-05 16:00\]$" \
+    "series removed: 1 \[\]$" "whole day made: \[Trip 2461162 2461163\] 1$" "long ago: \[Moon 07-20 20:00\] Moon 1$" "read only: null \[\]$" \
+    "wrong: Event values must include an eventTimezone; Only sync adapters may write to calendars$" \
+    "new calendar: 1 \[Checks Tests LOCAL tests\] Checks ff00ff00 1 \[\]$" "new event's screen: true -1 Dentist$" "closed: true 0 null$" \
+    "event's screen: true 0 null$" "day's screen: true 0 null$"; do
+  grep -qE "\[calendar\] $want" "$log/calendar.log" || fail "calendar: $want" calendar
+done
+for want in '"title":"Concert","location":"Hall","start":1780336800000,"end":1780344000000,"allDay":false' \
+    '"title":"Holiday","start":1780358400000,"end":1780444800000,"allDay":true' 'show-event json={"id":"E1"}' 'open url=calshow:794134800'; do
+  grep -qF "$want" "$log/calendar.log" || fail "calendar: the screen's $want" calendar
+done
+echo "ok   calendar checks"
+# ShortcutManager: the manifest's shortcuts and the app's own, as the quick actions of the icon; one
+# is chosen (its activities, one over the other), and one that is no more. The next launch has them
+# still, and starts with the one chosen.
+rm -rf "$root/build/android-root/data/app/shortcuts"
+ANDROPKG_TEST_SCRIPT="wait 1500; link andropkg-shortcut:compose; wait 1200; back; wait 800; link andropkg-shortcut:gone; wait 500; exit" \
+  run shortcuts "\[shortcuts\] done" $(apk shortcuts)
+for want in "before: compose/Compose/0m!, off/Compose/1m-!; $" "set: true a/Alpha/0d, b/Beta/1d$" "add: true c/Gamma/0d, a/Alpha/1d, b/Beta/2d$" \
+    "update: true c/Gamma/0d, a/Alef/1d, b/Beta/2d$" "push: 14 true" "too many: IllegalArgumentException" "manifest's: IllegalArgumentException" \
+    "no label: IllegalArgumentException" "remove: two/Two/" "pin: false false true 0" "limits: 15 false true" \
+    "page dev.andropkg.test.COMPOSE nobody 0"; do
+  grep -qE "\[shortcuts\] $want" "$log/shortcuts.log" || fail "shortcuts: $want" shortcuts
+done
+grep -qF 'quick actions [{"id":"compose","title":"Compose a new mail"},{"id":"two","title":"Two"}]' "$log/shortcuts.log" || fail "shortcuts: quick actions" shortcuts
+grep -q "no shortcut gone" "$log/shortcuts.log" || fail "shortcuts: one that is gone" shortcuts
+ANDROPKG_LINK="andropkg-shortcut:two" ANDROPKG_TEST_SCRIPT="wait 1500; exit" run shortcuts-chosen "\[shortcuts\] page open.two two 1099511627776" $(apk shortcuts)
+grep -q "\[shortcuts\] main" "$log/shortcuts-chosen.log" && fail "shortcuts: the main activity came first" shortcuts-chosen
+ANDROPKG_TEST_SCRIPT="wait 1500; exit" run shortcuts-again "\[shortcuts\] kept: ntwo .MainActivity Intent" $(apk shortcuts)
+echo "ok   shortcuts checks"
+# PDFs: written with Skia, read with CoreGraphics (placed, clipped, turned; broken and locked ones).
+# Documents printed: laid out for the paper asked for or the country's, shown by the host once made
+# (printed, closed, and one that the app cannot lay out); a web page's; an activity for a result
+# through its IntentSender.
+ANDROPKG_TEST_HOST="print=printed||printed" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run print "\[print\] done" $(apk print)
+layout="layout (8270x11690|8500x11000) 300dpi 200 color 2 preview false"
+for want in "written: 2 pages, %PDF- small=true$" "read: 2 pages, 0:595x842, 1:400x300, scaled=true$" \
+    "shown: red ffff0000 magenta ffff00ff white ffffffff gradient true text true below 0; second ffffff00 ffffffff ffffff00$" \
+    "placed: ffff0000 ffff0000 ffffffff; ffffff00 ffffffff; ffffff00 0$" "turned page: 80x160 ffff0000 ffff0000 0 scaled=false$" \
+    "not a PDF: IOException$" "locked: SecurityException$" "feature: true true$" \
+    "printed: true Report; start; layout 8270x5830 300dpi 200 color 1 preview false; write true; finish; completed=true$" \
+    "canceled: start; $layout; write true; finish; canceled=true$" "failed: start; $layout; finish; failed=true; jobs 3 same=true$" \
+    "web page: finish; (595x841|612x792) more=true blue=true margin ffffffff; completed=true$" "sender: result 5 -1 yes$"; do
+  grep -qE "\[print\] $want" "$log/print.log" || fail "print: $want" print
+done
+grep -q "host request print file=.*[.]pdf name=Report output=gray landscape=1" "$log/print.log" || fail "print: what the host was told" print
+echo "ok   print checks"
+# The media library: pending items, the trash, favorites, the questions before changes (each kind
+# answered yes, and a deletion refused first), many items at once, scans, thumbnails and covers.
+ANDROPKG_TEST_HOST="media=yes|yes|yes|yes|yes||yes" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run library "\[library\] done" $(apk library)
+for want in "pending: \[\] 1 a.png; 1 \[a.png\] 0 64 48$" "observed: yes$" "many: \[a.png b.png c.png\] 2 a renamed$" \
+    "renamed: 1 \[a.png b.png d.png\] truefalse$" "not an item: refused$" "write: -1 true$" \
+    "trash: -1 true \[d.png\] \[a.png b.png\] \[a.png b.png d.png\] [.]trashed-N-a.png 1 image/png 64 30 days$" \
+    "restored: -1 true \[a.png b.png d.png\] \[\] true 0 null$" "favorite: -1 true \[e.png\] 1 0; -1 true \[\]$" \
+    "not deleted: 0 false \[a.png d.png e.png\]$" "deleted: -1 true \[d.png\] gone \[d.png\] true$" "scanned: f.png \[d.png f.png\]$" \
+    "picture: 32x24 true$" "video: 106x80 true true$" \
+    "cover: Library tone Library album Library artist 80x80 true 80x80 true 80x80 true$" "cleaned: 2 \[\] 0 true$"; do
+  grep -q "\[library\] $want" "$log/library.log" || fail "library: $want" library
+done
+grep -q "host request media what=delete kind=image count=2 app=Library" "$log/library.log" || fail "library: what the user is asked" library
+echo "ok   library checks"
+# Bluetooth LE with pretend devices: scans (all, first match, batches, an intent), discovery, a bond,
+# a connection with everything a GATT client does, a device that hangs up; a later launch knows the
+# device and stays with it (autoConnect). The app as a device: it advertises a service of its own,
+# which a pretend guest uses. Then without the permission, and with the radio off.
+rm -rf "$root/build/android-root/data/app/bluetooth"
+ANDROPKG_TEST_SCRIPT="wait 9000; exit" run bluetooth "\[bluetooth\] done" $(apk bluetooth)
+ANDROPKG_TEST_SCRIPT="wait 3000; exit" run bluetooth-again "\[bluetooth\] done" $(apk bluetooth)
+grep -qE "\[bluetooth\] (WRONG|FAILED)" "$log/bluetooth.log" && fail "bluetooth: see WRONG/FAILED" bluetooth
+grep -qE "\[bluetooth\] (WRONG|FAILED)" "$log/bluetooth-again.log" && fail "bluetooth: see WRONG/FAILED" bluetooth-again
+for want in "device type=2 bond=10 address true" "discovering true" "broadcast FOUND Pulse 7 rssi=-50" "broadcast BOND_STATE_CHANGED Pulse 7 12" \
+    "connected 1 state=2" "service 6e400001-b5a3-f393-e0a9-e50e24dcca9e #[0-9]+ type=0 includes=1" "2a37-0000-1000-8000-00805f9b34fb #[0-9]+ properties=16 2901 2902" \
+    "quiet: gatt wrote descriptor 2902 status=0" "broadcast ACL_DISCONNECTED Pulse 7" "server true" \
+    "data advertising failed 5" "guest executes true a value that is too long for one packet of the guest" "told 3 status=0" \
+    "guest state 0 status=0 now=false" "nobody comes"; do
+  grep -qE -- "\[bluetooth\] +(characteristic 0000)?$want" "$log/bluetooth.log" || fail "bluetooth: $want" bluetooth
+done
+for want in 'sees "[^"]+" A1B20001' "0002 is What the notes say, and it takes three packets to say it. \(0\)" "wrote A1B20002.* \(0\)" \
+    "wrote A1B20002.* at length \(128\)" "0003 says news 3" 'sees "" 180D'; do
+  grep -qE -- "bluetooth guest: .*$want" "$log/bluetooth.log" || fail "bluetooth guest: $want" bluetooth
+done
+for want in "again Pulse 7 bond=12 bonded=true" "again state 0 status=19" "quiet"; do
+  grep -qE -- "\[bluetooth\] $want" "$log/bluetooth-again.log" || fail "bluetooth: $want" bluetooth-again
+done
+ANDROPKG_TEST_BLUETOOTH=denied ANDROPKG_TEST_SCRIPT="wait 1500; exit" run bluetooth-denied "\[bluetooth\] scan failed 2" $(apk bluetooth)
+ANDROPKG_TEST_BLUETOOTH=off ANDROPKG_TEST_SCRIPT="wait 2500; exit" run bluetooth-off "\[bluetooth\] enable -1 enabled=true" $(apk bluetooth)
+echo "ok   bluetooth checks"
 # Intents for system apps, answered by ANDROPKG_TEST_HOST in the host's place: links, a sign-in
 # page that comes back through the app's scheme (the user in another iOS app meanwhile), sharing,
 # viewing, mail, maps, and the Storage Access Framework. A second launch still has its document.
 docs="$log/docs"; mkdir -p "$docs/folder"; echo "chosen text" >"$docs/chosen.txt"; : >"$docs/notes.txt"; echo x >"$docs/folder/a.txt"
 rm -rf "$root/build/android-root/data/app/intents"
-host="can-open=tg;auth@1500=dev.andropkg.test.intents:/callback?code=42;open-documents=$docs/chosen.txt;create-document=$docs/notes.txt;open-tree=$docs/folder"
+host="can-open=tg;auth@1500=dev.andropkg.test.intents:/callback?code=42"
+# (A sign-in that returns through a web link: the pages that the browser goes to, up to the app's.)
+host="$host;signin=https://login.example.org/next,https://app.example.com/signin/other,https://app.example.com/signin/done?code=77"
+host="$host;open-documents=$docs/chosen.txt;create-document=$docs/notes.txt;open-tree=$docs/folder"
 ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_SCRIPT="wait 200; bg; wait 400; fg; wait 4500; exit" \
   run intents "test: script done" $(apk intents)
 for want in "[intents] browser full=true signatures=1 label=Safari icon=true" \
@@ -208,6 +632,11 @@ for want in "[intents] browser full=true signatures=1 label=Safari icon=true" \
             "[intents] no store: ActivityNotFoundException" "request browse url=https://example.com/page?a=1" \
             "request browse tab=1 url=https://example.com/page?a=1" "request auth scheme=dev.andropkg.test.intents url=" \
             "[intents] redirect android.intent.action.VIEW code=42" "[intents] signin result=0" \
+            "request signin url=https://login.example.org/authorize?client_id=x&redirect_uri=https%3A%2F%2Fapp.example.com%2Fsignin%2Fdone&state=1" \
+            "the browser at https://login.example.org/next: goes on" "the browser at https://app.example.com/signin/other: goes on" \
+            "the browser at https://app.example.com/signin/done?code=77: app" \
+            "[intents] redirect android.intent.action.VIEW code=77" "[intents] weblink result=0" \
+            "request browse url=https://login.example.org/shared?url=https%3A%2F%2Fapp.example.com%2Fsignin%2Fdone" \
             "request share text=Hello, мир 👋 subject=Тема" "/andropkg-shared/1/Отчёт 2.txt" \
             "[intents] provider read, on main=false" "/andropkg-shared/0/Отчёт 3.txt" \
             "request open url=mailto:a@example.com?subject=Hi%20%26%20bye&body=100%25" \
@@ -223,6 +652,64 @@ grep -qE "\[intents\] (WRONG|FAILED)" "$log/intents.log" && fail "intents: see W
 ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_SCRIPT="wait 500; exit" run intents-again \
   "\[intents\] persisted document read=true write=true \"chosen text\"" $(apk intents)
 echo "ok   intents checks"
+# WebView (WKWebView, off screen here): the app's own pages, a website served by the app itself, errors.
+run web "\[web\] done" $(apk web)
+for want in "package com.google.android.webview storage=true database=false scripts default=false" \
+    "report typeof=number a\+b looper=true" "report caught Java exception was raised" "console WARNING careful 7 line=6" \
+    "console ERROR Uncaught ReferenceError.* line=7" "title sum=5 echo=java:hi é😀" "finished https://andropkg.test/" \
+    "inline url=https://history.test/ title=sum=5 echo=java:hi é😀 progress=100" "visited https://history.test/" \
+    "data \"100% déjà\" url=data:text/html,<p>100%25" "asset \"asset page,Привет,rgb\(1, 2, 3\),app.js,module,6\"" \
+    "next asset \"secondrgb\(1, 2, 3\)\" url=file:///android_asset/www/second.html" "asset again \"asset pageapp.js\"" \
+    "asset after a website \"asset pageapp.js\"" \
+    "error -1 net::ERR_ACCESS_DENIED main=true file" "file not allowed: Webpage not available" "file read 0" \
+    "error -1 net::ERR_FILE_NOT_FOUND main=true file" "own intercepted 201 1 POST b main=false own=yes resources=true" \
+    "through the app \"new cookie=moved=1 /new\"" "cookies removed true left=false" \
+    "headers \"GET x-app=yes agent=Test/1.0 cookie=app=1\"" "cookie app=1; site=1" "override SITE/new redirect=true main=true" \
+    "moved to \"new\" url=SITE/new from=SITE/old" "posted \"POST application/x-www-form-urlencoded a=1&b=%20\"" \
+    "http error 404 Not Found main=true" "missing missing" "password for 127.0.0.1 \"the realm\" first=true" "secret secret" \
+    "download /file application/octet-stream 10 attachment; filename=\"data.bin\" agent=Test/1.0" \
+    "dialog \"sure\?\" OK" "dialogs \"answertrue\"" "certificate of localhost untrusted=true" "not trusted links" "trusted new" \
+    "override mailto:a@example.com redirect=false main=true" "error -10 net::ERR_UNKNOWN_URL_SCHEME main=true nobody" \
+    "followed to new" "back at links" "window \"new\" SITE/new" "window closed true" \
+    "history size>3=true current=links next=new back=true,false forward=true" "restored .* size=true" "cleared back=false" \
+    "long content=true up=false down=true" "page at (399|400) view at (399|400) up=true" "view follows to 70[01]" "found 2 done=true" \
+    "as high as the page: 123" "no scripts: \"quiet" "error -1 net::ERR_CLEARTEXT_NOT_PERMITTED main=true http" \
+    "error -6 net::ERR_CONNECTION_REFUSED main=true http" "session cookies: s=1; k=2 -> k=2 true"; do
+  grep -qE "\[web\] $want" "$log/web.log" || fail "web: $want" web
+done
+echo "ok   web checks"
+# An app and its pages talk: ports, and what androidx.webkit looks for in the WebView package.
+ANDROPKG_TEST_SCRIPT="wait 9000; exit" run webmessages "\\[webmsg\\] done" $(apk webmessages)
+for want in "given: IllegalStateException Port is already closed or transferred; IllegalStateException Port is already transferred; IllegalStateException Port is already closed or transferred; IllegalStateException Port is already started; IllegalStateException Source port cannot be transferred" \
+    "port: hello anyone origin=[] ports=1 same=true ports=null main=true" "port: page: before 6" \
+    "port: page: Привет 👋 \"q\" \\ | end 21" "port: take this same=true ports=1" "second port: yours: for you" \
+    "port: through your port" "without ports: \"this origin -1\"" "closed: IllegalStateException Port is already closed or transferred; again: nothing" \
+    "app: early on ports" "app: from it: in the port" "features: true true true false" "converted: true" \
+    "compat of a port: from the framework's" "compat port: hello compat" "compat port: bytes:é bytes back" "bytes in the page: \"bytes5\"" \
+    "the first page: through yours: a page's port" "rules: IllegalArgumentException allowedOriginRules https:// is invalid;" \
+    "listener: threw TypeError origin=https://main.test main=true" "listener: from main.test origin=https://main.test main=true ports=1" \
+    "listener: twice origin=https://main.test" "listener: bytes:bytes origin=https://main.test" "listener: port heard a word origin=https://main.test" \
+    "listener: from in.example.com origin=https://in.example.com main=false ports=1" "listener: heard one origin=https://in.example.com main=false" \
+    "a reply for each frame: true" "title: object,undefined,for all0," "then: undefined,undefined,,"; do
+  grep -qF "$want" "$log/webmessages.log" || fail "webmessages: $want" webmessages
+done
+grep -qE "too late|listener:.*else.test|is not there|a page that is gone" "$log/webmessages.log" && fail "webmessages: something that should not be" webmessages
+echo "ok   webmessages checks"
+# What the app draws over a page (the page is seen where the picture is "clear"), whose touches are whose.
+ANDROPKG_TEST_LAYERS=1 ANDROPKG_TEST_SCRIPT="wait 4000; pixel 450,900; pixel 650,1350; pixel 250,1350; web 450,300; tap 450,300; \
+wait 700; web 250,1350; tap 250,1350; wait 500; web 450,900; hold 450,900; wait 400; web 650,1350; tap 650,1350; wait 1200; \
+pixel 450,400; pixel 450,1000; web 450,301; tap 450,300; wait 900; pixel 450,901; web off; tap 450,300; wait 1500; pixel 450,902; \
+wait 1500; pixel 450,903; wait 2500; pixel 450,904; web 450,1200; swipe 450,1500,450,600" \
+  run web-layers "\[web\] layers done" $(apk web)
+for want in "450,900 = 000000 clear" "650,1350 = 0000ff$" "250,1350 = 008000 translucent" "450,300 is the page's" \
+    "hit 7 https://layers.test/link" "250,1350 is the page's" "quiet view touched" "long click 0" "650,1350 is the app's" \
+    "dialog shown" "450,400 = 000000 translucent" "450,1000 = 00ff00$" "450,301 is the app's" "dialog gone" "450,901 = 000000 clear" \
+    "link https://layers.test/link" "translucent over a colour" "450,902 = 000000 clear" "translucent over a view" \
+    "450,903 = ffff00$" "picture ffff0000" "450,904 = 000000 clear" "450,1200 is the page's" "the list scrolls"; do
+  grep -qE "$want" "$log/web-layers.log" || fail "web layers: $want" web-layers
+done
+[ "$(grep -c "touches kept from the page" "$log/web-layers.log")" = 3 ] || fail "web layers: touches kept from the page" web-layers
+echo "ok   web layers checks"
 # Multi-touch: a two-finger pinch (POINTER_DOWN/UP, moves with both fingers, ScaleGestureDetector).
 ANDROPKG_TEST_SCRIPT="wait 1500; pinch 540,1200,200,700; wait 500; exit" run touch \
   "TouchTest.*pointers=2 pointerDown=1 pointerUp=1 twoFingerMoves=true zoomed=true" $(apk touch)
@@ -261,5 +748,90 @@ for want in "\[glsv\] center=ff00ff error=0" "\[glsv\] fps=(5[5-9]|6[0-5])" "tes
   grep -qE "$want" "$log/glsurface.log" || fail "glsurface: $want" glsurface
 done
 echo "ok   glsurface checks"
+# Pictures shared by Java, native code and OpenGL: HardwareBuffer (planes, sockets, bitmaps), ImageReader
+# and ImageWriter, HardwareBufferRenderer, EGL images, OpenGL frames with alpha in readers and views, and
+# copies of the screen (PixelCopy, TextureView.getBitmap). ES 3 and ETC1 only on iOS.
+scripts/prepare-native-libs.sh build/apps/frames.apk build/android-root/data/app/frames/lib macos >/dev/null
+ANDROPKG_GLES2_ONLY=1 ANDROPKG_TEST_SCRIPT="wait 5000; pixel 100,560; pixel 100,660; pixel 320,560; pixel 320,660; pixel 540,560; pixel 540,660; exit" \
+  run frames "test: script done" $(apk frames)
+for want in "native buffers: allocated=1 stride=1 fill=0 pixel=302010ff info=0:4:1 socket=0:0 same=1 pixel=302010ff kept=302010ff packets=5:5:hello:5:0 descriptor=x yuv=3 strides=1:1:2 chroma=1 blob=ok empty=1 supported=1" \
+    "java buffer: 64x48 format=1 layers=1 usage=true pixel=ff336699 parcel=ff336699 id=true closed=true kept=ff336699 supported=true" \
+    "bitmap of a buffer: ARGB_8888 40x30 ffaa5511 same=true drawn=ffaa5511 native=0 aa5511ff" \
+    "buffer of a bitmap: 20x10 ff0a141e" "reader: 80x60 ff112233 bitmap ff112233 private ff445566 planes=0" \
+    "writer: format=0 max=2 50/100/150@1000 100/100/150@2000 150/100/150@3000 rgba 16x16 11223344" \
+    "camera to encoder: taken ff908070" "writer released true" "renderer: status=0 fence=true true ff101010 ffee2211" \
+    "es2: es=2 asked=2 npot=1:cc6633ff gray=808080ff bgra=1:cc6633ff vao=1 derivatives=1 error=0" \
+    "images 2: egl=111 gl=1 fbo=1 cleared=0000ffff sampled=cc8844ff external=cc8844ff yuv=1 error=0 unbound=502 destroyed=11" \
+    "gl to a reader: 60x40 swapped=1 error=0 ff0000ff 80800000" "gl to views: 200x200 swapped=1 error=0 fps=" \
+    "gl in a texture view: ffff0000 800000ff" "texture view: 200x100 ffff0000 ff0000ff small ffff0000 ff0000ff" \
+    "copy of the window: 0 ff20a040" "copy of a surface: 0 ffff00ff ff00ffff" "copy of a gl view: 0 ffff0000 ff000080" \
+    "copy of a part: 0 " "\[frames\] done"; do
+  grep -qF "$(echo "$want" | sed 's/\\//g')" "$log/frames.log" || fail "frames: $want" frames
+done
+for want in "100,560 = ff0000" "100,660 = 000080" "320,560 = ff0000" "320,660 = 7f7f80" "540,560 = ff0000" "540,660 = 7f7f80"; do
+  grep -q "test: pixel $want" "$log/frames.log" || fail "frames: pixel $want" frames
+done
+grep -q "unimplemented NDK function" "$log/frames.log" && fail "frames: unimplemented function called" frames
+echo "ok   frames checks"
+# The NDK's media library: a film (its frames get brighter, the top quarter is white, turned by 90
+# degrees) encoded, written, read and decoded with buffers, surfaces and callbacks.
+scripts/prepare-native-libs.sh build/apps/ndkmedia.apk build/android-root/data/app/ndkmedia/lib macos >/dev/null
+ANDROPKG_TEST_SCRIPT="wait 9000; exit" run ndkmedia "test: script done" $(apk ndkmedia)
+for want in "; all=1 -5 1099511627776 1.5 2.25 7 hello abc 1,2,3,4 wrong type=0 missing=0 cleared=[]" \
+    "encode: named=1 configure=0 input=21:320x240 start=0 samples=30 end=1 track=0 of 1 video/avc stop=0,0 delete=0,0 written=1" \
+    "video/avc 320x240 rotation=90 duration=10 csd=1 file=video/mp4 none=1 select=0 first=0:1:0 size=1 sync=1 samples=30 after=-1,-1 seek=0 again=30 delete=0 custom=0:30 closed=1 path=0 missing=-10007" \
+    "decode: buffers=30 right=30 reader=0 surface=30 images=30 right=30 planes=3" "uv=1,1" "thread=1 rendered=1" \
+    "play: frames=30 rendered=30" "view: 240x320 right=true left=false top=false bottom=false" \
+    "images: bad=-10004 32x24 format=1 max=2 empty=-30001 next=0 fence=-1 second=0 third=-30002 pixels=ff0000ff,ff00ff00" \
+    "latest=0:ff445566 buffer=32x24:1 private=-10002" "done=1 all=1 loud=1 1:44100 formats=1 errors=0 delete=0" \
+    "samples=5 config=1 end=1 persistent=0 window=320x240 parameters=0 signal=0 samples=5 config=1 end=1" \
+    "wrong: codec=1 type=1 early=1,1 drm=0,0 crypto=2:1:1:40 muxer=1" "[ndkmedia] done"; do
+  grep -qF "$want" "$log/ndkmedia.log" || fail "ndkmedia: $want" ndkmedia
+done
+grep -q "unimplemented NDK function" "$log/ndkmedia.log" && fail "ndkmedia: unimplemented function called" ndkmedia
+echo "ok   ndkmedia checks"
+# The NDK's cameras on the test camera: preview (upright on the view, as the sensor sees it in YUV), a
+# photo, bursts, what is aborted, sessions that replace each other, a camera taken over.
+scripts/prepare-native-libs.sh build/apps/ndkcamera.apk build/android-root/data/app/ndkcamera/lib macos >/dev/null
+ANDROPKG_TEST_CAMERA=ask ANDROPKG_TEST_SCRIPT="wait 9000; exit" run ndkcamera "test: script done" $(apk ndkcamera)
+for want in "list: 0 n=2 [0: 0 facing=1 orientation=90 jpeg=1,4032x3024 yuv=15,1920x1440] tags=1,1 missing=-10004 copy=90 logical=0,0 [1: 0 facing=0 orientation=270" \
+    "unknown=-10001,1 available=2" "java: orientation=90 jpeg=1 null" "denied: -10013 null=1" \
+    "open: 0 id=0 unavailable=1 unknown=-10001 second=-10010" \
+    "requests: 0 intent=2 manual=-10001 set=0,0,0 type=-10001 tag=-10001 copy=90,2.0,1 tags=1 removed=-10004" \
+    "preview: 0 supported=0 device=1 ready=1 repeating=0,0 started=1 completed=1 wrong=0 af=4 focal=1 context=1 active=1 yuv=1,RGBW" \
+    "view: WRGB" "photo: 0 completed=1 ended=1 same=1 frame=1 format=100 planes=1 jpeg=1 goes on=1 stop=0 ended=1 ready=1 quiet=1" \
+    "jpeg: 1920x1440 RGBW" \
+    "sessions: prepared=0,1 burst=0,3 ended=1 abort=0 all=60 failed=1 ended=1 wrong=0 next=1 untargeted=-10001 stranger=-10001 new=0 closed=1 old=-10007 draws=0,1,0 ended=1 closed=2" \
+    "taken: 0 disconnected=1 errors=0 session=-10002 close=0 again=0 runs=1 closed=0 quiet=1 after=-10007" \
+    "close: available=1 open=0 unregistered=1" "[ndkcam] done"; do
+  grep -qF "$want" "$log/ndkcamera.log" || fail "ndkcamera: $want" ndkcamera
+done
+grep -q "unimplemented NDK function" "$log/ndkcamera.log" && fail "ndkcamera: unimplemented function called" ndkcamera
+echo "ok   ndkcamera checks"
+# An app's own layers (SurfaceControl, the NDK's ASurfaceControl): buffers, places, order, what is let go
+# of, callbacks, times to come; and windows that come and go, which leave no memory behind.
+scripts/prepare-native-libs.sh build/apps/layers.apk build/android-root/data/app/layers/lib macos >/dev/null
+looks="100,60=(2020a0|1f1fa0) 100,140=404040 300,60=ff0000 300,140=00ff00 450,100=00ff00 560,100=ff0000 700,60=ffff00 700,140=0000ff
+  840,40=ffff00 900,100=0000ff 960,100=404040 100,300=ff0000 300,260=00ff00 300,340=404040 440,260=00ff00 480,260=ff0000
+  540,240=00ff00 540,280=ff0000 500,350=ffff00 700,300=0000ff 900,300=00ff00 100,500=00ffff 200,1200=0000ff"
+pixels=""
+for at in $looks; do pixels="$pixels pixel ${at%=*};"; done
+for how in layers layers-cpu; do
+  if [ $how = layers-cpu ]; then export ANDROPKG_NO_GPU=1; fi
+  ANDROPKG_LOG_MEMORY=1 ANDROPKG_TEST_SCRIPT="wait 3000;$pixels tap 540,1800; wait 9000; exit" run $how "\[layers\] done" $(apk layers)
+  unset ANDROPKG_NO_GPU
+  for want in "view at 0,0 1000x1000" "canvas: 160x160 valid=true true" "buffer: committed=true" "released: 0 1" \
+      "transactions: valid=false true" "native: committed=1 completed=1 controls=5 known=1 latched=1 again=1" \
+      "later: waits=1 in time=1 early=0 both=2 in turn=1" "from java: 1" "on draw: true" "window: true"; do
+    grep -qF "$want" "$log/$how.log" || fail "$how: $want" $how
+  done
+  for at in $looks; do
+    grep -qE "pixel ${at%=*} = ${at#*=}" "$log/$how.log" || fail "$how: pixel $at" $how
+  done
+  grep -q "unimplemented NDK function" "$log/$how.log" && fail "$how: unimplemented function called" $how
+done
+last=$(grep -oE "device [0-9]+ MB" "$log/layers.log" | tail -1 | grep -oE "[0-9]+")
+[ -n "$last" ] && [ "$last" -lt 200 ] || fail "layers: closed windows keep GPU memory ($last MB)" layers
+echo "ok   layers checks ($last MB)"
 # Host lifecycle: iOS background/foreground pauses+stops and restarts+resumes the activity.
 ANDROPKG_TEST_BACKGROUND=1 run background "HelloTest.*onRestart" $(apk hello)

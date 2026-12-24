@@ -1,22 +1,106 @@
 package dev.andropkg.system;
 
+import android.graphics.Insets;
 import android.graphics.Point;
+import android.graphics.Rect;
+import android.os.IInterface;
+import android.util.Log;
 import android.view.Display;
+import android.view.DisplayCutout;
 import java.lang.reflect.Array;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * android.hardware.display.IDisplayManager: one built-in display, the iOS screen the app runs
- * on. Its geometry comes from system properties the host sets (andropkg.display.*).
+ * on. Its geometry comes from system properties the host sets (andropkg.display.*), for the way
+ * the device is normally held; DisplayRotation turns it.
  */
 final class DisplayManagerImpl {
-    final int width = intProp("andropkg.display.width", 1080);
-    final int height = intProp("andropkg.display.height", 2400);
+    final int naturalWidth = intProp("andropkg.display.width", 1080);
+    final int naturalHeight = intProp("andropkg.display.height", 2400);
     final int dpi = intProp("andropkg.display.dpi", 420);
     final float refreshRate = 60f;
     // System bars: the host's safe area (iOS status bar / Dynamic Island, home indicator), in
-    // pixels. Default (macOS dev loop): a 24 dp status bar, no navigation bar.
-    final int insetTop = intProp("andropkg.display.insetTop", dpi * 24 / 160);
-    final int insetBottom = intProp("andropkg.display.insetBottom", 0);
+    // pixels. Default (macOS dev loop): a 24 dp status bar, no navigation bar. Held sideways, an
+    // iPhone has no status bar and a lower home indicator.
+    private final int portraitTop = intProp("andropkg.display.insetTop", dpi * 24 / 160);
+    private final int portraitBottom = intProp("andropkg.display.insetBottom", 0);
+    private final int landscapeTop = intProp("andropkg.display.landscapeInsetTop", portraitTop);
+    private final int landscapeBottom = intProp("andropkg.display.landscapeInsetBottom", portraitBottom);
+    /** How far the Dynamic Island (or notch) and its surroundings reach into the screen; 0: none. */
+    private final int cutoutDepth = intProp("andropkg.display.cutout", 0);
+
+    // As the display is turned now (main thread; read anywhere).
+    volatile int rotation;  // Surface.ROTATION_*
+    volatile int sequence = 1;  // counts the turns (Configuration.seq)
+    volatile int width = naturalWidth, height = naturalHeight;
+    volatile int insetTop = portraitTop, insetBottom = portraitBottom;
+    volatile DisplayCutout cutout = cutout();
+
+    private final List<Object> callbacks = new ArrayList<>();  // IDisplayManagerCallback
+
+    void rotate(int to) {
+        boolean sideways = (to & 1) != 0;
+        rotation = to;
+        sequence++;
+        width = sideways ? naturalHeight : naturalWidth;
+        height = sideways ? naturalWidth : naturalHeight;
+        insetTop = width > height ? landscapeTop : portraitTop;
+        insetBottom = width > height ? landscapeBottom : portraitBottom;
+        cutout = cutout();
+    }
+
+    /** What an app window can use: the display without the navigation bar and the cutout. */
+    Rect appBounds() {
+        Rect r = new Rect(0, 0, width, height - insetBottom);
+        DisplayCutout c = cutout;
+        if (c != null) {
+            r.left = Math.max(r.left, c.getSafeInsetLeft());
+            r.top = Math.max(r.top, c.getSafeInsetTop());
+            r.right = Math.min(r.right, width - c.getSafeInsetRight());
+            r.bottom = Math.min(r.bottom, height - c.getSafeInsetBottom());
+        }
+        return r;
+    }
+
+    private DisplayCutout cutout() {
+        if (cutoutDepth <= 0) return null;
+        int half = dpi * 63 / 160;  // (the island is 126 points long)
+        Rect across = new Rect(width / 2 - half, 0, width / 2 + half, cutoutDepth);
+        Rect along = new Rect(0, height / 2 - half, cutoutDepth, height / 2 + half);
+        switch (rotation) {
+            case 1: return new DisplayCutout(Insets.of(cutoutDepth, 0, 0, 0), along, null, null, null);
+            case 2:
+                across.offset(0, height - cutoutDepth);
+                return new DisplayCutout(Insets.of(0, 0, 0, cutoutDepth), null, null, null, across);
+            case 3:
+                along.offset(width - cutoutDepth, 0);
+                return new DisplayCutout(Insets.of(0, 0, cutoutDepth, 0), null, null, along, null);
+            default: return new DisplayCutout(Insets.of(0, cutoutDepth, 0, 0), null, across, null, null);
+        }
+    }
+
+    public synchronized void registerCallback(Object callback) { registerCallbackWithEventMask(callback, 0); }
+    public synchronized void registerCallbackWithEventMask(Object callback, long mask) {
+        for (Object c : callbacks) if (((IInterface) c).asBinder() == ((IInterface) callback).asBinder()) return;
+        callbacks.add(callback);
+    }
+
+    /** Tells DisplayManager's listeners, and has the app's Display objects look again. */
+    void changed() {
+        List<Object> to;
+        synchronized (this) {
+            to = new ArrayList<>(callbacks);
+        }
+        for (Object c : to) {
+            try {
+                Hidden.call(c, "onDisplayEvent", Display.DEFAULT_DISPLAY, 2 /* EVENT_DISPLAY_CHANGED */);
+            } catch (RuntimeException e) {
+                Log.w("andropkg", "display listener", e);
+            }
+        }
+    }
 
     private static int intProp(String key, int def) {
         try {
@@ -35,7 +119,7 @@ final class DisplayManagerImpl {
     public Object getDisplayInfo(int displayId) {
         if (displayId != Display.DEFAULT_DISPLAY) return null;
         Object info = Hidden.newInstance(Hidden.cls("android.view.DisplayInfo"));
-        Object mode = Hidden.newInstance(Display.Mode.class, 1, width, height, refreshRate);
+        Object mode = Hidden.newInstance(Display.Mode.class, 1, naturalWidth, naturalHeight, refreshRate);
         Object modes = Array.newInstance(Display.Mode.class, 1);
         Array.set(modes, 0, mode);
         set(info, "layerStack", 0);
@@ -43,15 +127,17 @@ final class DisplayManagerImpl {
         set(info, "displayId", Display.DEFAULT_DISPLAY);
         set(info, "name", "Built-in Screen");
         set(info, "uniqueId", "local:0");
-        set(info, "appWidth", width);
-        set(info, "appHeight", height);
+        Rect app = appBounds();
+        set(info, "appWidth", app.width());
+        set(info, "appHeight", app.height());
         set(info, "smallestNominalAppWidth", Math.min(width, height));
         set(info, "smallestNominalAppHeight", Math.min(width, height));
         set(info, "largestNominalAppWidth", Math.max(width, height));
         set(info, "largestNominalAppHeight", Math.max(width, height));
         set(info, "logicalWidth", width);
         set(info, "logicalHeight", height);
-        set(info, "rotation", 0);
+        set(info, "rotation", rotation);
+        set(info, "displayCutout", cutout);
         set(info, "modeId", 1);
         set(info, "defaultModeId", 1);
         set(info, "renderFrameRate", refreshRate);
@@ -75,7 +161,7 @@ final class DisplayManagerImpl {
     }
 
     public int[] getDisplayIds(boolean includeDisabled) { return new int[] {Display.DEFAULT_DISPLAY}; }
-    public Point getStableDisplaySize() { return new Point(width, height); }
+    public Point getStableDisplaySize() { return new Point(naturalWidth, naturalHeight); }
     public boolean isUidPresentOnDisplay(int uid, int displayId) { return true; }
 
     private static void set(Object target, String field, Object value) {

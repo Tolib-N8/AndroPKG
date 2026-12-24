@@ -1,5 +1,6 @@
 package dev.andropkg.system;
 
+import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.ProviderInfo;
@@ -8,6 +9,7 @@ import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteQueryBuilder;
+import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
@@ -19,9 +21,17 @@ import android.util.Log;
 import android.webkit.MimeTypeMap;
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * The "media" content provider (MediaStore): an index of shared storage (/storage/emulated/0,
@@ -62,7 +72,7 @@ final class MediaStoreProvider {
                     + " album TEXT, album_id INTEGER, album_artist TEXT, composer TEXT, genre TEXT, genre_id INTEGER,"
                     + " track INTEGER, cd_track_number TEXT, disc_number TEXT, year INTEGER, duration INTEGER,"
                     + " bitrate INTEGER, width INTEGER, height INTEGER, orientation INTEGER DEFAULT 0,"
-                    + " owner_package_name TEXT, generation_added INTEGER, generation_modified INTEGER)");
+                    + " owner_package_name TEXT, generation_added INTEGER, generation_modified INTEGER, date_expires INTEGER)");
             db.execSQL("CREATE VIEW audio_media AS SELECT *, _id AS audio_id FROM files WHERE media_type=2");
             db.execSQL("CREATE VIEW images_media AS SELECT * FROM files WHERE media_type=1");
             db.execSQL("CREATE VIEW video_media AS SELECT * FROM files WHERE media_type=3");
@@ -71,12 +81,12 @@ final class MediaStoreProvider {
                     + " COALESCE(album_artist, artist) AS artist, artist_id, COUNT(*) AS numsongs,"
                     + " COUNT(*) AS numsongs_by_artist, MIN(year) AS minyear, MAX(year) AS maxyear,"
                     + " MIN(year) AS first_year, MAX(year) AS last_year, NULL AS album_art"
-                    + " FROM files WHERE media_type=2 GROUP BY album_id");
+                    + " FROM files WHERE media_type=2 AND is_trashed=0 AND is_pending=0 GROUP BY album_id");
             db.execSQL("CREATE VIEW artists AS SELECT artist_id AS _id, artist, artist AS artist_key,"
                     + " COUNT(DISTINCT album_id) AS number_of_albums, COUNT(*) AS number_of_tracks"
-                    + " FROM files WHERE media_type=2 GROUP BY artist_id");
+                    + " FROM files WHERE media_type=2 AND is_trashed=0 AND is_pending=0 GROUP BY artist_id");
             db.execSQL("CREATE VIEW genres AS SELECT genre_id AS _id, genre AS name FROM files"
-                    + " WHERE media_type=2 AND genre IS NOT NULL GROUP BY genre_id");
+                    + " WHERE media_type=2 AND is_trashed=0 AND is_pending=0 AND genre IS NOT NULL GROUP BY genre_id");
             db.execSQL("CREATE TABLE playlists (_id INTEGER PRIMARY KEY, name TEXT, _data TEXT,"
                     + " date_added INTEGER, date_modified INTEGER)");
             scan();
@@ -89,6 +99,7 @@ final class MediaStoreProvider {
         long t0 = System.currentTimeMillis();
         List<File> found = new ArrayList<>();
         walk(new File(ROOT), found, 0);
+        found.removeIf(f -> expires(f) > 0 && expires(f) < System.currentTimeMillis() / 1000 && f.delete());
         generation++;
         db.beginTransaction();
         try {
@@ -111,7 +122,7 @@ final class MediaStoreProvider {
         if (list == null || depth > 12) return;
         for (File f : list) {
             String name = f.getName();
-            if (name.startsWith(".")) continue;
+            if (name.startsWith(".") && !TRASHED.matcher(name).matches()) continue;
             if (f.isDirectory()) {
                 if (depth == 0 && name.equals("Android")) continue;  // app-private trees
                 if (new File(f, ".nomedia").exists()) continue;
@@ -120,6 +131,55 @@ final class MediaStoreProvider {
                 out.add(f);
             }
         }
+    }
+
+    // ---- the trash and favorites ----
+
+    /** Android's names for what is in the trash, which is gone at that time (in seconds). */
+    private static final Pattern TRASHED = Pattern.compile("[.]trashed-(\\d{1,12})-(.+)");
+    private static final long TRASH_SECONDS = 30 * 24 * 3600;
+    /** Paths in shared storage, one per line. (Android has them in its database, which is made anew here.) */
+    private static final File FAVORITES = new File(ROOT, "Android/.favorites");
+
+    private static long expires(File f) {
+        Matcher m = TRASHED.matcher(f.getName());
+        return m.matches() ? Long.parseLong(m.group(1)) : 0;
+    }
+
+    /** The name that the user knows. */
+    private static String displayName(File f) {
+        Matcher m = TRASHED.matcher(f.getName());
+        return m.matches() ? m.group(2) : f.getName();
+    }
+
+    private Set<String> favorites;
+
+    private synchronized Set<String> favorites() {
+        if (favorites == null) {
+            favorites = new LinkedHashSet<>();
+            try {
+                favorites.addAll(Files.readAllLines(FAVORITES.toPath(), StandardCharsets.UTF_8));
+            } catch (java.io.IOException e) {  // (none yet)
+            }
+        }
+        return favorites;
+    }
+
+    private void favorite(File from, File to, boolean on) {
+        if (from != null && from.equals(to) && isFavorite(from) == on) return;
+        boolean changed = from != null && favorites().remove(from.getPath().substring(ROOT.length() + 1));
+        if (on && to != null) changed |= favorites().add(to.getPath().substring(ROOT.length() + 1));
+        if (!changed) return;
+        try {
+            FAVORITES.getParentFile().mkdirs();
+            Files.write(FAVORITES.toPath(), favorites(), StandardCharsets.UTF_8);
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "media store: favorites not kept", e);
+        }
+    }
+
+    private boolean isFavorite(File f) {
+        return favorites().contains(f.getPath().substring(ROOT.length() + 1));
     }
 
     static String mime(String name) {
@@ -161,6 +221,11 @@ final class MediaStoreProvider {
         }
     }
 
+    /** The file is gone. */
+    synchronized void removed(File f) {
+        if (db != null) db.delete("files", "_data=?", new String[] {f.getPath()});
+    }
+
     private void index(File f) {
         String path = f.getPath();
         long modified = f.lastModified() / 1000;
@@ -171,13 +236,12 @@ final class MediaStoreProvider {
                 id = c.getLong(0);  // (apps hold on to it)
             }
         }
-        String name = f.getName();
+        String name = displayName(f);
         String mime = mime(name);
         int type = mediaType(mime);
         String parent = f.getParent();
         String rel = parent.length() > ROOT.length() ? parent.substring(ROOT.length() + 1) + "/" : "";
         ContentValues v = new ContentValues();
-        if (id != 0) v.put("_id", id);
         v.put("_data", path);
         v.put("_display_name", name);
         v.put("_size", f.length());
@@ -185,15 +249,14 @@ final class MediaStoreProvider {
         v.put("media_type", type);
         int dot = name.lastIndexOf('.');
         v.put("title", dot > 0 ? name.substring(0, dot) : name);
-        v.put("date_added", modified);
         v.put("date_modified", modified);
         v.put("datetaken", f.lastModified());
         v.put("relative_path", rel);
         v.put("bucket_id", parent.toLowerCase(Locale.ROOT).hashCode());
         v.put("bucket_display_name", new File(parent).getName());
         v.put("is_download", rel.startsWith("Download/") ? 1 : 0);
-        v.put("generation_added", generation);
         v.put("generation_modified", generation);
+        flags(f, v);
         if (type == TYPE_AUDIO) audioTags(f, v);
         if (type == TYPE_IMAGE) {
             BitmapFactory.Options o = new BitmapFactory.Options();
@@ -205,7 +268,20 @@ final class MediaStoreProvider {
                 if ("image/jpeg".equals(mime)) v.put("orientation", exifRotation(path));
             }
         }
-        db.insertWithOnConflict("files", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+        if (id != 0) {  // (what the app said about it stays: pending, for one)
+            db.update("files", v, "_id=" + id, null);
+            return;
+        }
+        v.put("date_added", modified);
+        v.put("generation_added", generation);
+        db.insert("files", null, v);
+    }
+
+    private void flags(File f, ContentValues v) {
+        long expires = expires(f);
+        v.put("is_trashed", expires > 0 ? 1 : 0);
+        v.put("date_expires", expires > 0 ? expires : null);
+        v.put("is_favorite", isFavorite(f) ? 1 : 0);
     }
 
     /** Clockwise degrees that turn the photo upright. */
@@ -332,6 +408,9 @@ final class MediaStoreProvider {
     // ---- IContentProvider ----------------------------------------------------------------------
     public Cursor query(Object attribution, Uri uri, String[] projection, Bundle args, Object cancel) {
         String[] r = route(uri);
+        if (uri.getPath().contains("/thumbnails")) {  // (made when asked for: loadThumbnail)
+            return new MatrixCursor(projection != null ? projection : new String[] {"_id", "_data", "kind", "width", "height"});
+        }
         if (r == null) {
             Log.w(TAG, "media store: unsupported query " + uri);
             return new MatrixCursor(projection != null ? projection : new String[] {"_id"});
@@ -346,7 +425,14 @@ final class MediaStoreProvider {
         }
         SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
         qb.setTables(r[0]);
-        if (r[1] != null) qb.appendWhere(r[1]);
+        String where = r[1];
+        if (ITEMS.contains(r[0])) {
+            boolean one = isItem(r), pending = "1".equals(uri.getQueryParameter("includePending"));
+            where = matching(where, "is_trashed", args, "android:query-arg-match-trashed", one ? 1 : 2);
+            where = matching(where, "is_pending", args, "android:query-arg-match-pending", one || pending ? 1 : 2);
+            where = matching(where, "is_favorite", args, "android:query-arg-match-favorite", 1);
+        }
+        if (where != null) qb.appendWhere(where);
         synchronized (this) {
             try {
                 db();
@@ -358,6 +444,73 @@ final class MediaStoreProvider {
             }
         }
     }
+
+    /** The tables whose rows are files. */
+    private static final Set<String> ITEMS =
+            new HashSet<>(Arrays.asList("files", "audio_media", "images_media", "video_media", "downloads"));
+
+    private static boolean isItem(String[] route) {
+        return route != null && ITEMS.contains(route[0]) && route[1] != null && route[1].contains("_id=")
+                && !route[1].contains("genre_id=");
+    }
+
+    /** MediaStore.MATCH_INCLUDE (1), MATCH_EXCLUDE (2) or MATCH_ONLY (3) of what has the flag. */
+    private static String matching(String where, String flag, Bundle args, String key, int usual) {
+        int match = args == null ? 0 : args.getInt(key, 0);
+        if (match == 0) match = usual;
+        return match == 2 ? and(where, flag + "=0") : match == 3 ? and(where, flag + "=1") : where;
+    }
+
+    /** The files that an update or delete is for. */
+    private List<File> filesFor(Uri uri, Bundle args) {
+        String[] r = route(uri);
+        List<File> files = new ArrayList<>();
+        if (r == null || !ITEMS.contains(r[0])) return files;
+        // "All of them" are the app's own: Android spares other apps' files, and what the user put there.
+        if (!isItem(r) && (args == null || args.getString("android:query-arg-sql-selection") == null)) {
+            args = args == null ? new Bundle() : new Bundle(args);
+            args.putString("android:query-arg-sql-selection", "owner_package_name IS NOT NULL");
+        }
+        try (Cursor c = query(null, uri, new String[] {"_data"}, args, null)) {
+            while (c.moveToNext()) files.add(new File(c.getString(0)));
+        }
+        return files;
+    }
+
+    /** Tells those who watch the collection, by all its names. */
+    private synchronized void changed(File f, int flags) {
+        long id;
+        int type;
+        try (Cursor c = db().rawQuery("SELECT _id, media_type FROM files WHERE _data=?", new String[] {f.getPath()})) {
+            if (!c.moveToFirst()) return;
+            id = c.getLong(0);
+            type = c.getInt(1);
+        }
+        List<Uri> uris = new ArrayList<>();
+        for (String volume : new String[] {"external", "external_primary"}) {
+            Uri.Builder b = new Uri.Builder().scheme("content").authority(AUTHORITY).appendPath(volume);
+            if (type != TYPE_NONE) {
+                String kind = type == TYPE_IMAGE ? "images" : type == TYPE_VIDEO ? "video" : "audio";
+                uris.add(b.build().buildUpon().appendPath(kind).appendPath("media").appendPath(Long.toString(id)).build());
+            }
+            uris.add(b.build().buildUpon().appendPath("file").appendPath(Long.toString(id)).build());
+        }
+        ContentServiceImpl.INSTANCE.notifyChange(uris.toArray(new Uri[0]), null, false, flags, 0, 0, null);
+    }
+
+    // (ContentResolver asks these ways and waits for the callback.)
+    public void getTypeAsync(Object attribution, Uri uri, Object callback) {
+        Bundle b = new Bundle();
+        b.putString("result", getType(attribution, uri));  // ContentResolver.REMOTE_CALLBACK_RESULT
+        Hidden.call(callback, "sendResult", b);
+    }
+    public void canonicalizeAsync(Object attribution, Uri uri, Object callback) {
+        Bundle b = new Bundle();
+        b.putParcelable("result", uri);
+        Hidden.call(callback, "sendResult", b);
+    }
+    public void uncanonicalizeAsync(Object attribution, Uri uri, Object callback) { canonicalizeAsync(attribution, uri, callback); }
+    public String[] getStreamTypes(Object attribution, Uri uri, String filter) { return null; }  // only its own
 
     public String getType(Object attribution, Uri uri) {
         String[] r = route(uri);
@@ -390,6 +543,9 @@ final class MediaStoreProvider {
 
     public ParcelFileDescriptor openFile(Object attribution, Uri uri, String mode, Object cancel)
             throws FileNotFoundException {
+        List<String> path = uri.getPathSegments();
+        int cover = path.indexOf("albumart");  // audio/albumart/<album>, audio/media/<song>/albumart
+        if (cover == 2 && path.size() == 4 || cover == 4) return cover(path.get(3), cover == 2 ? "album_id" : "_id");
         File f = fileFor(uri);
         if (!mode.equals("r")) {
             synchronized (this) {
@@ -405,7 +561,7 @@ final class MediaStoreProvider {
     private final java.util.Set<File> written = new java.util.LinkedHashSet<>();  // guarded by this
 
     private static final java.util.Set<String> CALLER_COLUMNS = new java.util.HashSet<>(java.util.Arrays.asList(
-            "title", "datetaken", "date_added", "date_modified", "is_pending", "is_favorite", "is_trashed", "width",
+            "title", "datetaken", "date_added", "date_modified", "is_pending", "width",
             "height", "orientation", "duration", "artist", "album", "composer", "genre", "year", "track", "is_music",
             "is_alarm", "is_notification", "is_ringtone", "is_podcast"));
 
@@ -439,9 +595,11 @@ final class MediaStoreProvider {
                 f.getParentFile().mkdirs();
                 if (!f.isFile() && !f.createNewFile()) throw new java.io.IOException("cannot create " + f);
                 generation++;
+                if (values != null && Boolean.TRUE.equals(values.getAsBoolean("is_favorite"))) favorite(null, f, true);
                 index(f);
                 written.add(f);
                 setColumns(f, values);
+                changed(f, ContentResolver.NOTIFY_INSERT);
                 try (Cursor c = db.rawQuery("SELECT _id FROM files WHERE _data=?", new String[] {f.getPath()})) {
                     c.moveToFirst();
                     return android.content.ContentUris.withAppendedId(
@@ -455,33 +613,51 @@ final class MediaStoreProvider {
     }
 
     public int update(Object attribution, Uri uri, ContentValues values, Bundle args) {
-        try {
-            File f = fileFor(uri);
-            synchronized (this) {
-                String name = values.getAsString("_display_name"), rel = values.getAsString("relative_path");
-                if (name != null && !name.equals(f.getName()) || rel != null) {
-                    File dir = rel != null ? new File(ROOT, rel) : f.getParentFile();
-                    if (name == null) name = f.getName();
-                    if (!inStorage(new File(dir, name)).equals(f)) {
-                        File to = freeName(dir, name, mime(f.getName()));
-                        to.getParentFile().mkdirs();
-                        if (!f.renameTo(to)) return 0;
-                        ContentValues v = new ContentValues();
-                        v.put("_data", to.getPath());
-                        v.put("date_modified", 0);  // (indexed again below, with the same id)
-                        db().update("files", v, "_data=?", new String[] {f.getPath()});
-                        if (written.remove(f)) written.add(to);
-                        f = to;
-                    }
-                }
-                generation++;
-                index(f);
-                setColumns(f, values);
+        int n = 0;
+        for (File f : filesFor(uri, args)) {
+            try {
+                update(f, values);
+                n++;
+            } catch (java.io.IOException e) {
+                Log.w(TAG, "media store: update " + f, e);
             }
-            return 1;
-        } catch (java.io.IOException e) {
-            return 0;
         }
+        return n;
+    }
+
+    private synchronized void update(File f, ContentValues values) throws java.io.IOException {
+        String name = values.getAsString("_display_name"), rel = values.getAsString("relative_path");
+        if (name == null) name = displayName(f);
+        File dir = rel != null ? new File(ROOT, rel) : f.getParentFile();
+        Boolean favorite = values.getAsBoolean("is_favorite"), trash = values.getAsBoolean("is_trashed");
+        boolean trashed = trash != null ? trash : expires(f) > 0;
+        boolean renamed = !name.equals(displayName(f)) || !inStorage(new File(dir, name)).getParentFile().equals(f.getParentFile());
+        File to = f;
+        if (trashed != expires(f) > 0 || trashed && renamed) {
+            to = trashed ? inStorage(new File(dir, ".trashed-" + (System.currentTimeMillis() / 1000 + TRASH_SECONDS) + "-" + name))
+                    : freeName(dir, name, mime(name));
+        } else if (renamed) {
+            to = freeName(dir, name, mime(displayName(f)));
+        }
+        if (favorite == null) favorite = isFavorite(f);
+        if (!to.equals(f)) {
+            to.getParentFile().mkdirs();
+            if (!f.renameTo(to)) throw new java.io.IOException("cannot rename to " + to);
+            ContentValues moved = new ContentValues();
+            moved.put("_data", to.getPath());
+            moved.put("date_modified", 0);  // (indexed again below, with the same id)
+            db().update("files", moved, "_data=?", new String[] {f.getPath()});
+            if (written.remove(f)) written.add(to);
+        }
+        favorite(f, to, favorite);
+        generation++;
+        index(to);
+        setColumns(to, values);
+        ContentValues v = new ContentValues();
+        v.put("generation_modified", generation);
+        flags(to, v);
+        db().update("files", v, "_data=?", new String[] {to.getPath()});
+        changed(to, ContentResolver.NOTIFY_UPDATE);
     }
 
     /** What the caller says about the item, on top of what its file does. */
@@ -528,19 +704,87 @@ final class MediaStoreProvider {
 
     public AssetFileDescriptor openTypedAssetFile(Object attribution, Uri uri, String mimeFilter, Bundle opts,
             Object cancel) throws FileNotFoundException {
+        // ContentResolver.loadThumbnail, which decodes the picture as large as it wants it.
+        if (opts != null && opts.containsKey("android.content.extra.SIZE") && mimeFilter != null && mimeFilter.startsWith("image/")) {
+            String type = getType(attribution, uri);
+            if (type != null && !type.startsWith("image/")) return new AssetFileDescriptor(
+                    uri.getPath().contains("/albums/") ? cover(uri.getLastPathSegment(), "album_id") : thumbnail(fileFor(uri), type),
+                    0, AssetFileDescriptor.UNKNOWN_LENGTH);
+        }
         return openAssetFile(attribution, uri, "r", cancel);
     }
 
-    public int delete(Object attribution, Uri uri, Bundle args) {
-        try {
-            File f = fileFor(uri);
-            if (f.delete()) {
-                synchronized (this) { db().delete("files", "_data=?", new String[] {f.getPath()}); }
-                return 1;
+    /** The cover of an album, or the one with a song. */
+    private ParcelFileDescriptor cover(String id, String column) throws FileNotFoundException {
+        List<File> songs = new ArrayList<>();
+        synchronized (this) {
+            try (Cursor c = db().rawQuery("SELECT _data FROM files WHERE media_type=2 AND " + column + "=? LIMIT 3", new String[] {id})) {
+                while (c.moveToNext()) songs.add(new File(c.getString(0)));
             }
-        } catch (FileNotFoundException ignored) {
         }
-        return 0;
+        for (File f : songs) {
+            try {
+                return thumbnail(f, "audio/*");
+            } catch (FileNotFoundException e) {  // (none in this one)
+            }
+        }
+        throw new FileNotFoundException("no cover for " + column + " " + id);
+    }
+
+    /** A video's picture, or a song's cover. */
+    private static ParcelFileDescriptor thumbnail(File f, String type) throws FileNotFoundException {
+        byte[] picture = null;
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(f.getPath());
+            if (type.startsWith("video/")) {
+                Bitmap frame = r.getFrameAtTime();
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                if (frame != null && frame.compress(Bitmap.CompressFormat.JPEG, 90, out)) picture = out.toByteArray();
+            } else {
+                picture = r.getEmbeddedPicture();
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "media store: thumbnail of " + f + ": " + e);
+        } finally {
+            try { r.release(); } catch (Exception ignored) {}
+        }
+        if (picture == null) throw new FileNotFoundException("no thumbnail for " + f);
+        try {
+            File t = File.createTempFile("thumbnail", null, SystemIntents.app().getCacheDir());
+            Files.write(t.toPath(), picture);
+            ParcelFileDescriptor fd = ParcelFileDescriptor.open(t, ParcelFileDescriptor.MODE_READ_ONLY);
+            t.delete();
+            return fd;
+        } catch (java.io.IOException e) {
+            throw new FileNotFoundException(e.toString());
+        }
+    }
+
+    /** The items' kind and the number of them, for a question to the user; an exception if one is no item. */
+    String kindOf(List<Uri> uris) {
+        String kind = null;
+        for (Uri u : uris) {
+            if (!isItem(route(u))) throw new IllegalArgumentException("All requested items must be referenced by specific ID");
+            String type = getType(null, u), k = type == null || type.indexOf('/') < 0 ? "file" : type.substring(0, type.indexOf('/'));
+            kind = kind == null || kind.equals(k) ? k : "file";
+        }
+        return kind == null ? "file" : kind;
+    }
+
+    public int delete(Object attribution, Uri uri, Bundle args) {
+        int n = 0;
+        for (File f : filesFor(uri, args)) {
+            if (!f.delete() && f.exists()) continue;
+            synchronized (this) {
+                changed(f, ContentResolver.NOTIFY_DELETE);
+                db().delete("files", "_data=?", new String[] {f.getPath()});
+                written.remove(f);
+                favorite(f, null, false);
+            }
+            n++;
+        }
+        return n;
     }
 
     public Uri canonicalize(Object attribution, Uri uri) { return uri; }
@@ -558,11 +802,30 @@ final class MediaStoreProvider {
                 db();
                 out.putLong(Intent.EXTRA_INDEX, generation);
                 return out;
-            case "scan_file":
+            case "scan_file": {
+                File f = new File(arg);
+                try {
+                    f = inStorage(f);
+                } catch (java.io.IOException e) {  // (an app's private files are not indexed)
+                    Log.i(TAG, "media store: not scanned: " + e.getMessage());
+                    return out;
+                }
+                if (f.isFile()) {
+                    out.putParcelable(Intent.EXTRA_STREAM, addPicked(f));
+                    changed(f, ContentResolver.NOTIFY_INSERT);
+                    return out;
+                }
+            }  // (a directory, or a file that is gone)
             case "scan_volume":
                 synchronized (this) {
                     if (db == null) db(); else scan();
                 }
+                return out;
+            case MediaRequests.WRITE:
+            case MediaRequests.TRASH:
+            case MediaRequests.FAVORITE:
+            case MediaRequests.DELETE:
+                out.putParcelable("result", MediaRequests.create(method, extras));
                 return out;
             default:
                 Log.w(TAG, "media store: call " + method + " not supported");

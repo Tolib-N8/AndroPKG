@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1b2b4b"/><stop offset="1" stop-color="#0d1526"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="170" x2="0" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7cf0b4"/><stop offset="1" stop-color="#23b57d"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#sky)"/>
+  <!-- the back of the open box -->
+  <path d="M512 452 L812 560 L512 668 L212 560 Z" fill="#8a5a2b"/>
+  <!-- a phone's screen coming out of it -->
+  <path d="M388 700 V226 a56 56 0 0 1 56 -56 H580 a56 56 0 0 1 56 56 V700 Z" fill="url(#screen)"/>
+  <rect x="468" y="206" width="88" height="22" rx="11" fill="#0d1526"/>
+  <path d="M468 330 L582 396 L468 462 Z" fill="#0d1526"/>
+  <!-- the front, and its flaps -->
+  <path d="M212 560 L512 668 V884 L212 770 Z" fill="#d99a4e"/>
+  <path d="M812 560 L512 668 V884 L812 770 Z" fill="#bf8038"/>
+  <path d="M212 560 L512 668 L432 752 L132 640 Z" fill="#f0bb74"/>
+  <path d="M812 560 L512 668 L592 752 L892 640 Z" fill="#e0a55b"/>
+</svg>

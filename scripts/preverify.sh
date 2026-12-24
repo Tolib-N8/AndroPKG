@@ -33,6 +33,8 @@ apk=$target
 vdex="$(dirname "$apk")/oat/arm64/$(basename "$apk" .apk).vdex"
 [ -f "$vdex" ] && [ "$vdex" -nt "$apk" ] && exit 0
 rm -f "$vdex"
+# (An app all in native code has no classes.)
+unzip -l "$apk" classes.dex >/dev/null 2>&1 || exit 0
 log="build/preverify-$(basename "${target%/}" .apk).log"
 ANDROPKG_PREVERIFY=app ANDROPKG_PREVERIFY_APK="$apk" run "$target" "$data" >"$log" 2>&1 || true
 [ -f "$vdex" ] || { echo "preverify $1 failed: $log"; exit 1; }

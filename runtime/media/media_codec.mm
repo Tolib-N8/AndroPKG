@@ -1,4 +1,4 @@
-// andropkg: android.media.MediaCodecList / MediaExtractor / MediaCodec — audio.
+// andropkg: android.media.MediaCodecList / MediaExtractor / MediaCodec.
 //
 // Decoders (software, named like the platform's so apps' heuristics hold):
 //   c2.android.vorbis.decoder  Tremolo's DSP API (csd-0 identification, csd-1 setup headers;
@@ -9,14 +9,14 @@
 //   c2.android.raw.decoder     PCM passthrough
 // They decode an access unit when it is queued, into 16-bit (or float, per pcm-encoding) PCM.
 // Synchronous (dequeue*) and asynchronous (setCallback: events through postEventFromNative)
-// modes. No encoders, no secure codecs.
+// modes. No secure codecs. Encoders: codec_encoder.mm.
 //
 // Video (VideoToolbox; VideoDecoder below):
 //   c2.android.avc.decoder     H.264, Annex-B access units; SPS/PPS from csd-0/csd-1 or in-band
 //   c2.android.hevc.decoder    H.265, VPS/SPS/PPS likewise
-// Frames come out in presentation order as CVPixelBuffers (BGRA, Metal-compatible); with an
-// output Surface, releaseOutputBuffer(render) shows one on it (window_jni.cc); ByteBuffer mode
-// returns empty buffers.
+// Frames come out in presentation order as CVPixelBuffers. With an output Surface they are BGRA
+// and Metal-compatible, and releaseOutputBuffer(render) shows one on it (window_jni.cc); without,
+// 4:2:0 and copied into the output buffers (NV12, or I420 if the app asks for the planar format).
 //
 // The extractor demuxes Ogg (Vorbis, Opus) itself, MP4/M4A/AAC/MP3 through Core Audio's
 // AudioFile (compressed packets), and serves anything else ExtAudioFile reads (WAV, FLAC,
@@ -34,7 +34,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -43,8 +45,13 @@
 #include <string>
 #include <vector>
 
+#include "../graphics/surface_consumer.h"
+#include "codec_encoder.h"
 #include "decoder.h"
+#include "frame_convert.h"
+#include "image_core.h"
 #include "jni_defaults.h"
+#include "media_util.h"
 #include "opus.h"
 
 extern "C" {
@@ -54,161 +61,23 @@ extern "C" {
 
 namespace {
 
-using Bytes = std::vector<uint8_t>;
-
-// ---- JNI helpers -------------------------------------------------------------------------
-void Throw(JNIEnv* env, const char* cls, const std::string& msg) {
-  if (env->ExceptionCheck()) return;
-  if (jclass c = env->FindClass(cls)) env->ThrowNew(c, msg.c_str());
-}
-
-// ANDROPKG_LOG_MEDIA=1: log MediaCodec / MediaExtractor calls.
-bool MediaTrace() {
-  static const bool on = getenv("ANDROPKG_LOG_MEDIA") != nullptr;
-  return on;
-}
-void MediaLog(const char* fmt, ...) {
-  char buf[512];
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(buf, sizeof buf, fmt, ap);
-  va_end(ap);
-  fprintf(stderr, "andropkg-media I %s\n", buf);
-}
-#define MLOG(...) do { if (MediaTrace()) MediaLog(__VA_ARGS__); } while (0)
-
-std::string Str(JNIEnv* env, jstring s) {
-  if (!s) return {};
-  const char* c = env->GetStringUTFChars(s, nullptr);
-  std::string r(c ? c : "");
-  if (c) env->ReleaseStringUTFChars(s, c);
-  return r;
-}
-
-jobject NewInteger(JNIEnv* env, int v) {
-  jclass c = env->FindClass("java/lang/Integer");
-  jobject o = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(I)Ljava/lang/Integer;"), v);
-  env->DeleteLocalRef(c);
-  return o;
-}
-jobject NewLong(JNIEnv* env, int64_t v) {
-  jclass c = env->FindClass("java/lang/Long");
-  jobject o = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "valueOf", "(J)Ljava/lang/Long;"), (jlong)v);
-  env->DeleteLocalRef(c);
-  return o;
-}
-jobject NewDirect(JNIEnv* env, const Bytes& b) {  // a copy in a Java-heap direct buffer
-  jclass c = env->FindClass("java/nio/ByteBuffer");
-  jobject buf = env->CallStaticObjectMethod(c, env->GetStaticMethodID(c, "allocateDirect", "(I)Ljava/nio/ByteBuffer;"),
-                                            (jint)b.size());
-  if (buf && !b.empty()) memcpy(env->GetDirectBufferAddress(buf), b.data(), b.size());
-  env->DeleteLocalRef(c);
-  return buf;
-}
-
-/// A java.util.HashMap<String, Object> (MediaFormat's map).
-class JMap {
- public:
-  explicit JMap(JNIEnv* env) : env_(env) {
-    jclass c = env->FindClass("java/util/HashMap");
-    map_ = env->NewObject(c, env->GetMethodID(c, "<init>", "()V"));
-    put_ = env->GetMethodID(c, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-    env->DeleteLocalRef(c);
-  }
-  void Put(const char* k, jobject v) {
-    jstring key = env_->NewStringUTF(k);
-    jobject old = env_->CallObjectMethod(map_, put_, key, v);
-    if (old) env_->DeleteLocalRef(old);
-    env_->DeleteLocalRef(key);
-    env_->DeleteLocalRef(v);
-  }
-  void PutInt(const char* k, int v) { Put(k, NewInteger(env_, v)); }
-  void PutLong(const char* k, int64_t v) { Put(k, NewLong(env_, v)); }
-  void PutString(const char* k, const std::string& v) { Put(k, env_->NewStringUTF(v.c_str())); }
-  void PutBuffer(const char* k, const Bytes& v) { Put(k, NewDirect(env_, v)); }
-  jobject get() const { return map_; }
-
- private:
-  JNIEnv* env_;
-  jobject map_;
-  jmethodID put_;
-};
-
-/// MediaFormat keys/values (as native_configure / setParameters pass them).
-struct Format {
-  std::map<std::string, int64_t> ints;
-  std::map<std::string, std::string> strings;
-  std::map<std::string, Bytes> buffers;
-
-  static Format From(JNIEnv* env, jobjectArray keys, jobjectArray values) {
-    Format f;
-    jclass integer = env->FindClass("java/lang/Integer"), lng = env->FindClass("java/lang/Long");
-    jclass flt = env->FindClass("java/lang/Float"), str = env->FindClass("java/lang/String");
-    jclass bb = env->FindClass("java/nio/ByteBuffer");
-    jmethodID intValue = env->GetMethodID(integer, "intValue", "()I");
-    jmethodID longValue = env->GetMethodID(lng, "longValue", "()J");
-    jmethodID floatValue = env->GetMethodID(flt, "floatValue", "()F");
-    jmethodID position = env->GetMethodID(bb, "position", "()I"), limit = env->GetMethodID(bb, "limit", "()I");
-    for (jsize i = 0, n = keys ? env->GetArrayLength(keys) : 0; i < n; i++) {
-      jstring k = static_cast<jstring>(env->GetObjectArrayElement(keys, i));
-      jobject v = env->GetObjectArrayElement(values, i);
-      std::string key = Str(env, k);
-      if (!v) {
-      } else if (env->IsInstanceOf(v, integer)) {
-        f.ints[key] = env->CallIntMethod(v, intValue);
-      } else if (env->IsInstanceOf(v, lng)) {
-        f.ints[key] = env->CallLongMethod(v, longValue);
-      } else if (env->IsInstanceOf(v, flt)) {
-        f.ints[key] = (int64_t)env->CallFloatMethod(v, floatValue);
-      } else if (env->IsInstanceOf(v, str)) {
-        f.strings[key] = Str(env, static_cast<jstring>(v));
-      } else if (env->IsInstanceOf(v, bb)) {
-        int pos = env->CallIntMethod(v, position), lim = env->CallIntMethod(v, limit);
-        Bytes data(std::max(0, lim - pos));
-        if (auto* p = static_cast<uint8_t*>(env->GetDirectBufferAddress(v))) {
-          memcpy(data.data(), p + pos, data.size());
-        } else {  // a heap buffer: through its array
-          jmethodID array = env->GetMethodID(bb, "array", "()[B");
-          jmethodID arrayOffset = env->GetMethodID(bb, "arrayOffset", "()I");
-          jbyteArray a = static_cast<jbyteArray>(env->CallObjectMethod(v, array));
-          int off = env->CallIntMethod(v, arrayOffset);
-          if (a) env->GetByteArrayRegion(a, off + pos, (jsize)data.size(), reinterpret_cast<jbyte*>(data.data()));
-          env->ExceptionClear();
-        }
-        f.buffers[key] = std::move(data);
-      }
-      env->DeleteLocalRef(k);
-      if (v) env->DeleteLocalRef(v);
-    }
-    return f;
-  }
-  int64_t Int(const char* k, int64_t def) const {
-    auto it = ints.find(k);
-    return it == ints.end() ? def : it->second;
-  }
-  std::string String(const char* k) const {
-    auto it = strings.find(k);
-    return it == strings.end() ? std::string() : it->second;
-  }
-  const Bytes* Buffer(const char* k) const {
-    auto it = buffers.find(k);
-    return it == buffers.end() ? nullptr : &it->second;
-  }
-};
+using namespace andropkg_media;
 
 // ---- the codecs ------------------------------------------------------------------------------
 struct CodecDesc {
   const char* name;
   const char* mime;
+  bool encoder = false;
 };
 const CodecDesc kCodecs[] = {
     {"c2.android.aac.decoder", "audio/mp4a-latm"}, {"c2.android.mp3.decoder", "audio/mpeg"},
     {"c2.android.vorbis.decoder", "audio/vorbis"}, {"c2.android.opus.decoder", "audio/opus"},
     {"c2.android.raw.decoder", "audio/raw"},
     {"c2.android.avc.decoder", "video/avc"}, {"c2.android.hevc.decoder", "video/hevc"},
+    {"c2.android.avc.encoder", "video/avc", true}, {"c2.android.hevc.encoder", "video/hevc", true},
+    {"c2.android.aac.encoder", "audio/mp4a-latm", true}, {"c2.android.opus.encoder", "audio/opus", true},
 };
-constexpr int kFirstVideoCodec = 5;
-bool IsVideo(int desc) { return desc >= kFirstVideoCodec; }
+bool IsVideo(int desc) { return strncmp(kCodecs[desc].mime, "video/", 6) == 0; }
 constexpr int kNumCodecs = sizeof kCodecs / sizeof *kCodecs;
 
 int CodecByName(const std::string& name) {
@@ -218,8 +87,10 @@ int CodecByName(const std::string& name) {
   }
   return -1;
 }
-int CodecByMime(const std::string& mime) {
-  for (int i = 0; i < kNumCodecs; i++) if (strcasecmp(mime.c_str(), kCodecs[i].mime) == 0) return i;
+int CodecByMime(const std::string& mime, bool encoder) {
+  for (int i = 0; i < kNumCodecs; i++) {
+    if (kCodecs[i].encoder == encoder && strcasecmp(mime.c_str(), kCodecs[i].mime) == 0) return i;
+  }
   return -1;
 }
 
@@ -597,6 +468,8 @@ class VideoDecoder {
 
   int width = 0, height = 0;
   bool sizeChanged = false;
+  bool toMemory = false;  // the app reads the frames: 4:2:0, not BGRA
+  bool toYuv = false;     // ... from an ImageReader
 
  private:
   static constexpr size_t kReorder = 4;
@@ -667,7 +540,8 @@ class VideoDecoder {
       sizeChanged = true;
     }
     NSDictionary* attrs = @{
-      (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+      (id)kCVPixelBufferPixelFormatTypeKey :
+          @(toMemory || toYuv ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA),
       (id)kCVPixelBufferMetalCompatibilityKey : @YES,
       (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
     };
@@ -713,11 +587,22 @@ class VideoDecoder {
 };
 
 // window_jni.cc (libandroid_runtime, loaded first): shows a decoded frame on a Surface (its
-// mNativeObject).
-void PostToSurface(int64_t surface, CVPixelBufferRef frame, int64_t timestampNs) {
-  using Post = void (*)(int64_t, void*, int64_t);
-  static Post post = reinterpret_cast<Post>(dlsym(RTLD_DEFAULT, "andropkg_surface_post_pixel_buffer"));
-  if (post) post(surface, frame, timestampNs);
+// mNativeObject), turned clockwise as its file says (an ImageReader gets it as it is coded).
+void PostToSurface(int64_t surface, CVPixelBufferRef frame, int rotation, int64_t timestampNs) {
+  static auto post = ANDROPKG_HOST(andropkg_surface_post_pixel_buffer);
+  static auto postTurned = ANDROPKG_HOST(andropkg_surface_post_camera_frame);
+  if (rotation == 0) {
+    if (post) post(surface, frame, timestampNs);
+  } else if (postTurned) {
+    int w = (int)CVPixelBufferGetWidth(frame), h = (int)CVPixelBufferGetHeight(frame);
+    postTurned(surface, frame, w, h, rotation, false, timestampNs);
+  }
+}
+// An ImageReader for YUV: the decoder's own planes go there, not an RGB picture.
+bool TakesYuv(int64_t surface) {
+  static auto get = ANDROPKG_HOST(andropkg_surface_get_info);
+  andropkg_surface_info info;
+  return surface && get && get(surface, &info) && info.consumer && info.format == andropkg_image::kYuv;
 }
 jfieldID gSurfaceNative;  // android.view.Surface.mNativeObject
 
@@ -730,12 +615,14 @@ constexpr size_t kMaxPendingFrames = 6;
 constexpr size_t kInputSize = 128 * 1024, kOutputSize = 128 * 1024;
 enum { INFO_TRY_AGAIN_LATER = -1, INFO_OUTPUT_FORMAT_CHANGED = -2, INFO_OUTPUT_BUFFERS_CHANGED = -3 };
 enum { FLAG_END_OF_STREAM = 4, FLAG_CODEC_CONFIG = 2 };
-enum { EVENT_CALLBACK = 1, CB_INPUT_AVAILABLE = 1, CB_OUTPUT_AVAILABLE = 2, CB_ERROR = 3, CB_OUTPUT_FORMAT_CHANGE = 4 };
+enum { EVENT_CALLBACK = 1, EVENT_FRAME_RENDERED = 3, CB_INPUT_AVAILABLE = 1, CB_OUTPUT_AVAILABLE = 2, CB_ERROR = 3, CB_OUTPUT_FORMAT_CHANGE = 4 };
 
 struct Codec {
   int desc;
+  std::unique_ptr<EncoderCodec> enc;  // an encoder, once configured: it does everything below itself
   jobject self = nullptr;  // (global) the Java MediaCodec, for async events
   std::mutex lock;
+  std::condition_variable changed;  // a buffer came back or was filled (with `lock`)
   Format format;
   std::unique_ptr<Decoder> dec;
   bool started = false, async = false, formatPending = true, eosQueued = false, float_out = false;
@@ -757,6 +644,9 @@ struct Codec {
   // Video: the decoder, the output Surface (mNativeObject) and the frame each output holds.
   std::unique_ptr<VideoDecoder> vdec;
   int64_t surface = 0;
+  int rotation = 0;
+  bool tellRendered = false;  // MediaCodec.OnFrameRenderedListener
+  bool planar = false, buffersChanged = false;  // (no Surface) I420; the output buffers were replaced
   CVPixelBufferRef frame[kNumOutput] = {};
   int64_t framePts[kNumOutput] = {};
   void DropFrames() {
@@ -823,7 +713,7 @@ jobject OutputFormatMap(JNIEnv* env, Codec* c) {
     m.PutInt("crop-top", 0);
     m.PutInt("crop-right", w - 1);
     m.PutInt("crop-bottom", h - 1);
-    m.PutInt("color-format", c->surface ? 0x7F000789 /* Surface */ : 0x7F420888 /* YUV420Flexible */);
+    m.PutInt("color-format", c->surface ? 0x7F000789 /* Surface */ : c->planar ? 19 : 21 /* I420, NV12 */);
     return m.get();
   }
   m.PutString("mime", "audio/raw");
@@ -878,6 +768,38 @@ std::vector<Codec::Ready> FillOutputs(Codec* c) {
   return made;
 }
 
+size_t YuvSize(int w, int h) { return (size_t)w * h + (size_t)((w + 1) / 2) * ((h + 1) / 2) * 2; }
+
+/// A decoded frame into an output buffer: NV12 or I420, rows without padding.
+void CopyFrame(Codec* c, int index) {
+  CVPixelBufferRef pb = c->frame[index];
+  int w = c->vdec->width, h = c->vdec->height, cw = (w + 1) / 2, ch = (h + 1) / 2;
+  Bytes& out = c->out[index];
+  if (out.size() < YuvSize(w, h)) {  // (it is free: the app has no view of it but getOutputBuffers()'s)
+    out.assign(YuvSize(w, h), 0);
+    c->buffersChanged = true;
+  }
+  if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
+  auto row = [pb](size_t plane, int r) {
+    return static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, plane)) +
+           (size_t)r * CVPixelBufferGetBytesPerRowOfPlane(pb, plane);
+  };
+  if (CVPixelBufferGetPlaneCount(pb) == 2 && (int)CVPixelBufferGetWidth(pb) >= w && (int)CVPixelBufferGetHeight(pb) >= h) {
+    uint8_t* to = out.data();
+    for (int r = 0; r < h; r++, to += w) memcpy(to, row(0, r), (size_t)w);
+    if (!c->planar) {
+      for (int r = 0; r < ch; r++, to += cw * 2) memcpy(to, row(1, r), (size_t)cw * 2);
+    } else {
+      uint8_t *u = to, *v = to + (size_t)cw * ch;
+      for (int r = 0; r < ch; r++, u += cw, v += cw) {
+        const uint8_t* uv = row(1, r);
+        for (int x = 0; x < cw; x++) u[x] = uv[x * 2], v[x] = uv[x * 2 + 1];
+      }
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+}
+
 /// Moves decoded frames into free output buffers (lock held). Returns the newly ready ones.
 std::vector<Codec::Ready> FillVideoOutputs(Codec* c) {
   std::vector<Codec::Ready> made;
@@ -900,8 +822,9 @@ std::vector<Codec::Ready> FillVideoOutputs(Codec* c) {
     }
     c->outFree[idx] = false;
     c->frame[idx] = f;
-    size_t size = f ? (size_t)c->vdec->width * c->vdec->height * 3 / 2 : 0;
-    c->outSize[idx] = 0;
+    size_t size = f ? YuvSize(c->vdec->width, c->vdec->height) : 0;
+    c->outSize[idx] = c->surface ? 0 : size;
+    if (f && !c->surface) CopyFrame(c, idx);
     if (f) c->pendingPts = pts;
     c->framePts[idx] = pts;
     Codec::Ready r{idx, size, pts, flags};
@@ -915,9 +838,9 @@ void cs_init(JNIEnv*, jclass) {}
 
 void cs_setup(JNIEnv* env, jobject thiz, jstring name, jboolean nameIsType, jboolean encoder, jint, jint) {
   std::string n = Str(env, name);
-  int d = nameIsType ? CodecByMime(n) : CodecByName(n);
+  int d = nameIsType ? CodecByMime(n, encoder) : CodecByName(n);
   MLOG("codec setup %s type=%d encoder=%d -> %d", n.c_str(), nameIsType, encoder, d);
-  if (encoder || d < 0) {
+  if (d < 0) {
     Throw(env, "java/lang/IllegalArgumentException", "no codec for " + n + (encoder ? " (encoder)" : ""));
     return;
   }
@@ -933,6 +856,7 @@ void ReleaseCodec(JNIEnv* env, jobject thiz) {
   auto* c = reinterpret_cast<Codec*>(env->GetLongField(thiz, gCodecContext));
   if (!c) return;
   env->SetLongField(thiz, gCodecContext, 0);
+  c->enc.reset();  // (no events to `self` after it)
   if (c->self) env->DeleteGlobalRef(c->self);
   c->DropFrames();
   if (c->inBufs) env->DeleteGlobalRef(c->inBufs);
@@ -947,8 +871,16 @@ void cs_configure(JNIEnv* env, jobject thiz, jobjectArray keys, jobjectArray val
   Codec* c = GetCodec(env, thiz);
   MLOG("codec configure %p flags=%d crypto=%d", c, flags, crypto != nullptr);
   if (!c) return;
+  if (bool(flags & 1) != kCodecs[c->desc].encoder) {
+    Throw(env, "java/lang/IllegalArgumentException",
+          std::string(kCodecs[c->desc].name) + (flags & 1 ? " is no encoder" : " is an encoder"));
+    return;
+  }
   if (flags & 1) {
-    Throw(env, "java/lang/IllegalArgumentException", "no encoders");
+    std::string why;
+    c->enc = EncoderCodec::Create(kCodecs[c->desc].mime, Format::From(env, keys, values), &why);
+    MLOG("encoder %s %s", kCodecs[c->desc].name, c->enc ? "configured" : why.c_str());
+    if (!c->enc) Throw(env, "java/lang/IllegalArgumentException", std::string("can't configure ") + kCodecs[c->desc].name + ": " + why);
     return;
   }
   std::lock_guard<std::mutex> g(c->lock);
@@ -971,6 +903,13 @@ void cs_configure(JNIEnv* env, jobject thiz, jobjectArray keys, jobjectArray val
     c->vdec = std::make_unique<VideoDecoder>(strcmp(kCodecs[c->desc].mime, "video/hevc") == 0);
     c->vdec->Init(c->format);
     c->surface = SurfaceNative(env, surface);
+    c->vdec->toMemory = c->surface == 0;
+    c->vdec->toYuv = TakesYuv(c->surface);
+    c->rotation = (int)((c->format.Int("rotation-degrees", 0) % 360 + 360) % 360);
+    c->planar = c->format.Int("color-format", 0) == 19;
+    if (!c->surface && c->vdec->width > 0 && c->vdec->height > 0) {
+      for (auto& b : c->out) b.assign(YuvSize(c->vdec->width, c->vdec->height), 0);
+    }
     MLOG("video codec %s %dx%d surface=%lld", kCodecs[c->desc].name, c->vdec->width, c->vdec->height,
          (long long)c->surface);
     return;
@@ -987,10 +926,36 @@ void cs_setCallback(JNIEnv* env, jobject thiz, jobject cb) {
   if (Codec* c = GetCodec(env, thiz)) c->async = cb != nullptr;
 }
 
+JavaVM* gCodecVm;
+
+void StartEncoder(JNIEnv* env, Codec* c) {
+  env->GetJavaVM(&gCodecVm);
+  EncoderCodec::EventFn events;
+  if (c->async) {
+    events = [c](const EncoderCodec::Event& e) {  // (on VideoToolbox's thread, too)
+      JNIEnv* env = nullptr;
+      bool attached = false;
+      if (gCodecVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        if (gCodecVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        attached = true;
+      }
+      jobject arg = e.what == EncoderCodec::kFormat            ? c->enc->OutputFormat(env)
+                    : e.what == EncoderCodec::kOutputAvailable ? BufferInfo(env, 0, e.size, e.pts, e.flags) : nullptr;
+      if (!env->ExceptionCheck()) Post(env, c, e.what, e.index, arg);
+      if (attached) gCodecVm->DetachCurrentThread();
+    };
+  }
+  c->enc->Start(std::move(events));
+}
+
 void cs_start(JNIEnv* env, jobject thiz) {
   Codec* c = GetCodec(env, thiz);
   MLOG("codec start %p", c);
   if (!c) return;
+  if (c->enc) {
+    StartEncoder(env, c);
+    return;
+  }
   if (!c->dec && !c->vdec) {
     Throw(env, "java/lang/IllegalStateException", "not configured");
     return;
@@ -1027,6 +992,10 @@ void ResetQueues(Codec* c) {
 void cs_stop(JNIEnv* env, jobject thiz) {
   Codec* c = GetCodec(env, thiz);
   if (!c) return;
+  if (c->enc) {
+    c->enc->Stop();
+    return;
+  }
   std::lock_guard<std::mutex> g(c->lock);
   c->started = false;
   ResetQueues(c);
@@ -1037,12 +1006,17 @@ void cs_reset(JNIEnv* env, jobject thiz) {
   if (Codec* c = GetCodec(env, thiz)) {
     c->dec.reset();
     c->vdec.reset();
+    c->enc.reset();
   }
 }
 
 void cs_flush(JNIEnv* env, jobject thiz) {
   Codec* c = GetCodec(env, thiz);
   if (!c) return;
+  if (c->enc) {
+    c->enc->Flush();
+    return;
+  }
   std::vector<int> avail;
   {
     std::lock_guard<std::mutex> g(c->lock);
@@ -1053,23 +1027,37 @@ void cs_flush(JNIEnv* env, jobject thiz) {
   // (async: buffers come back after start(), which apps call after flush)
 }
 
+// Decoding is done when input is queued, so only another thread can bring what `ready` looks for:
+// a short wait, that keeps apps' loops from spinning, whatever they ask for.
+template <typename F>
+void WaitFor(Codec* c, std::unique_lock<std::mutex>& g, int64_t timeoutUs, F ready) {
+  if (ready() || timeoutUs == 0) return;
+  c->changed.wait_for(g, std::chrono::microseconds(timeoutUs < 0 ? 10000 : std::min<int64_t>(timeoutUs, 10000)), ready);
+}
+
 jint cs_dequeueInput(JNIEnv* env, jobject thiz, jlong timeoutUs) {
   Codec* c = GetCodec(env, thiz);
   MLOG("codec dequeueInput %p timeout=%lld", c, (long long)timeoutUs);
   if (!c) return INFO_TRY_AGAIN_LATER;
-  std::lock_guard<std::mutex> g(c->lock);
+  if (c->enc) {
+    if (c->enc->started() && !c->enc->hasSurface()) return c->enc->DequeueInput(timeoutUs);
+    Throw(env, "java/lang/IllegalStateException", c->enc->hasSurface() ? "the input is a Surface" : "not started");
+    return INFO_TRY_AGAIN_LATER;
+  }
+  std::unique_lock<std::mutex> g(c->lock);
   if (!c->started) {
     Throw(env, "java/lang/IllegalStateException", "not started");
     return INFO_TRY_AGAIN_LATER;
   }
   if (c->eosQueued) return INFO_TRY_AGAIN_LATER;
-  for (int i = 0; i < kNumInput; i++) {
-    if (c->inFree[i]) {
-      c->inFree[i] = false;
-      return i;
-    }
-  }
-  return INFO_TRY_AGAIN_LATER;  // (input is consumed when queued: only while outputs are full)
+  // Input is consumed when queued: there is none only while the outputs are full.
+  int found = INFO_TRY_AGAIN_LATER;
+  WaitFor(c, g, timeoutUs, [&] {
+    for (int i = 0; i < kNumInput && found < 0; i++) if (c->inFree[i]) found = i;
+    return found >= 0;
+  });
+  if (found >= 0) c->inFree[found] = false;
+  return found;
 }
 
 void QueueInput(JNIEnv* env, Codec* c, int index, int offset, int size, int64_t pts, int flags) {
@@ -1128,6 +1116,8 @@ void QueueInput(JNIEnv* env, Codec* c, int index, int offset, int size, int64_t 
       auto it = std::find_if(c->ready.begin(), c->ready.end(), [&](const Codec::Ready& x) { return x.index == r.index; });
       if (it != c->ready.end()) c->ready.erase(it);
     }
+  } else {
+    c->changed.notify_all();
   }
   if (c->async && inputBack) {
     {
@@ -1141,6 +1131,12 @@ void QueueInput(JNIEnv* env, Codec* c, int index, int offset, int size, int64_t 
 void cs_queueInput(JNIEnv* env, jobject thiz, jint index, jint offset, jint size, jlong pts, jint flags) {
   Codec* c = GetCodec(env, thiz);
   if (!c) return;
+  if (c->enc) {
+    if (!c->enc->started()) Throw(env, "java/lang/IllegalStateException", "not started");
+    else if (offset < 0 || size < 0 || !c->enc->QueueInput(index, (size_t)offset, (size_t)size, pts, flags))
+      Throw(env, "java/lang/IllegalArgumentException", "bad input buffer");
+    return;
+  }
   if (!c->started) {
     Throw(env, "java/lang/IllegalStateException", "not started");
     return;
@@ -1151,36 +1147,92 @@ void cs_queueSecureInput(JNIEnv* env, jobject, jint, jint, jobject, jlong, jint)
   Throw(env, "android/media/MediaCodec$CryptoException", "no secure codecs");
 }
 
+void DropBufferCache(JNIEnv* env, jobject* buffers) {
+  if (*buffers) env->DeleteGlobalRef(*buffers);
+  *buffers = nullptr;
+}
+
 jint cs_dequeueOutput(JNIEnv* env, jobject thiz, jobject info, jlong timeoutUs) {
   Codec* c = GetCodec(env, thiz);
   MLOG("codec dequeueOutput %p timeout=%lld", c, (long long)timeoutUs);
   if (!c) return INFO_TRY_AGAIN_LATER;
-  std::lock_guard<std::mutex> g(c->lock);
+  auto give = [&](size_t size, int64_t pts, int flags) {
+    jclass bi = env->GetObjectClass(info);
+    env->CallVoidMethod(info, env->GetMethodID(bi, "set", "(IIJI)V"), 0, (jint)size, (jlong)pts, (jint)flags);
+    env->DeleteLocalRef(bi);
+  };
+  if (c->enc) {
+    if (!c->enc->started()) {
+      Throw(env, "java/lang/IllegalStateException", "not started");
+      return INFO_TRY_AGAIN_LATER;
+    }
+    EncoderCodec::Event e;
+    int r = c->enc->DequeueOutput(timeoutUs, &e);
+    if (r >= 0) give(e.size, e.pts, e.flags);
+    if (r == INFO_OUTPUT_BUFFERS_CHANGED) DropBufferCache(env, &c->outBufs);
+    return r;
+  }
+  std::unique_lock<std::mutex> g(c->lock);
+  if (!c->started) {
+    Throw(env, "java/lang/IllegalStateException", "not started");
+    return INFO_TRY_AGAIN_LATER;
+  }
   if (c->formatPending) {
     c->formatPending = false;
     return INFO_OUTPUT_FORMAT_CHANGED;
   }
-  if (c->ready.empty()) c->vdec ? (void)FillVideoOutputs(c) : (void)FillOutputs(c);
+  WaitFor(c, g, timeoutUs, [&] {
+    if (c->ready.empty()) c->vdec ? (void)FillVideoOutputs(c) : (void)FillOutputs(c);
+    return !c->ready.empty();
+  });
   if (c->vdec && c->formatPending) {  // the frame size became known with these outputs
     c->formatPending = false;
     return INFO_OUTPUT_FORMAT_CHANGED;
   }
+  if (c->buffersChanged) {
+    c->buffersChanged = false;
+    DropBufferCache(env, &c->outBufs);
+    return INFO_OUTPUT_BUFFERS_CHANGED;
+  }
   if (c->ready.empty()) return INFO_TRY_AGAIN_LATER;
   Codec::Ready r = c->ready.front();
   c->ready.pop_front();
-  jclass bi = env->GetObjectClass(info);
-  env->CallVoidMethod(info, env->GetMethodID(bi, "set", "(IIJI)V"), 0, (jint)r.size, (jlong)r.pts, (jint)r.flags);
-  env->DeleteLocalRef(bi);
+  give(r.size, r.pts, r.flags);
   return r.index;
+}
+
+CVPixelBufferRef ToRgb(CVPixelBufferRef in) {  // (takes `in`)
+  CVPixelBufferRef out = nullptr;
+  NSDictionary* attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}, (id)kCVPixelBufferMetalCompatibilityKey : @YES};
+  CVPixelBufferCreate(nullptr, CVPixelBufferGetWidth(in), CVPixelBufferGetHeight(in), kCVPixelFormatType_32BGRA,
+                      (__bridge CFDictionaryRef)attrs, &out);
+  FrameConverter converter;
+  bool ok = out && converter.Into(in, out);
+  CVPixelBufferRelease(in);
+  if (!ok && out) CVPixelBufferRelease(out);
+  return ok ? out : nullptr;
+}
+
+void cs_enableRendered(JNIEnv* env, jobject thiz, jboolean on) {
+  Codec* c = GetCodec(env, thiz);
+  if (!c) return;
+  std::lock_guard<std::mutex> g(c->lock);
+  c->tellRendered = on;
 }
 
 void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jboolean atTime, jlong timeNs) {
   Codec* c = GetCodec(env, thiz);
   if (!c) return;
+  if (c->enc) {
+    c->enc->ReleaseOutput(index);
+    return;
+  }
   std::vector<Codec::Ready> made;
   std::vector<int> resumed;  // held input buffers given back
   CVPixelBufferRef show = nullptr;
-  int64_t surface = 0, timestampNs = 0;
+  int64_t surface = 0, timestampNs = 0, ptsUs = 0;
+  int rotation = 0;
+  bool tell = false;
   {
     std::lock_guard<std::mutex> g(c->lock);
     if (index < 0 || index >= kNumOutput) return;
@@ -1189,7 +1241,10 @@ void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jb
       if (render && c->surface && c->frame[index]) {
         show = c->frame[index];
         surface = c->surface;
-        timestampNs = atTime ? timeNs : c->framePts[index] * 1000;
+        ptsUs = c->framePts[index];
+        timestampNs = atTime ? timeNs : ptsUs * 1000;
+        rotation = c->rotation;
+        tell = c->tellRendered;
       } else if (c->frame[index]) {
         CVPixelBufferRelease(c->frame[index]);
       }
@@ -1206,10 +1261,20 @@ void cs_releaseOutput(JNIEnv* env, jobject thiz, jint index, jboolean render, jb
         if (it != c->ready.end()) c->ready.erase(it);
       }
     }
+    c->changed.notify_all();
   }
   if (show) {
-    PostToSurface(surface, show, timestampNs);
+    if (CVPixelBufferGetPixelFormatType(show) != kCVPixelFormatType_32BGRA && !TakesYuv(surface)) {
+      show = ToRgb(show);  // (setOutputSurface, after an ImageReader's)
+    }
+    if (show) PostToSurface(surface, show, rotation, timestampNs);
     CVPixelBufferRelease(show);
+    if (tell && c->self) {
+      JMap m(env);
+      m.PutLong("0-media-time-us", ptsUs);
+      m.PutLong("0-system-nano", (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+      env->CallVoidMethod(c->self, gPostEvent, EVENT_FRAME_RENDERED, 0, 0, m.get());
+    }
   }
   if (c->async) {
     for (auto& r : made) Post(env, c, CB_OUTPUT_AVAILABLE, r.index, BufferInfo(env, 0, r.size, r.pts, r.flags));
@@ -1225,8 +1290,8 @@ void cs_setSurface(JNIEnv* env, jobject thiz, jobject surface) {  // MediaCodec.
 }
 void cs_setVideoScalingMode(JNIEnv*, jobject, jint) {}
 
-jobject MakeView(JNIEnv* env, Bytes& b) {
-  jobject buf = env->NewDirectByteBuffer(b.data(), (jlong)b.size());
+jobject MakeView(JNIEnv* env, uint8_t* data, size_t size) {
+  jobject buf = env->NewDirectByteBuffer(data, (jlong)size);
   jclass bo = env->FindClass("java/nio/ByteOrder");
   jobject native = env->CallStaticObjectMethod(bo, env->GetStaticMethodID(bo, "nativeOrder", "()Ljava/nio/ByteOrder;"));
   jclass bbc = env->FindClass("java/nio/ByteBuffer");
@@ -1242,13 +1307,23 @@ jobject cs_getBuffer(JNIEnv* env, jobject thiz, jboolean input, jint index) {
   Codec* c = GetCodec(env, thiz);
   if (!c) return nullptr;
   if (index < 0 || index >= (input ? kNumInput : kNumOutput)) return nullptr;
-  // Video frames stay in the decoder's pixel buffers: as on Android with an output Surface,
-  // there is no output ByteBuffer (players then size nothing by the frame's bytes).
-  if (!input && c->vdec) return nullptr;
-  jobject buf = MakeView(env, input ? c->in[index] : c->out[index]);
+  // On a Surface, video frames stay in the decoder's pixel buffers: as on Android there is no
+  // output ByteBuffer (players then size nothing by the frame's bytes).
+  if (!input && c->vdec && c->surface) return nullptr;
+  jobject buf;
+  if (c->enc) {
+    EncoderCodec::Buffer* b = input ? c->enc->input(index) : c->enc->output(index);
+    if (!b) return nullptr;
+    buf = MakeView(env, b->data, b->capacity);
+  } else {
+    Bytes& b = input ? c->in[index] : c->out[index];
+    buf = MakeView(env, b.data(), b.size());
+  }
   if (!input) {  // the valid part: [0, size)
     size_t size;
-    {
+    if (c->enc) {
+      size = c->enc->output(index)->size;
+    } else {
       std::lock_guard<std::mutex> g(c->lock);
       size = c->outSize[index];
     }
@@ -1263,7 +1338,7 @@ jobject cs_getBuffer(JNIEnv* env, jobject thiz, jboolean input, jint index) {
 jobjectArray cs_getBuffers(JNIEnv* env, jobject thiz, jboolean input) {
   Codec* c = GetCodec(env, thiz);
   if (!c) return nullptr;
-  if (!input && c->vdec) {  // (see cs_getBuffer) an array of nulls
+  if (!input && c->vdec && c->surface) {  // (see cs_getBuffer) an array of nulls
     jclass bbc = env->FindClass("java/nio/ByteBuffer");
     jobjectArray a = env->NewObjectArray(kNumOutput, bbc, nullptr);
     env->DeleteLocalRef(bbc);
@@ -1275,7 +1350,10 @@ jobjectArray cs_getBuffers(JNIEnv* env, jobject thiz, jboolean input) {
     jclass bbc = env->FindClass("java/nio/ByteBuffer");
     jobjectArray a = env->NewObjectArray(n, bbc, nullptr);
     for (int i = 0; i < n; i++) {
-      jobject v = MakeView(env, input ? c->in[i] : c->out[i]);
+      EncoderCodec::Buffer* b = !c->enc ? nullptr : input ? c->enc->input(i) : c->enc->output(i);
+      if (c->enc && !b) continue;  // (the input is a Surface)
+      Bytes& own = input ? c->in[i] : c->out[i];
+      jobject v = b ? MakeView(env, b->data, b->capacity) : MakeView(env, own.data(), own.size());
       env->SetObjectArrayElement(a, i, v);
       env->DeleteLocalRef(v);
     }
@@ -1288,11 +1366,99 @@ jobjectArray cs_getBuffers(JNIEnv* env, jobject thiz, jboolean input) {
 
 jobject cs_getOutputFormat(JNIEnv* env, jobject thiz, jint) {
   Codec* c = GetCodec(env, thiz);
-  return c ? OutputFormatMap(env, c) : nullptr;
+  if (!c) return nullptr;
+  return c->enc ? c->enc->OutputFormat(env) : OutputFormatMap(env, c);
+}
+
+/// MediaCodec.getInputImage / getOutputImage: the buffer's 4:2:0 planes (a MediaCodec.MediaImage).
+jobject cs_getImage(JNIEnv* env, jobject thiz, jboolean input, jint index) {
+  Codec* c = GetCodec(env, thiz);
+  if (!c) return nullptr;
+  uint8_t* data;
+  int w, h;
+  bool planar;
+  int64_t pts = 0;
+  if (c->enc) {
+    EncoderCodec::Buffer* b = input && c->enc->video() ? c->enc->input(index) : nullptr;
+    if (!b) return nullptr;
+    data = b->data;
+    w = c->enc->width();
+    h = c->enc->height();
+    planar = c->enc->planar();
+  } else {
+    if (input || !c->vdec || c->surface || index < 0 || index >= kNumOutput) return nullptr;
+    std::lock_guard<std::mutex> g(c->lock);
+    w = c->vdec->width;
+    h = c->vdec->height;
+    if (!c->frame[index] || c->out[index].size() < YuvSize(w, h)) return nullptr;
+    data = c->out[index].data();
+    planar = c->planar;
+    pts = c->framePts[index];
+  }
+  const uint32_t cw = uint32_t(w + 1) / 2, ch = uint32_t(h + 1) / 2, luma = uint32_t(w) * uint32_t(h);
+  // struct MediaImage2: type YUV, planes, width, height, bits (allocated), then for each of (up to)
+  // four planes: offset, column and row increments, horizontal and vertical subsampling.
+  const uint32_t info[26] = {
+      1, 3, uint32_t(w), uint32_t(h), 8, 8,
+      0, 1, uint32_t(w), 1, 1,
+      luma, planar ? 1u : 2u, planar ? cw : cw * 2, 2, 2,
+      planar ? luma + cw * ch : luma + 1, planar ? 1u : 2u, planar ? cw : cw * 2, 2, 2,
+  };
+  Bytes infoBytes(reinterpret_cast<const uint8_t*>(info), reinterpret_cast<const uint8_t*>(info) + sizeof info);
+  jobject jinfo = NewDirect(env, infoBytes);
+  jclass bo = env->FindClass("java/nio/ByteOrder"), bb = env->FindClass("java/nio/ByteBuffer");
+  jobject native = env->CallStaticObjectMethod(bo, env->GetStaticMethodID(bo, "nativeOrder", "()Ljava/nio/ByteOrder;"));
+  env->CallObjectMethod(jinfo, env->GetMethodID(bb, "order", "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;"), native);
+  jobject buffer = MakeView(env, data, YuvSize(w, h));
+  jclass image = env->FindClass("android/media/MediaCodec$MediaImage");
+  return env->NewObject(image, env->GetMethodID(image, "<init>", "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;ZJIILandroid/graphics/Rect;)V"),
+                        buffer, jinfo, jboolean(!input), jlong(pts), 0, 0, nullptr);
+}
+
+template <typename F>
+F Host(const char* name) {  // (the surface functions live in libandroid_runtime)
+  return reinterpret_cast<F>(dlsym(RTLD_DEFAULT, name));
+}
+
+jobject cs_createInputSurface(JNIEnv* env, jobject thiz) {
+  Codec* c = GetCodec(env, thiz);
+  if (!c) return nullptr;
+  int64_t s = c->enc && !c->enc->started() ? c->enc->CreateInputSurface() : 0;
+  auto toJava = Host<decltype(&andropkg_surface_to_java)>("andropkg_surface_to_java");
+  if (s && toJava) return toJava(env, s);
+  Throw(env, "java/lang/IllegalStateException", "no input Surface in this state");
+  return nullptr;
+}
+
+void cs_setInputSurface(JNIEnv* env, jobject thiz, jobject surface) {
+  Codec* c = GetCodec(env, thiz);
+  if (!c) return;
+  if (!c->enc || c->enc->started() || !c->enc->SetInputSurface(SurfaceNative(env, surface)))
+    Throw(env, "java/lang/IllegalStateException", "no input Surface in this state");
+}
+
+jobject cs_createPersistentSurface(JNIEnv* env, jclass) {
+  auto create = Host<decltype(&andropkg_surface_create_consumer)>("andropkg_surface_create_consumer");
+  if (!create) return nullptr;
+  jclass c = env->FindClass("android/media/MediaCodec$PersistentSurface");
+  jobject r = env->NewObject(c, env->GetMethodID(c, "<init>", "()V"));
+  if (!r) return nullptr;
+  SurfaceNative(env, r);  // (gSurfaceNative)
+  int64_t s = create(1, 1, 0x22 /* PRIVATE */, 0, 1 << 16 /* USAGE_VIDEO_ENCODE */, nullptr, nullptr);
+  env->SetLongField(r, gSurfaceNative, s);
+  env->SetLongField(r, env->GetFieldID(c, "mPersistentObject", "J"), s);
+  return r;
+}
+
+void cs_releasePersistentSurface(JNIEnv* env, jclass, jobject surface) {
+  auto detach = Host<decltype(&andropkg_surface_detach_consumer)>("andropkg_surface_detach_consumer");
+  int64_t s = SurfaceNative(env, surface);
+  if (s && detach) detach(s);
 }
 jobject cs_getFormat(JNIEnv* env, jobject thiz, jboolean input) {
   Codec* c = GetCodec(env, thiz);
   if (!c) return nullptr;
+  if (c->enc) return input ? c->enc->InputFormat(env) : c->enc->OutputFormat(env);
   if (!input) return OutputFormatMap(env, c);
   JMap m(env);
   m.PutString("mime", kCodecs[c->desc].mime);
@@ -1312,9 +1478,13 @@ jstring cs_getCanonicalName(JNIEnv* env, jobject thiz) {
   Codec* c = GetCodec(env, thiz);
   return c ? env->NewStringUTF(kCodecs[c->desc].name) : nullptr;
 }
-void cs_setParameters(JNIEnv*, jobject, jobjectArray, jobjectArray) {}
+void cs_setParameters(JNIEnv* env, jobject thiz, jobjectArray keys, jobjectArray values) {
+  Codec* c = GetCodec(env, thiz);
+  if (c && c->enc) c->enc->SetParameters(Format::From(env, keys, values));
+}
 void cs_signalEos(JNIEnv* env, jobject thiz) {
-  Throw(env, "java/lang/IllegalStateException", "no input surface");
+  Codec* c = GetCodec(env, thiz);
+  if (c && (!c->enc || !c->enc->SignalEndOfInput())) Throw(env, "java/lang/IllegalStateException", "no input surface");
 }
 
 // ---- MediaCodecList / MediaCodecInfo ---------------------------------------------------------
@@ -1325,11 +1495,14 @@ jobject Capabilities(JNIEnv* env, int i) {
   JMap def(env);
   def.PutString("mime", kCodecs[i].mime);
   JMap caps(env);
+  const bool encoder = kCodecs[i].encoder;
   if (IsVideo(i)) {
     // What VideoToolbox decodes on iPhones: AVC Baseline/Main/High (level 5.2), HEVC Main/Main10 (5.1).
     bool hevc = strcmp(kCodecs[i].mime, "video/hevc") == 0;
     std::vector<std::pair<int, int>> pls = hevc ? std::vector<std::pair<int, int>>{{1, 0x10000}, {2, 0x10000}}
                                                 : std::vector<std::pair<int, int>>{{1, 0x10000}, {2, 0x10000}, {8, 0x10000}};
+    if (encoder && hevc) pls = {{1, 0x10000}};  // (8-bit input)
+    if (encoder && !hevc) pls.push_back({0x10000, 0x10000});  // ConstrainedBaseline
     levels = env->NewObjectArray((jsize)pls.size(), pl, nullptr);
     jmethodID ctor = env->GetMethodID(pl, "<init>", "()V");
     jfieldID fp = env->GetFieldID(pl, "profile", "I"), fl = env->GetFieldID(pl, "level", "I");
@@ -1340,16 +1513,36 @@ jobject Capabilities(JNIEnv* env, int i) {
       env->SetObjectArrayElement(levels, (jsize)k, o);
       env->DeleteLocalRef(o);
     }
-    jint fmts[] = {0x7F420888, 0x7F000789};  // YUV420Flexible, Surface
-    colors = env->NewIntArray(2);
-    env->SetIntArrayRegion(colors, 0, 2, fmts);
-    caps.PutString("size-range", "2x2-4096x4096");
+    jint fmts[] = {0x7F420888, 0x7F000789, 21, 19};  // YUV420Flexible, Surface, SemiPlanar, Planar
+    colors = env->NewIntArray(4);
+    env->SetIntArrayRegion(colors, 0, 4, fmts);
+    caps.PutString("size-range", encoder ? "16x16-4096x4096" : "2x2-4096x4096");
     caps.PutString("alignment", "2x2");
     caps.PutString("block-size", "16x16");
     caps.PutString("blocks-per-second-range", "1-1958400");
     caps.PutString("frame-rate-range", "1-240");
     caps.PutString("bitrate-range", "1-240000000");
-    caps.PutInt("feature-adaptive-playback", 1);  // features are Integers (CodecCapabilities)
+    if (encoder) {
+      caps.PutString("feature-bitrate-modes", "VBR,CBR,CQ");
+      caps.PutString("quality-range", "1-100");
+      caps.PutString("quality-default", "80");
+    } else {
+      caps.PutInt("feature-adaptive-playback", 1);  // features are Integers (CodecCapabilities)
+    }
+  } else if (encoder) {
+    bool aac = strcmp(kCodecs[i].mime, "audio/mp4a-latm") == 0;
+    levels = env->NewObjectArray(aac ? 1 : 0, pl, nullptr);
+    if (aac) {
+      jobject o = env->NewObject(pl, env->GetMethodID(pl, "<init>", "()V"));
+      env->SetIntField(o, env->GetFieldID(pl, "profile", "I"), 2);  // AACObjectLC
+      env->SetObjectArrayElement(levels, 0, o);
+      env->DeleteLocalRef(o);
+    }
+    colors = env->NewIntArray(0);
+    caps.PutString("max-channel-count", "2");
+    caps.PutString("sample-rate-ranges", aac ? "8000,11025,12000,16000,22050,24000,32000,44100,48000" : "8000,12000,16000,24000,48000");
+    caps.PutString("bitrate-range", aac ? "8000-320000" : "6000-510000");
+    caps.PutString("feature-bitrate-modes", "VBR,CBR");
   } else {
   levels = env->NewObjectArray(0, pl, nullptr);
   colors = env->NewIntArray(0);
@@ -1361,7 +1554,7 @@ jobject Capabilities(JNIEnv* env, int i) {
   jobject r = env->NewObject(cc,
                              env->GetMethodID(cc, "<init>",
                                               "([Landroid/media/MediaCodecInfo$CodecProfileLevel;[IZLjava/util/Map;Ljava/util/Map;)V"),
-                             levels, colors, JNI_FALSE, def.get(), caps.get());
+                             levels, colors, jboolean(encoder), def.get(), caps.get());
   env->DeleteLocalRef(cc);
   env->DeleteLocalRef(pl);
   return r;
@@ -1378,7 +1571,9 @@ jint cl_count(JNIEnv* env, jclass) {
   return getenv("ANDROPKG_TEST_NO_CODECS") ? 0 : kNumCodecs;
 }
 jstring cl_name(JNIEnv* env, jclass, jint i) { return i >= 0 && i < kNumCodecs ? env->NewStringUTF(kCodecs[i].name) : nullptr; }
-jint cl_attributes(JNIEnv*, jclass, jint) { return 4; }  // FLAG_IS_SOFTWARE_ONLY
+// MediaCodecInfo's flags: encoder (1); hardware accelerated (8: VideoToolbox) or software only (4).
+int Attributes(int i) { return (kCodecs[i].encoder ? 1 : 0) | (IsVideo(i) ? 8 : 4); }
+jint cl_attributes(JNIEnv*, jclass, jint i) { return i >= 0 && i < kNumCodecs ? Attributes(i) : 0; }
 jobjectArray cl_types(JNIEnv* env, jclass, jint i) {
   if (i < 0 || i >= kNumCodecs) return nullptr;
   jobjectArray a = env->NewObjectArray(1, env->FindClass("java/lang/String"), nullptr);
@@ -1399,7 +1594,7 @@ jobject cs_getOwnCodecInfo(JNIEnv* env, jobject thiz) {
   jclass ci = env->FindClass("android/media/MediaCodecInfo");
   jstring name = env->NewStringUTF(kCodecs[c->desc].name);
   return env->NewObject(ci, env->GetMethodID(ci, "<init>", "(Ljava/lang/String;Ljava/lang/String;I[Landroid/media/MediaCodecInfo$CodecCapabilities;)V"),
-                        name, name, 4, caps);
+                        name, name, Attributes(c->desc), caps);
 }
 
 // ---- MediaExtractor ---------------------------------------------------------------------------
@@ -1412,6 +1607,7 @@ struct Track {
   std::string mime;
   int rate = 0, channels = 0;
   int width = 0, height = 0;  // (video)
+  int rotation = 0;           // clockwise, to show it
   float frameRate = 0;
   int64_t durationUs = -1;
   std::vector<Bytes> csd;
@@ -1568,6 +1764,8 @@ bool OpenVideoTracks(Extractor* x, const Bytes& file) {
       t->width = dim.width;
       t->height = dim.height;
       t->frameRate = track.nominalFrameRate;
+      CGAffineTransform turn = track.preferredTransform;
+      t->rotation = ((int)lrint(atan2(turn.b, turn.a) * 180 / M_PI) + 360) % 360;
       t->durationUs = (int64_t)(CMTimeGetSeconds(asset.duration) * 1e6);
       static const uint8_t kStart[] = {0, 0, 0, 1};
       size_t count = 0;
@@ -1809,6 +2007,7 @@ jobject ex_trackFormat(JNIEnv* env, jobject thiz, jint i) {
     m.PutInt("width", t.width);
     m.PutInt("height", t.height);
     if (t.frameRate > 0) m.PutInt("frame-rate", (int)lrintf(t.frameRate));
+    if (t.rotation) m.PutInt("rotation-degrees", t.rotation);
   } else {
     m.PutInt("sample-rate", t.rate);
     m.PutInt("channel-count", t.channels);
@@ -2004,6 +2203,7 @@ void RegisterCodecs(JNIEnv* env) {
       M("native_start", "()V", cs_start),
       M("native_stop", "()V", cs_stop),
       M("native_flush", "()V", cs_flush),
+      M("native_enableOnFrameRenderedListener", "(Z)V", cs_enableRendered),
       M("native_dequeueInputBuffer", "(J)I", cs_dequeueInput),
       M("native_queueInputBuffer", "(IIIJI)V", cs_queueInput),
       M("native_queueSecureInputBuffer", "(IILandroid/media/MediaCodec$CryptoInfo;JI)V", cs_queueSecureInput),
@@ -2017,6 +2217,11 @@ void RegisterCodecs(JNIEnv* env) {
       M("getOwnCodecInfo", "()Landroid/media/MediaCodecInfo;", cs_getOwnCodecInfo),
       M("setParameters", "([Ljava/lang/String;[Ljava/lang/Object;)V", cs_setParameters),
       M("signalEndOfInputStream", "()V", cs_signalEos),
+      M("getImage", "(ZI)Landroid/media/Image;", cs_getImage),
+      M("createInputSurface", "()Landroid/view/Surface;", cs_createInputSurface),
+      M("native_setInputSurface", "(Landroid/view/Surface;)V", cs_setInputSurface),
+      M("native_createPersistentInputSurface", "()Landroid/media/MediaCodec$PersistentSurface;", cs_createPersistentSurface),
+      M("native_releasePersistentInputSurface", "(Landroid/view/Surface;)V", cs_releasePersistentSurface),
       M("native_setSurface", "(Landroid/view/Surface;)V", cs_setSurface),
       M("setVideoScalingMode", "(I)V", cs_setVideoScalingMode),
   };

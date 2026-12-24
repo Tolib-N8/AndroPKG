@@ -82,7 +82,65 @@ final class HostBridge {
         }
     }
 
+    private static native void nativeShortcuts(String items, String app);
+
+    /** The icon's quick actions: a JSON array of {"id", "title"}. */
+    static void shortcuts(String items, String app) {
+        try {
+            nativeShortcuts(items, app);
+        } catch (UnsatisfiedLinkError e) {
+            // (no host)
+        }
+    }
+
+    private static native void nativeKeepRunning(boolean on);
+
+    private static final java.util.Set<String> busy = new java.util.HashSet<>();
+
+    /** While someone has something to finish, the app runs on for a while in the background (iOS: about 30 s). */
+    static void keepRunning(String who, boolean on) {
+        synchronized (busy) {
+            boolean was = !busy.isEmpty();
+            if (on) busy.add(who);
+            else busy.remove(who);
+            if (was == !busy.isEmpty()) return;
+            try {
+                nativeKeepRunning(on);
+            } catch (UnsatisfiedLinkError e) {
+                // (no host)
+            }
+        }
+    }
+
+    private static native void nativeSystemBars(boolean status, boolean navigation, boolean darkIcons);
+
+    private static int bars = -1;
+
+    /** The status bar (with dark or light icons) and the home indicator show or hide with Android's bars. */
+    static void systemBars(boolean status, boolean navigation, boolean darkIcons) {
+        int now = (status ? 1 : 0) | (navigation ? 2 : 0) | (darkIcons ? 4 : 0);
+        if (now == bars) return;
+        try {
+            nativeSystemBars(status, navigation, darkIcons);
+            bars = now;
+            Log.i(TAG, "system bars: status " + (status ? darkIcons ? "dark" : "light" : "hidden")
+                    + ", navigation " + (navigation ? "shown" : "hidden"));
+        } catch (UnsatisfiedLinkError e) {
+            // (before the first window: told again then)
+        }
+    }
+
     private static android.os.Handler main;
+
+    /** The host's browser asks about a link of a sign-in page (SystemIntents). */
+    static String signInGoesTo(String url) {
+        try {
+            return SystemIntents.signInGoesTo(url);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "signInGoesTo", e);
+            return null;
+        }
+    }
 
     /** The host calls this when the picker (or another of its screens) finishes (null/empty = cancelled). */
     static void onMediaPicked(int requestId, String[] paths) {

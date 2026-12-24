@@ -42,6 +42,9 @@ else()
   set(ANDROPKG_OPT_FLAGS -DNDEBUG -O2 -g)
   add_compile_options(${ANDROPKG_OPT_FLAGS})
 endif()
+# __FILE__ in messages: from the repository's root on (an app that is given away names no home directory).
+get_filename_component(_andropkg_root ${ANDROPKG_ROOT} REALPATH)
+add_compile_options("-fmacro-prefix-map=${_andropkg_root}/=" "-fmacro-prefix-map=${ANDROPKG_ROOT}/=")
 if(NOT CMAKE_OSX_SYSROOT)
   execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE CMAKE_OSX_SYSROOT OUTPUT_STRIP_TRAILING_WHITESPACE)
 endif()
@@ -216,22 +219,35 @@ target_include_directories(libinput PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen/inpu
 # headers, so the Linux compat include setup does not apply to them).
 add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/notifications.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/host_bridge.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/camera.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc)
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/camera.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_input.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/host_permissions.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/device.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/service_discovery.cc
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/bluetooth.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/bluetooth_peripheral.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/speech.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/contacts.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/calendar.mm)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_reader.mm)
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/codec_encoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/encoders.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/container_writer.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_recorder.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_core.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_reader.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_writer.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/ndk_image.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/ndk_media.cc)
 add_library(andropkg_soundpool OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/soundpool.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm)
 foreach(_t andropkg_audio andropkg_media_player andropkg_soundpool)
   target_compile_options(${_t} PRIVATE -fobjc-arc -std=gnu++17)
   target_include_directories(${_t} PRIVATE ${ANDROPKG_AOSP}/libnativehelper/include_jni
-                             ${ANDROPKG_AOSP}/external/tremolo/Tremolo ${ANDROPKG_AOSP}/external/libopus/include)
+                             ${ANDROPKG_AOSP}/external/tremolo/Tremolo ${ANDROPKG_AOSP}/external/libopus/include
+                             ${ANDROPKG_AOSP}/frameworks/native/libs/nativewindow/include
+                             ${ANDROPKG_AOSP}/frameworks/native/libs/arect/include
+                             ${ANDROPKG_AOSP}/frameworks/native/include)
 endforeach()
 # Each dylib carries its own copy of the Ogg decoders (Tremolo, libopus).
 andropkg_jni_dylib(libmedia_jni andropkg_media_player libvorbisidec libopus)
 target_link_libraries(libmedia_jni_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework CoreMedia"
-                      "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreVideo" "-framework QuartzCore")
+                      "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreVideo" "-framework QuartzCore"
+                      "-framework Accelerate" "-framework CoreGraphics")
 andropkg_jni_dylib(libsoundpool andropkg_soundpool libvorbisidec libopus)
 target_link_libraries(libsoundpool_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework AudioToolbox"
                       "-framework CoreMedia" "-framework VideoToolbox" "-framework CoreVideo")
@@ -244,7 +260,8 @@ add_library(andropkg_skia_metal OBJECT ${ANDROPKG_SKIA_MTL_SRCS} ${CMAKE_CURRENT
 target_include_directories(andropkg_skia_metal PRIVATE $<TARGET_PROPERTY:libskia,INCLUDE_DIRECTORIES>)
 target_compile_options(andropkg_skia_metal PRIVATE $<TARGET_PROPERTY:libskia,COMPILE_OPTIONS> -fobjc-arc -std=gnu++17 -fno-rtti)
 
-add_library(andropkg_webview OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/webview/wkwebview.mm)
+add_library(andropkg_webview OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/webview/wkwebview.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/webview/web_content.mm)
 target_compile_options(andropkg_webview PRIVATE -fobjc-arc -std=gnu++17)
 target_include_directories(andropkg_webview PRIVATE ${ANDROPKG_AOSP}/libnativehelper/include_jni)
 andropkg_jni_dylib(libandroid_runtime andropkg_audio andropkg_webview andropkg_skia_metal libandroid_runtime libandroidfw libincfs-utils libutils libcutils
@@ -253,7 +270,8 @@ andropkg_jni_dylib(libandroid_runtime andropkg_audio andropkg_webview andropkg_s
     libsqlite libsqlite3_android)
 # Skia's Apple ports (CoreText fonts, CG/ImageIO codecs) are part of the build.
 if(ANDROPKG_PLATFORM STREQUAL "ios")
-  set(_uti_fw "-framework MobileCoreServices")
+  set(_uti_fw "-framework MobileCoreServices" "-framework UIKit" "-framework CoreHaptics" "-framework CoreLocation"
+              "-framework LocalAuthentication" "-framework MapKit")
 else()
   set(_uti_fw "-framework CoreServices")
 endif()
@@ -261,11 +279,12 @@ target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework CoreFoundatio
                       "-framework CoreText" "-framework ImageIO" ${_uti_fw}
                       "-framework Foundation" "-framework AudioToolbox" "-framework AVFoundation"
                       "-framework MediaPlayer" "-framework Metal" "-framework QuartzCore" "-framework CoreVideo"
-                      "-framework UserNotifications" "-framework CoreMedia" "-framework VideoToolbox")
+                      "-framework UserNotifications" "-framework CoreMedia" "-framework VideoToolbox"
+                      "-framework CoreBluetooth" "-framework IOSurface" "-framework Speech" "-framework Contacts" "-framework EventKit")
 if(ANDROPKG_PLATFORM STREQUAL "ios")
-  target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework UIKit" "-framework WebKit")
+  target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework UIKit" "-framework WebKit" "-framework Security")
 else()
-  target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework AppKit")
+  target_link_libraries(libandroid_runtime_dylib PRIVATE "-framework AppKit" "-framework WebKit" "-framework Security")
 endif()
 
 # ---- NDK layer: Android arm64 ELF libraries of apps (loader/, shim/, ndk-libs/) -------------
@@ -290,7 +309,7 @@ set_target_properties(andropkg_ndk PROPERTIES OUTPUT_NAME andropkg_ndk INSTALL_N
 target_include_directories(andropkg_ndk PRIVATE ${ANDROPKG_ROOT}/loader/include ${ANDROPKG_ROOT}/shim/include
                            ${ANDROPKG_ROOT}/ndk-libs ${_ndkgen} ${ANDROPKG_AOSP}/libnativehelper/include_jni)
 target_compile_options(andropkg_ndk PRIVATE $<$<COMPILE_LANGUAGE:C>:-std=gnu11 -Wno-unused-parameter>)
-target_link_libraries(andropkg_ndk PRIVATE andropkg_art libandroid_runtime_dylib andropkg_gl z
+target_link_libraries(andropkg_ndk PRIVATE andropkg_art libandroid_runtime_dylib andropkg_gl z resolv
                       "-framework AudioToolbox")  # AAudio / OpenSL ES (aaudio.c)
 
 # ---- EGL + GLES (runtime/opengl): libandropkg_gl -----------------------------------------------
@@ -321,6 +340,8 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/opengl/egl.m PROPERTIES
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/opengl/external.mm PROPERTIES
                             COMPILE_OPTIONS "-std=gnu++17;-fno-objc-arc;-fvisibility=hidden")
 target_include_directories(andropkg_gl PRIVATE ${ANDROPKG_AOSP}/frameworks/native/opengl/include
+                           ${ANDROPKG_AOSP}/frameworks/native/libs/nativewindow/include
+                           ${ANDROPKG_AOSP}/frameworks/native/libs/arect/include
                            ${ANDROPKG_AOSP}/system/logging/liblog/include)
 target_link_libraries(andropkg_gl PRIVATE andropkg_art libandroid_runtime_dylib "-framework Foundation"
                       "-framework CoreVideo" "-framework IOSurface")

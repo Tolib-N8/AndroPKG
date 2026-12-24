@@ -27,20 +27,27 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BooleanSupplier;
 
 /**
  * Intents for Android's system apps, none of which are here: iOS has its own, which the host
  * shows (HostBridge.request; host-app SystemApps.mm):
  *
  *   ACTION_VIEW of a web page     Safari over the app; a sign-in page that returns to the app
- *                                 through its URL scheme, iOS's web sign-in
+ *                                 through its URL scheme, iOS's web sign-in; one that returns
+ *                                 through a web link of the app's, AndroPkg's own browser
  *   ACTION_VIEW of a file         Quick Look
  *   ACTION_SEND, SEND_MULTIPLE    the share sheet
  *   OPEN_DOCUMENT, GET_CONTENT,   Files; the answers are DocumentsImpl's documents
  *   CREATE_DOCUMENT, ..._TREE
  *   tel:, mailto:, sms:, geo:     the iOS app for it
+ *   a contact: PICK, INSERT, ...  iOS's contacts (ContactsProvider)
+ *   an event: INSERT, VIEW, ...   iOS's calendar (CalendarProvider)
+ *   PrintManager's print dialog   iOS's print screen (PrintManagerImpl)
+ *   MediaStore.createDeleteRequest and the like  a question (MediaRequests)
+ *   VIEW_DOWNLOADS                shared storage's Download folder, in Files
  *
- * Photos and the camera are PhotoPicker's. ActivityStack pauses the activity that asks and
+ * Photos and the camera are PhotoPicker's, packages PackageInstallerScreen's. ActivityStack pauses the activity that asks and
  * resumes it with the answer, as if a system app's activity had been over it.
  */
 final class SystemIntents {
@@ -52,6 +59,7 @@ final class SystemIntents {
         final List<String> args = new ArrayList<>();     // "key=value"
         final List<Uri> files = new ArrayList<>();       // copied out for the host first ("file=<path>")
         String fileType;                                 // their MIME type, if the intent tells
+        BooleanSupplier before;                          // runs first, on a thread of its own; false: nothing to show
         Answer answer = a -> null;
 
         Request(String kind) { this.kind = kind; }
@@ -78,9 +86,15 @@ final class SystemIntents {
             EMAIL = {"com.android.email", "com.android.email.activity.ComposeActivityEmail", "Mail"},
             MESSAGES = {"com.android.messaging", "com.android.messaging.ui.conversation.LaunchConversationActivity", "Messages"},
             MAPS = {"com.android.maps", "com.android.maps.MapsActivity", "Maps"},
-            LINKS = {"com.android.links", "com.android.links.LinkActivity", "iOS"};
+            LINKS = {"com.android.links", "com.android.links.LinkActivity", "iOS"},
+            CONTACTS = {"com.android.contacts", "com.android.contacts.activities.PeopleActivity", "Contacts"},
+            CALENDAR = {"com.android.calendar", "com.android.calendar.AllInOneActivity", "Calendar"},
+            PRINTER = {PrintManagerImpl.PACKAGE, PrintManagerImpl.PACKAGE + ".ui.PrintActivity", "iOS"},
+            MEDIA = {MediaRequests.PACKAGE, "com.android.providers.media.PermissionActivity", "Media"},
+            SPEECH = {Speech.PACKAGE, Speech.PACKAGE + ".SpeechActivity", "iOS"},
+            INSTALLER = {"com.android.packageinstaller", "com.android.packageinstaller.InstallStart", "Package installer"};
     private static final List<String[]> APPS =
-            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS);
+            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, CALENDAR, PRINTER, MEDIA, SPEECH, INSTALLER);
 
     private static String[] appFor(Intent intent, String type) {
         String a = intent.getAction();
@@ -95,6 +109,7 @@ final class SystemIntents {
             case Intent.ACTION_OPEN_DOCUMENT:
             case Intent.ACTION_CREATE_DOCUMENT:
             case Intent.ACTION_OPEN_DOCUMENT_TREE:
+            case android.app.DownloadManager.ACTION_VIEW_DOWNLOADS:
                 app = FILES;
                 break;
             case Intent.ACTION_GET_CONTENT:
@@ -104,6 +119,9 @@ final class SystemIntents {
                 break;
             case Intent.ACTION_WEB_SEARCH:
                 app = BROWSER;
+                break;
+            case PrintManagerImpl.ACTION:
+                app = PRINTER;
                 break;
             case Intent.ACTION_DIAL:
             case Intent.ACTION_CALL:
@@ -116,6 +134,11 @@ final class SystemIntents {
             default:
                 break;
         }
+        if (PackageInstallerScreen.takes(intent, type)) app = INSTALLER;
+        if (Speech.takes(intent)) app = SPEECH;
+        if (MediaRequests.takes(a)) app = MEDIA;
+        if (ContactsProvider.takes(intent, type)) app = CONTACTS;
+        if (CalendarProvider.takes(intent, type)) app = CALENDAR;
         // An app may name the activity it found before (queryIntentActivities); another package
         // is an app that is not installed.
         String named = namedPackage(intent);
@@ -130,7 +153,7 @@ final class SystemIntents {
             case "content":
             case "file":
                 if (type == null) type = intent.getType();
-                return "application/vnd.android.package-archive".equals(type) ? null : VIEWER;
+                return VIEWER;
             case "tel":
                 return DIALER;
             case "mailto":
@@ -240,6 +263,10 @@ final class SystemIntents {
         if (app == null) return null;
         if (app == SHARE) return share(intent);
         if (app == FILES) return files(intent);
+        if (app == CONTACTS) return ContactsProvider.request(intent, type);
+        if (app == CALENDAR) return CalendarProvider.request(intent);
+        if (app == MEDIA) return MediaRequests.request(intent);
+        if (app == PRINTER) return PrintManagerImpl.INSTANCE.request(intent);
         if (app == VIEWER) {
             Request r = new Request("preview");
             r.files.add(intent.getData());
@@ -252,6 +279,18 @@ final class SystemIntents {
 
     /** The app's page in iOS's Settings (its permissions). */
     static Request appSettings() { return new Request("open").arg("url", "app-settings:"); }
+
+    private static final String CREDENTIAL = "credential";
+
+    private static Request credential(Intent intent) {
+        Request r = new Request(CREDENTIAL);
+        for (String key : new String[] {"android.app.extra.TITLE", "android.app.extra.DESCRIPTION"}) {
+            CharSequence t = intent.getCharSequenceExtra(key);
+            if (t != null && t.length() > 0) r.args.add(t.toString());
+        }
+        r.answer = a -> a == null || a.length == 0 ? null : new Intent();
+        return r;
+    }
 
     private static Request share(Intent intent) {
         CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
@@ -290,6 +329,11 @@ final class SystemIntents {
 
     private static Request files(Intent intent) {
         String action = intent.getAction();
+        if (android.app.DownloadManager.ACTION_VIEW_DOWNLOADS.equals(action)) {
+            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS).mkdirs();
+            return new Request("open").arg("url", "shareddocuments://"
+                    + Uri.encode(System.getenv("ANDROPKG_STORAGE_DIR") + "/Download", "/"));
+        }
         if (Intent.ACTION_OPEN_DOCUMENT_TREE.equals(action)) {
             Request r = new Request("open-tree");
             r.answer = DocumentsImpl::treeResult;
@@ -326,9 +370,19 @@ final class SystemIntents {
             return new Request("browse").arg("url", q);
         }
         String url = intent.getDataString();
-        String scheme = redirectScheme(intent.getData());
+        Uri page = intent.getData();
+        String scheme = redirectScheme(page), back = scheme != null ? null : webRedirect(page);
+        boolean signIn = looksLikeSignIn(page);
+        if (scheme == null && back == null && signIn && !ownSchemes().isEmpty()) scheme = likelyScheme();
         if (scheme != null) {
             Request r = new Request("auth").arg("scheme", scheme).arg("url", url);
+            r.answer = SystemIntents::redirected;
+            return r;
+        }
+        if (back != null || signIn && hasWebLinks()) {
+            returnsTo = back;
+            startHost = host(page);
+            Request r = new Request("signin").arg("url", url);
             r.answer = SystemIntents::redirected;
             return r;
         }
@@ -340,8 +394,8 @@ final class SystemIntents {
     /** The sign-in page went to the app's own link, which a browser sends as an intent. */
     private static Intent redirected(String[] answer) {
         if (answer == null || answer.length == 0) return null;
-        Intent link = new Intent(Intent.ACTION_VIEW, Uri.parse(answer[0]))
-                .addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        Intent link = asIntent(answer[0]);
+        if (link == null) return null;
         ActivityInfo info = ActivityStack.resolve(link);
         if (info == null) Log.w(TAG, "no activity for the sign-in's redirect (scheme " + scheme(link.getData()) + ")");
         else AndroPkgSystem.stack.start(info, link, null, null, -1);
@@ -351,18 +405,23 @@ final class SystemIntents {
     /**
      * The app's URL scheme that a sign-in page returns to, or null for other pages. iOS has no
      * app registered for it, so it must be known when the page opens: OAuth's redirect_uri (or
-     * whatever a site calls it) is a parameter of the page's address. Where the address only
-     * looks like a sign-in, the app's scheme is assumed.
+     * whatever a site calls it) is a parameter of the page's address.
      */
     private static String redirectScheme(Uri page) {
         Set<String> schemes = ownSchemes();
-        if (schemes.isEmpty() || page == null) return null;
-        String found = schemeIn(page, schemes, 3);
-        if (found != null) return found;
+        return schemes.isEmpty() || page == null ? null : schemeIn(page, schemes, 3);
+    }
+
+    private static boolean looksLikeSignIn(Uri page) {
+        if (page == null || !page.isHierarchical()) return false;
         String path = page.getPath() == null ? "" : page.getPath().toLowerCase(Locale.ROOT);
-        boolean signIn = page.getEncodedQuery() != null && page.getEncodedQuery().contains("client_id=")
+        return page.getEncodedQuery() != null && page.getEncodedQuery().contains("client_id=")
                 || path.contains("oauth") || path.contains("authorize");
-        if (!signIn) return null;
+    }
+
+    /** For an address that only looks like a sign-in: the app's scheme, its package name rather than others. */
+    private static String likelyScheme() {
+        Set<String> schemes = ownSchemes();
         for (String s : schemes) {
             if (s.startsWith(AndroPkgSystem.appInfo.packageName.toLowerCase(Locale.ROOT))) return s;
         }
@@ -385,19 +444,115 @@ final class SystemIntents {
         return null;
     }
 
-    /** The schemes of links that browsers may open in the app (not the web's). */
-    private static Set<String> ownSchemes() {
-        Set<String> schemes = new LinkedHashSet<>();
+    // -- a sign-in page that returns through a web link of the app's (an App Link)
+    //
+    // iOS gives such links only to apps that the website names, which AndroPkg cannot be. The page
+    // opens in a browser of AndroPkg's own (host-app SignInBrowser.mm) instead, which asks here
+    // about each page that it is about to go to.
+
+    private static volatile String returnsTo;  // the redirect, without its parameters; null: not known
+    private static volatile String startHost;
+
+    private static String host(Uri u) {
+        return u == null || u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.ROOT);
+    }
+    private static boolean isWeb(Uri u) { return scheme(u).equals("https") || scheme(u).equals("http"); }
+
+    /** Whether an activity of the app takes this web link: one with a filter for its site, not for any (as browsers have). */
+    private static boolean takesWebLink(Uri link) {
+        for (IntentFilter f : browsable()) {
+            if (f.countDataAuthorities() > 0 && f.matchData(null, scheme(link), link) >= 0) return true;
+        }
+        return false;
+    }
+    private static boolean hasWebLinks() {
+        for (IntentFilter f : browsable()) if (f.countDataAuthorities() > 0 && f.hasDataScheme("https")) return true;
+        return false;
+    }
+
+    /** A web link of the app's that is where the page says it will return to; null for none. */
+    private static String webRedirect(Uri page) {
+        return page == null || !hasWebLinks() ? null : webRedirect(page, looksLikeSignIn(page), 3);
+    }
+    private static String webRedirect(Uri page, boolean signIn, int depth) {
+        if (depth == 0 || !page.isHierarchical()) return null;
+        for (String name : page.getQueryParameterNames()) {
+            // (A page to share a link on has the app's link, too, but does not go there.)
+            boolean named = signIn || name.toLowerCase(Locale.ROOT).matches(".*(redirect|return|callback|continue|success).*");
+            for (String value : page.getQueryParameters(name)) {
+                Uri link = Uri.parse(value);
+                if (!isWeb(link)) continue;
+                if (named && takesWebLink(link)) return bare(link);
+                String nested = webRedirect(link, signIn || looksLikeSignIn(link), depth - 1);
+                if (nested != null) return nested;
+            }
+        }
+        return null;
+    }
+
+    private static String bare(Uri link) {
+        String path = link.getPath() == null ? "" : link.getPath();
+        return scheme(link) + "://" + host(link) + (link.getPort() > 0 ? ":" + link.getPort() : "")
+                + (path.endsWith("/") ? path.substring(0, path.length() - 1) : path);
+    }
+
+    /**
+     * What the browser does with a link that a page goes to: null to go there, "app" if that is
+     * the app's (the sign-in's end), "none" for nothing, or another page to go to.
+     */
+    static String signInGoesTo(String url) {
+        Uri link = Uri.parse(url);
+        if (isWeb(link)) {
+            String back = returnsTo;
+            // (The app may take all links of the site that the sign-in is on.)
+            boolean own = back != null ? bare(link).equals(back) : !host(link).equals(startHost) && takesWebLink(link);
+            return own ? "app" : null;
+        }
+        Intent i = asIntent(url);
+        if (i != null && ActivityStack.resolve(i) != null) return "app";
+        String other = i == null ? null : i.getStringExtra("browser_fallback_url");
+        return other != null && isWeb(Uri.parse(other)) ? other : "none";
+    }
+
+    /** What a browser sends for a link: also "intent:" ones, which name no component of the app's. */
+    private static Intent asIntent(String url) {
+        Intent i;
+        if (url.startsWith("intent:")) {
+            try {
+                i = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
+            } catch (java.net.URISyntaxException e) {
+                return null;
+            }
+            i.setComponent(null);
+            i.setSelector(null);
+            i.setFlags(0);
+        } else {
+            i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+        }
+        return i.addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
+
+    /** The filters for links that browsers may open in the app. */
+    private static List<IntentFilter> browsable() {
+        List<IntentFilter> all = new ArrayList<>();
         for (Object a : AndroPkgSystem.components("activities")) {
             @SuppressWarnings("unchecked")
             List<Object> filters = (List<Object>) Hidden.getField(a, "intents");
             for (Object o : filters) {
                 IntentFilter f = (IntentFilter) o;
-                if (!f.hasAction(Intent.ACTION_VIEW) || !f.hasCategory(Intent.CATEGORY_BROWSABLE)) continue;
-                for (Iterator<String> it = f.schemesIterator(); it != null && it.hasNext(); ) {
-                    String s = it.next().toLowerCase(Locale.ROOT);
-                    if (!s.equals("http") && !s.equals("https") && !s.equals("content") && !s.equals("file")) schemes.add(s);
-                }
+                if (f.hasAction(Intent.ACTION_VIEW) && f.hasCategory(Intent.CATEGORY_BROWSABLE)) all.add(f);
+            }
+        }
+        return all;
+    }
+
+    /** The schemes of links that browsers may open in the app (not the web's). */
+    static Set<String> ownSchemes() {
+        Set<String> schemes = new LinkedHashSet<>();
+        for (IntentFilter f : browsable()) {
+            for (Iterator<String> it = f.schemesIterator(); it != null && it.hasNext(); ) {
+                String s = it.next().toLowerCase(Locale.ROOT);
+                if (!s.equals("http") && !s.equals("https") && !s.equals("content") && !s.equals("file")) schemes.add(s);
             }
         }
         return schemes;
@@ -491,13 +646,33 @@ final class SystemIntents {
     /** Has the host show it; `done` gets the answer on the main thread. */
     static void show(Request r, PhotoPicker.Callback done) {
         int id = PhotoPicker.register(done);
+        if (r.kind.equals(CREDENTIAL)) {  // (KeyguardManager.createConfirmDeviceCredentialIntent)
+            BiometricImpl.INSTANCE.ask(String.join("\n", r.args), null, null, true,
+                    result -> PhotoPicker.deliver(id, result == Device.AUTH_OK ? new String[] {"ok"} : null));
+            return;
+        }
+        if (r.before != null) {
+            Thread t = new Thread(() -> {
+                boolean go = false;
+                try {
+                    go = r.before.getAsBoolean();
+                } catch (RuntimeException e) {
+                    Log.e(TAG, r.kind, e);
+                }
+                if (go) send(id, r);
+                else HostBridge.onMediaPicked(id, null);
+            }, r.kind);
+            t.setDaemon(true);
+            t.start();
+            return;
+        }
         if (r.files.isEmpty()) {
             send(id, r);
             return;
         }
         // Read off the main thread, as another process would (the app's provider may need it).
         worker.execute(() -> {
-            File dir = new File(System.getenv("TMPDIR") != null ? System.getenv("TMPDIR") : "/tmp", "andropkg-shared");
+            File dir = hostDir("andropkg-shared");
             delete(dir);  // the last ones: whoever got them has read them by now
             int copied = 0;
             for (Uri u : r.files) {
@@ -518,12 +693,17 @@ final class SystemIntents {
         }
     }
 
+    /** For files that iOS reads: a path of its own. */
+    static File hostDir(String name) {
+        return new File(System.getenv("TMPDIR") != null ? System.getenv("TMPDIR") : "/tmp", name);
+    }
+
     static Application app() {
         return (Application) Hidden.callStatic(Hidden.cls("android.app.ActivityThread"), "currentApplication");
     }
 
     /** A copy the host can read, under the name the user knows the file by; null if unreadable. */
-    private static File copyOut(Uri uri, String type, File dir) {
+    static File copyOut(Uri uri, String type, File dir) {
         ContentResolver resolver = app().getContentResolver();
         String name = uri.getLastPathSegment();
         if (scheme(uri).equals("content")) {
@@ -554,7 +734,7 @@ final class SystemIntents {
         return ext == null || name.lastIndexOf('.') > 0 ? name : name + "." + ext;
     }
 
-    private static void delete(File f) {
+    static void delete(File f) {
         File[] children = f.listFiles();
         if (children != null) for (File c : children) delete(c);
         f.delete();
@@ -562,7 +742,12 @@ final class SystemIntents {
 
     /** From startActivity: true if a system app's place is taken by the host. */
     static boolean start(Intent intent, String type, IBinder resultTo, String resultWho, int requestCode) {
-        Request r = request(intent, type);
+        if (appFor(intent, type) == INSTALLER) {
+            PackageInstallerScreen.start(intent, resultTo, resultWho, requestCode);
+            return true;
+        }
+        Request r = "android.app.action.CONFIRM_DEVICE_CREDENTIAL".equals(intent.getAction())
+                ? credential(intent) : request(intent, type);
         if (r == null) return false;
         AndroPkgSystem.stack.startOutside(r, resultTo, resultWho, requestCode);
         return true;

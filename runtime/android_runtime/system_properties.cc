@@ -8,6 +8,8 @@
 
 #include <cstdlib>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "andropkg/paths.h"
 
@@ -21,17 +23,20 @@ static std::string MachineModel() {
 }
 
 void LoadSystemProperties() {
-  std::string content;
-  if (android::base::ReadFileToString(TranslateAndroidPath("/system/build.prop"), &content)) {
+  std::vector<std::pair<std::string, std::string>> image;
+  std::string content, id;
+  if (android::base::ReadFileToString(TranslateAndroidPath("/system/build.prop"), &content, true /* follow_symlinks */)) {
     for (const std::string& raw : android::base::Split(content, "\n")) {
       std::string line = android::base::Trim(raw);
       if (line.empty() || line[0] == '#') continue;
       size_t eq = line.find('=');
       if (eq == std::string::npos) continue;
-      android::base::SetProperty(line.substr(0, eq), line.substr(eq + 1));
+      image.emplace_back(line.substr(0, eq), line.substr(eq + 1));
+      if (image.back().first == "ro.build.id") id = image.back().second;
     }
   }
-  // What the framework expects init/vendor to provide, describing this device.
+  // What the framework expects init/vendor to provide, describing this device. ("ro." properties
+  // are set once: these before the image's, which is a debugging build for Android's emulator.)
   const std::string model = MachineModel();
   const std::pair<const char*, std::string> kDevice[] = {
       {"ro.product.cpu.abi", "arm64-v8a"},
@@ -45,6 +50,10 @@ void LoadSystemProperties() {
       {"ro.product.name", "andropkg"},
       {"ro.product.board", "andropkg"},
       {"ro.hardware", "andropkg"},
+      {"ro.build.product", "andropkg"},
+      {"ro.build.flavor", "andropkg-user"},
+      {"ro.build.display.id", id},
+      {"ro.build.description", "andropkg-user 14 " + id},
       {"ro.build.type", "user"},
       {"ro.build.tags", "release-keys"},
       {"ro.debuggable", "0"},
@@ -52,6 +61,7 @@ void LoadSystemProperties() {
       {"ro.zygote", ""},
   };
   for (const auto& [key, value] : kDevice) android::base::SetProperty(key, value);
+  for (const auto& [key, value] : image) android::base::SetProperty(key, value);
 
   // Release (non-preview) Android 14 values the full /system/build.prop would carry;
   // only filled in when missing.

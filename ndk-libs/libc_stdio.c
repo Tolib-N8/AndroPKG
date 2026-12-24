@@ -4,12 +4,14 @@
 // stdin/stdout/stderr expand to in code built for API < 23), which maps to Darwin's streams.
 // Variadic entry points take the AAPCS64 registers explicitly (see va.c).
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <wchar.h>
+#include <xlocale.h>
 
 #include "ndk_internal.h"
 
@@ -182,7 +184,7 @@ static int format_v(char *buf, size_t n, const char *fmt, ndk_va *v) {
     uint64_t slots[MAX_SLOTS];
     char f[MAX_FMT];
     ndk_printf_args(fmt, v, slots, MAX_SLOTS, f, sizeof f);
-    return vsnprintf(buf, n, f, (va_list)(void *)slots);
+    return vsnprintf_l(buf, n, ndk_utf8_locale(), f, (va_list)(void *)slots);
 }
 
 /// Formats into a malloc'ed string (any length).
@@ -191,7 +193,7 @@ static char *format_alloc(const char *fmt, ndk_va *v, int *len) {
     char f[MAX_FMT];
     ndk_printf_args(fmt, v, slots, MAX_SLOTS, f, sizeof f);
     char *out = NULL;
-    *len = vasprintf(&out, f, (va_list)(void *)slots);
+    *len = vasprintf_l(&out, ndk_utf8_locale(), f, (va_list)(void *)slots);
     return out;
 }
 
@@ -199,7 +201,7 @@ static int write_v(FILE *f, const char *fmt, ndk_va *v) {
     uint64_t slots[MAX_SLOTS];
     char fm[MAX_FMT];
     ndk_printf_args(fmt, v, slots, MAX_SLOTS, fm, sizeof fm);
-    return vfprintf(F(f), fm, (va_list)(void *)slots);
+    return vfprintf_l(F(f), ndk_utf8_locale(), fm, (va_list)(void *)slots);
 }
 
 #define FROM_LIST(v, ap) \
@@ -289,9 +291,94 @@ NDK_EXPORT int bionic_vfscanf(FILE *f, const char *fmt, void *ap) {
 
 // ---- liblog --------------------------------------------------------------------------------------
 
+// ---- the rest: *_unlocked, stdio_ext.h, wide lines, err.h, error.h --------------------------------------
+
+NDK_EXPORT size_t bionic_fread_unlocked(void *b, size_t s, size_t n, FILE *f) { return bionic_fread(b, s, n, f); }
+NDK_EXPORT size_t bionic_fwrite_unlocked(const void *b, size_t s, size_t n, FILE *f) { return bionic_fwrite(b, s, n, f); }
+NDK_EXPORT char *bionic_fgets_unlocked(char *b, int n, FILE *f) { return bionic_fgets(b, n, f); }
+NDK_EXPORT int bionic_fputs_unlocked(const char *s, FILE *f) { return bionic_fputs(s, f); }
+NDK_EXPORT int bionic_fgetc_unlocked(FILE *f) { return getc_unlocked(F(f)); }
+NDK_EXPORT int bionic_fputc_unlocked(int c, FILE *f) { return putc_unlocked(c, F(f)); }
+NDK_EXPORT int bionic_getchar_unlocked(void) { return getc_unlocked(F(stdin)); }
+NDK_EXPORT int bionic_putchar_unlocked(int c) { return putc_unlocked(c, F(stdout)); }
+NDK_EXPORT int bionic_fflush_unlocked(FILE *f) { return bionic_fflush(f); }
+NDK_EXPORT int bionic_feof_unlocked(FILE *f) { return feof_unlocked(F(f)); }
+NDK_EXPORT int bionic_ferror_unlocked(FILE *f) { return ferror_unlocked(F(f)); }
+NDK_EXPORT void bionic_clearerr_unlocked(FILE *f) { clearerr_unlocked(F(f)); }
+NDK_EXPORT int bionic_fileno_unlocked(FILE *f) { return fileno_unlocked(F(f)); }
+NDK_EXPORT FILE *bionic_freopen64(const char *p, const char *m, FILE *f) { return bionic_freopen(p, m, f); }
+NDK_EXPORT FILE *bionic_tmpfile64(void) { return bionic_tmpfile(); }
+NDK_EXPORT int bionic_fgetpos64(FILE *f, fpos_t *p) { return fgetpos(F(f), p); }
+NDK_EXPORT int bionic_fsetpos64(FILE *f, const fpos_t *p) { return fsetpos(F(f), p); }
+NDK_EXPORT void bionic_setbuffer(FILE *f, char *b, int n) { setbuffer(F(f), b, n); }
+NDK_EXPORT char *bionic_fgetln(FILE *f, size_t *n) { return fgetln(F(f), n); }
+NDK_EXPORT int bionic_fpurge(FILE *f) { return fpurge(F(f)); }
+NDK_EXPORT void bionic___fpurge(FILE *f) { fpurge(F(f)); }
+NDK_EXPORT void bionic__flushlbf(void) { fflush(NULL); }
+NDK_EXPORT size_t bionic___fpending(FILE *f) { return (size_t)(F(f)->_p - F(f)->_bf._base) * (F(f)->_w > 0 || F(f)->_flags & 8 ? 1 : 0); }
+NDK_EXPORT size_t bionic___freadahead(FILE *f) { return (size_t)(F(f)->_r > 0 ? F(f)->_r : 0); }
+NDK_EXPORT size_t bionic___fbufsize(FILE *f) { return (size_t)F(f)->_bf._size; }
+NDK_EXPORT int bionic___flbf(FILE *f) { return F(f)->_flags & 1; }
+NDK_EXPORT int bionic___fsetlocking(FILE *f, int type) { (void)f; (void)type; return 1; }  // FSETLOCKING_INTERNAL
+NDK_EXPORT int bionic___freadable(FILE *f) { return (fcntl(fileno(F(f)), F_GETFL) & O_ACCMODE) != O_WRONLY; }
+NDK_EXPORT int bionic___fwritable(FILE *f) { return (fcntl(fileno(F(f)), F_GETFL) & O_ACCMODE) != O_RDONLY; }
+NDK_EXPORT int bionic_fputws(const wchar_t *s, FILE *f) { return fputws(s, F(f)); }
+NDK_EXPORT wchar_t *bionic_fgetws(wchar_t *s, int n, FILE *f) { return fgetws(s, n, F(f)); }
+NDK_EXPORT wint_t bionic_getwchar(void) { return fgetwc(F(stdin)); }
+NDK_EXPORT wint_t bionic_putwchar(wchar_t c) { return fputwc(c, F(stdout)); }
+NDK_EXPORT wint_t bionic_putwc(wchar_t c, FILE *f) { return fputwc(c, F(f)); }
+NDK_EXPORT FILE *bionic_open_wmemstream(wchar_t **p, size_t *n) { return open_wmemstream(p, n); }
+NDK_EXPORT char *bionic_tmpnam(char *s) { static char b[L_tmpnam]; return tmpnam(s ? s : b); }
+NDK_EXPORT char *bionic_tempnam(const char *d, const char *p) { return tempnam(d, p); }
+extern int bionic_vswprintf(wchar_t *o, size_t n, const wchar_t *f, void *ap), bionic_swprintf(VA_PARAMS);
+static int put_wide(FILE *f, const wchar_t *s, int n) { return n < 0 ? n : fputws(s, F(f)) < 0 ? -1 : n; }
+NDK_EXPORT int bionic_vfwprintf(FILE *f, const wchar_t *fmt, void *ap) { wchar_t b[4096]; return put_wide(f, b, bionic_vswprintf(b, 4096, fmt, ap)); }
+NDK_EXPORT int bionic_vwprintf(const wchar_t *fmt, void *ap) { return bionic_vfwprintf(stdout, fmt, ap); }
+
+// err.h and error.h: to stderr, which is the log here.
+extern int __android_log_write(int prio, const char *tag, const char *msg);
+extern char *bionic_strerror(int e);
+extern void bionic_exit(int status);
+extern const char *bionic_getprogname(void);
+static void complain(int error, const char *text) {
+    char b[4608];
+    snprintf(b, sizeof b, "%s: %s%s%s", bionic_getprogname(), text ? text : "", error && text && *text ? ": " : "", error ? bionic_strerror(error) : "");
+    fprintf(F(stderr), "%s\n", b);
+    __android_log_write(NDK_LOG_ERROR, "stderr", b);
+}
+NDK_EXPORT void bionic_vwarn(const char *fmt, void *ap) { int e = errno; char b[4096] = ""; if (fmt) { FROM_LIST(v, ap); format_v(b, sizeof b, fmt, &v); } complain(e, b); }
+NDK_EXPORT void bionic_vwarnx(const char *fmt, void *ap) { char b[4096] = ""; if (fmt) { FROM_LIST(v, ap); format_v(b, sizeof b, fmt, &v); } complain(0, b); }
+NDK_EXPORT void bionic_verr(int s, const char *fmt, void *ap) { bionic_vwarn(fmt, ap); bionic_exit(s); }
+NDK_EXPORT void bionic_verrx(int s, const char *fmt, void *ap) { bionic_vwarnx(fmt, ap); bionic_exit(s); }
+NDK_EXPORT void bionic_warn(VA_PARAMS) { int e = errno; char b[4096] = ""; VA_START(v, 1); if (x0) format_v(b, sizeof b, (const char *)x0, &v); complain(e, b); }
+NDK_EXPORT void bionic_warnx(VA_PARAMS) { char b[4096] = ""; VA_START(v, 1); if (x0) format_v(b, sizeof b, (const char *)x0, &v); complain(0, b); }
+NDK_EXPORT void bionic_err(VA_PARAMS) { int e = errno; char b[4096] = ""; VA_START(v, 2); if (x1) format_v(b, sizeof b, (const char *)x1, &v); complain(e, b); bionic_exit((int)x0); }
+NDK_EXPORT void bionic_errx(VA_PARAMS) { char b[4096] = ""; VA_START(v, 2); if (x1) format_v(b, sizeof b, (const char *)x1, &v); complain(0, b); bionic_exit((int)x0); }
+NDK_EXPORT void (*bionic_error_print_progname)(void);
+NDK_EXPORT unsigned bionic_error_message_count;
+NDK_EXPORT int bionic_error_one_per_line;
+NDK_EXPORT void bionic_error(VA_PARAMS) {
+    char b[4096];
+    VA_START(v, 3);
+    format_v(b, sizeof b, (const char *)x2, &v);
+    bionic_error_message_count++;
+    complain((int)x1, b);
+    if ((int)x0) bionic_exit((int)x0);
+}
+NDK_EXPORT void bionic_error_at_line(VA_PARAMS) {
+    char b[4096], c[4400];
+    VA_START(v, 5);
+    format_v(b, sizeof b, (const char *)x4, &v);
+    snprintf(c, sizeof c, "%s:%u: %s", (const char *)x2, (unsigned)x3, b);
+    bionic_error_message_count++;
+    complain((int)x1, c);
+    if ((int)x0) bionic_exit((int)x0);
+}
+
 extern int __android_log_write(int prio, const char *tag, const char *msg);
 
 NDK_EXPORT int bionic___android_log_write(int prio, const char *tag, const char *msg) {
+    if (ndk_app_logger(0, prio, tag, msg)) return 1;
     return __android_log_write(prio, tag ? tag : "native", msg ? msg : "");
 }
 NDK_EXPORT int bionic___android_log_buf_write(int buf, int prio, const char *tag, const char *msg) {
@@ -320,8 +407,6 @@ NDK_EXPORT void bionic___android_log_assert(VA_PARAMS) {
     bionic_android_set_abort_message(msg);
     abort();
 }
-NDK_EXPORT int bionic___android_log_is_loggable(int prio, const char *tag, int def) { (void)tag; (void)def; return prio >= 3; }
+extern int bionic___android_log_is_loggable(int prio, const char *tag, int def);  // (libc_more.c)
 NDK_EXPORT int bionic___android_log_is_loggable_len(int prio, const char *tag, size_t len, int def) { (void)len; return bionic___android_log_is_loggable(prio, tag, def); }
-NDK_EXPORT void bionic___android_log_set_minimum_priority(int prio) { (void)prio; }
-NDK_EXPORT int bionic___android_log_get_minimum_priority(void) { return 2; }
 NDK_EXPORT void bionic___android_log_set_default_tag(const char *tag) { (void)tag; }

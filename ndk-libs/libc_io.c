@@ -125,7 +125,7 @@ NDK_EXPORT int bionic_close(int fd) {
 NDK_EXPORT ssize_t bionic_read(int fd, void *b, size_t n) {
     ssize_t r;
     if (ndk_eventfd_read(fd, b, n, &r)) return r;
-    RET(read(ndk_proc_fd(fd), b, n));
+    RET(ndk_packets_end(fd, read(ndk_proc_fd(fd), b, n)));
 }
 NDK_EXPORT ssize_t bionic___read_chk(int fd, void *b, size_t n, size_t blen) { (void)blen; return bionic_read(fd, b, n); }
 NDK_EXPORT ssize_t bionic_write(int fd, const void *b, size_t n) {

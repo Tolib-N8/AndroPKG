@@ -62,10 +62,8 @@ final class DefaultServices {
         {"legacy_permission", "android.permission.ILegacyPermissionManager"},
         {"device_state", "android.hardware.devicestate.IDeviceStateManager"},
         {"keystore", "android.security.IKeyChainService"},
-        {"shortcut", "android.content.pm.IShortcutService"},
         {"launcherapps", "android.content.pm.ILauncherApps"},
         {"role", "android.app.role.IRoleManager"},
-        {"print", "android.print.IPrintManager"},
         {"slice", "android.app.slice.ISliceManager"},
         {"crossprofileapps", "android.content.pm.ICrossProfileApps"},
         {"storagestats", "android.app.usage.IStorageStatsManager"},
@@ -85,13 +83,11 @@ final class DefaultServices {
         {"telecom", "com.android.internal.telecom.ITelecomService"},
         {"time_detector", "android.app.timedetector.ITimeDetectorService"},
         {"time_zone_detector", "android.app.timezonedetector.ITimeZoneDetectorService"},
-        {"bluetooth_manager", "android.bluetooth.IBluetoothManager"},
         {"nfc", "android.nfc.INfcAdapter"},
         {"restrictions", "android.content.IRestrictionsManager"},
         {"usb", "android.hardware.usb.IUsbManager"},
         {"wifip2p", "android.net.wifi.p2p.IWifiP2pManager"},
         {"batteryproperties", "android.os.IBatteryPropertiesRegistrar"},
-        {"servicediscovery", "android.net.nsd.INsdManager"},  // NsdManager: no peers are found
     };
 
     private static final Map<String, String> BY_NAME = new HashMap<>();

@@ -11,6 +11,7 @@
 
 #include <stdint.h>
 
+#include <functional>
 #include <mutex>
 
 #include "include/core/SkRefCnt.h"
@@ -48,7 +49,13 @@ bool PresentsToLayer();
 
 /// A GPU image of a decoded video frame (a 32BGRA, Metal-compatible CVPixelBufferRef), without
 /// copying it; nullptr if it can't be wrapped.
-sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer);
+sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer, bool alpha = false);
+/// Likewise of an IOSurfaceRef (an AHardwareBuffer's), in RGBA8888, BGRA8888, RGB10A2 or RGBA16F.
+sk_sp<SkImage> ImageFromSurface(void* io_surface, bool alpha);
+
+/// Calls `fn`, on any thread, when the GPU has finished all that was given to it before.
+void WhenDone(std::function<void()> fn);
+
 // A raster copy of a GPU image (for a canvas in memory), under the GPU lock and an autorelease
 // pool: the readback's Metal objects are autoreleased, and ART threads have no pool of their own.
 sk_sp<SkImage> RasterImageOf(const sk_sp<SkImage>& image);
@@ -66,6 +73,10 @@ struct Buffers {
   SkSurface* Back(int width, int height);
   /// The back buffer's image becomes the front; the buffers swap.
   sk_sp<SkImage> Swap();
+  /// Every Swap() of the process has a number, 1 and up: the last one here, and the one with
+  /// which the back buffer got what it has now (0: it has nothing).
+  uint64_t Last() const;
+  uint64_t BackDrawn() const;
   struct Impl;
   Impl* impl;
 };

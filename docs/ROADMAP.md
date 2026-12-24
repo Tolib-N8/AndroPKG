@@ -49,11 +49,27 @@ These questions decided whether the approach could work at all.
 - ✅ Unmodified NDK libraries run: libc, libm, libdl, liblog, libandroid, libz, jnigraphics.
 - ✅ Libraries built for 4 KB pages are relaid out for 16 KB pages. Code addressing is fixed up
   (ADRP, ADR, literal loads) along with unwind tables.
-- ✅ EGL and GLES 2/3 for NativeActivity and `GLSurfaceView`.
+- ✅ EGL and GLES 2/3 for NativeActivity and `GLSurfaceView`. Who asks for ES 2 gets ES 3 with ES 2's
+  extensions, as from Android's drivers: ETC1 textures, textures of any size, half floats. Frames go
+  to the screen, to encoders and to `ImageReader`s on the GPU, without being read back.
+- ✅ `AHardwareBuffer`/`HardwareBuffer` on IOSurface: shared by Java, native code, bitmaps, the camera,
+  video decoders and OpenGL (EGL images).
+- ✅ What native code asks of the platform besides: `AChoreographer`, `ASensorManager`,
+  `AImageDecoder`, system fonts, EGL fences, thermal state, networks, permissions.
+- ✅ Nearly all of bionic's public functions (POSIX and `timerfd` timers, C11 threads, `glob`,
+  `getifaddrs`, wide text, `iconv`, resolver messages, ...). What iOS doesn't allow (processes,
+  terminals, other users) fails with Linux's error codes, as on a locked-down Android.
 - ✅ AAudio and OpenSL ES on Core Audio.
+- ✅ `libmediandk`: codecs with buffers, surfaces and callbacks, extractors (files, descriptors, an
+  app's own data source), the muxer, `AImageReader`. No DRM.
+- ✅ `libcamera2ndk`: cameras and their characteristics, preview, frames and photos for native code, on
+  the service that Camera2 uses.
 
 ## ✅ M5: Media, web and delivery
 
+- ✅ Layers of an app's own: `SurfaceControl` with transactions that show at once, and
+  `ASurfaceControl`: buffers, places, crops, order, colors, callbacks, buffers that come back, times
+  to come. Closed windows give their GPU memory back.
 - ✅ `MediaCodec` audio decoders (AAC, MP3, Opus, Vorbis), `MediaExtractor` and `MediaPlayer`.
   ExoPlayer/Media3 play.
 - ✅ **Video:** H.264 and HEVC through VideoToolbox, shown on `SurfaceView`, `TextureView`
@@ -105,11 +121,26 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Multi-touch: pointer down/up, moves with every finger, batched history.
 - ✅ JobScheduler: apps' background work (WorkManager) runs, as Yandex Music's library sync.
 - ✅ Video decoders hold back input when their output piles up (no runaway memory).
-- ⏳ Hardware keyboards and mouse/trackpad pointers.
-- 🔄 Notifications delivered as iOS notifications, and playback controls on the lock screen
-  and in Control Center (MediaSession → Now Playing).
+- ✅ Hardware keyboards (typing in the user's layout, shortcuts with ⌘ as Ctrl, focus by Tab and
+  arrows, key repeat, long presses), mice and trackpads (hover, buttons, wheel), Apple Pencil
+  (pressure, tilt), and game controllers (buttons, sticks, triggers, rumble, battery), all as
+  Android `InputDevice`s that come and go. Checked on the iPhone with iOS's virtual controller;
+  not yet with real devices.
+- ✅ The iOS keyboard as a real input method: a hidden iOS text view holds the text around the
+  cursor, so autocorrection, dictation, marked text (Chinese, Japanese) and codes from messages
+  work; the kind of field picks the keyboard (numbers, email, passwords on iOS's own secure one),
+  its action is on the return key; windows resize or get the insets, with their animation; back
+  closes it first.
+- ✅ Notifications as iOS notifications: the text of each style (messages, inbox, long text),
+  pictures, buttons, an answer typed into one (`RemoteInput`), groups, the badge, channels'
+  importance, iOS's permission behind `POST_NOTIFICATIONS`. What the user does with one reaches
+  the app also when iOS has ended it meanwhile. An alarm clock's time is shown by iOS while the
+  app is suspended.
+- ✅ Playback controls on the lock screen and in Control Center (MediaSession → Now Playing).
 - ✅ Camera: Camera2 on AVCaptureSession (previews, YUV analysis, photos, focus, zoom, torch),
   "take a photo" intents on the iOS camera screen, saving to the gallery, and the photo picker.
+- ✅ `ImageWriter`, opaque (`PRIVATE`) images and `HardwareBufferRenderer`; copies of what is on the
+  screen: `PixelCopy`, `TextureView.getBitmap`.
 - ✅ The old `android.hardware.Camera` API (previews, NV21/YV12 callbacks, autofocus, photos).
 - ✅ Camera and video frames as OpenGL textures (`SurfaceTexture.updateTexImage`,
   `samplerExternalOES`), zero-copy on iOS; `GLUtils` and ETC1 textures.
@@ -117,10 +148,88 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   belong to), sign-in pages that return through the app's URL scheme (AppAuth, Custom Tabs),
   sharing, viewing files, mail, phone, maps, and the Storage Access Framework on Files: open,
   create, folders, access kept between launches.
-- ⏳ Sign-in pages that return through an `https` App Link; links from other iOS apps into a
-  converted app; installing an APK that an app downloaded (`ACTION_VIEW`).
-- ⏳ Recording video: `MediaRecorder`, `CamcorderProfile` (needs the encoders below).
-- ⏳ `NsdManager` / service discovery, and Bluetooth basics.
+- ✅ Links from other iOS apps into a converted app: `scripts/convert-ipa.sh` puts the schemes of
+  its intent filters into Info.plist. (`https` App Links need the website's owner: iOS opens
+  them only in apps that the site names.)
+- ✅ Sign-in pages that return through an `https` App Link. iOS would not give such a link back to
+  the app, so these pages open in a browser of AndroPkg's own, which shows the site's name and
+  whether the connection is safe. (Google shows no sign-in page in browsers inside of apps.)
+- ✅ The iPhone's network as it is, instead of "Wi-Fi, connected" always: `ConnectivityManager`
+  callbacks, broadcasts, addresses, DNS and router, metered networks, Low Data Mode as Data
+  Saver, `WifiManager`. Jobs (WorkManager) wait for the network and the charger they ask for.
+- ✅ `DownloadManager`: redirects, going on after a cut and in the next launch, waiting for
+  Wi-Fi, notifications, the list that apps query. A download goes on for a while after the app
+  leaves the screen (what iOS allows).
+- ✅ Installing an APK that an app downloaded (`ACTION_VIEW`, `INSTALL_PACKAGE`,
+  `PackageInstaller`) and removing apps, each after asking the user. (With the native libraries
+  that such an APK may have, signing works as for any import.)
+- ✅ Recording: the microphone (`AudioRecord`, AAudio and OpenSL ES input) behind iOS's own
+  permission, `MediaRecorder` with sound, a Surface or the camera (pause, limits, next files),
+  and `MediaMuxer`: MP4, 3GP, Ogg, ADTS. (Voice "as AMR" is AAC: iOS has no AMR encoder.)
+- ✅ `Surface.lockHardwareCanvas` and `HardwareRenderer` on any Surface, through the GPU.
+- ✅ `MediaMetadataRetriever` frames (video thumbnails), rotation, location, date.
+- ✅ The phone itself, instead of empty answers: the clipboard (iOS's pasteboard, text, HTML,
+  pictures), vibration and haptic feedback (Core Haptics), wake locks, "keep the screen on" and a
+  window's brightness, the battery, power saving and thermal state.
+- ✅ Sensors on Core Motion's fusion: accelerometer, gyroscope, compass (with and without their
+  bias), gravity, linear acceleration, the rotation vectors, proximity, pressure and steps (these
+  two behind iOS's Motion & Fitness permission), for Java and native code, at the rates asked for.
+- ✅ The phone's settings as Android's: languages and region, time zone, 12/24 hours, dark mode,
+  text size, bold text. A change reaches running apps as on Android (activities are created again
+  or told, broadcasts). Per-app language (`LocaleManager`) and night mode (`UiModeManager`).
+- ✅ Content observers (`ContentResolver.notifyChange`, `Cursor.setNotificationUri`), which lists
+  backed by an app's own provider need to update; `ACTION_TIME_TICK`; an `ANDROID_ID` for each app.
+- ✅ `AlarmManager`: alarms go off while the app runs, and those due while iOS had it suspended or
+  closed go off when it is back (they are kept between launches).
+- ✅ Face ID, Touch ID and the passcode as `BiometricPrompt`, `FingerprintManager` and the
+  keyguard; location (`LocationManager` on Core Location, behind iOS's permission, precise or
+  not) and the `Geocoder`.
+- ✅ The screen turns with the device and with what the app asks for (`screenOrientation`,
+  `setRequestedOrientation`): activities are created again with their state or get
+  `onConfigurationChanged`, and iOS's screen turns once the app has drawn itself for it. The
+  Dynamic Island is Android's display cutout; iOS's status bar and home indicator follow the
+  app's system bars (immersive mode, light or dark icons).
+- ✅ `NsdManager` on Bonjour: printers, speakers and other devices in the local network found,
+  resolved and followed, the app's own services announced. iOS asks the user first, and looks only
+  for the kinds of services in Info.plist: common ones, and for a converted app those its code
+  names. (Apps with an mDNS stack of their own need multicast sockets, which iOS keeps for apps
+  with an entitlement.)
+- ✅ Bluetooth Low Energy on CoreBluetooth: scanning (filters, batches, results to a `PendingIntent`),
+  discovery, GATT connections with notifications, descriptors and MTU, `autoConnect`. iOS tells no
+  device addresses, so each device gets one that stays the same; pairing is iOS's own.
+- ✅ `WebView` as apps expect it: pages from the APK's assets, resources and files, requests that
+  the app answers itself (`shouldInterceptRequest`, also for POST and for every resource), its
+  headers and cookies, redirects, downloads, JavaScript dialogs, new windows, passwords,
+  certificates, errors with Android's codes, history that can be saved, `wrap_content`, zoom, find
+  in page. Each app has its own cookies and storage. (Missing: video that the app itself answers
+  for.)
+- ✅ Apps and web pages talk: `postWebMessage`, `createWebMessageChannel`, and through
+  `androidx.webkit` `WebMessageListener`, scripts at the start of documents and messages of bytes.
+- ✅ What an app draws over a web page is seen over it: buttons, menus, dialogs, a dimmed screen.
+  The page lies below Android's picture, which has a hole there. Its touches reach Android too, so
+  a list or "pull to refresh" around a page scrolls, and listeners of the app's work.
+- ✅ Being a Bluetooth device oneself: `BluetoothGattServer` (reads, long and prepared writes,
+  notifications) and advertising of services, the name or an iBeacon, which is all that iOS sends.
+  Classic Bluetooth is not open to iOS apps.
+- ✅ Speech: `TextToSpeech` with iOS's voices (each language and voice, speed and pitch, words as
+  they are said, files), `SpeechRecognizer` and `RecognizerIntent`'s dialog on iOS's recognizer,
+  behind iOS's permission.
+- ✅ Apps find their own services and receivers through the package manager
+  (`queryIntentServices`, `resolveService`, `queryBroadcastReceivers`), which libraries such as
+  Firebase's and media sessions' look for.
+- ✅ Contacts: `ContactsContract` on iOS's contacts, behind iOS's permission: lists, numbers, who
+  calls, search, photos and business cards; contacts that apps make, change and delete; picking
+  one, or a number, in iOS's own screen, which needs no permission.
+- ✅ Calendars: `CalendarContract` on iOS's calendars, behind iOS's permission: events, series and
+  their exceptions, reminders, guests, search; events and calendars that apps make, change and
+  delete; a new event, an event or a day in iOS's own screens, which need no permission.
+- ✅ App shortcuts, the manifest's and those that apps make, as quick actions of the icon on iOS's
+  home screen.
+- ✅ Printing (`PrintManager`, a `WebView`'s pages) in iOS's own screen, which also saves or shares
+  the PDF; PDFs written (`PdfDocument`) and shown (`PdfRenderer`, on CoreGraphics).
+- ✅ The media library for gallery and music apps: items being written, the trash, favorites, the
+  questions before an app changes or deletes something (`MediaStore.createDeleteRequest` ...),
+  scans, thumbnails and album covers.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
 ## ⏳ M6: Performance, phase 2
@@ -129,9 +238,16 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   output like native `.so` files. The optimizing compiler needs to learn the compressed
   reference arena. This brings compiled-code speed with no JIT.
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
-- ⏳ **A hardware renderer.** Record display lists on the UI thread and render them on a render
-  thread on the GPU, as Android does.
-- ⏳ **An encoder side.** `MediaCodec` encoders (VideoToolbox) and `MediaRecorder`.
+- ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays
+  them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and
+  animated vectors, hardware layers, animated images, frame callbacks and metrics. Drawing a
+  scrolled list costs the main thread less than half of what it did.
+- ✅ **A render thread.** The UI thread only brings the lists up to date; a frame is drawn, composed
+  and shown on another one, as on Android, while the views go on with the next. (On the Mac, where
+  each frame is also copied back for the tests: 1.5 ms of the UI thread instead of 6.) Ripples,
+  spinners, animated vectors and images go on by themselves while the app's thread is busy.
+- ✅ **An encoder side.** `MediaCodec` encoders: H.264 and HEVC (VideoToolbox) from buffers,
+  images or a Surface, AAC and Opus. Frames drawn with OpenGL get there without a copy in memory.
 
 ## ⏳ Delivery
 
@@ -152,4 +268,6 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - 🔄 **App stores inside AndroPkg.** A `PackageInstaller` bridge: an APK (or split APKs) a
   store installs lands in the launcher, and the store sees it as installed. The F-Droid client
   browses, searches and installs on the Mac; RuStore is next.
-- ⏳ Packaging for AltStore/SideStore.
+- ✅ Packaging for AltStore/SideStore (`scripts/package-ipa.sh`): an IPA that these tools sign, with
+  nothing of its builder's in it, and the source they read to install and update it. For apps with
+  native code the launcher asks the store for its certificate. (Not yet tried with the stores.)

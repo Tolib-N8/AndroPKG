@@ -12,6 +12,7 @@
 #include "include/core/SkImage.h"
 #include "include/gpu/mtl/GrMtlTypes.h"
 #include "include/core/SkImageInfo.h"
+#include "include/core/SkPaint.h"
 #include "include/core/SkSurface.h"
 #include "include/gpu/GrBackendSurface.h"
 #include "include/gpu/GrDirectContext.h"
@@ -72,6 +73,13 @@ sk_sp<SkSurface> MakeSurface(int width, int height) {
 
 bool PresentsToLayer() { return S().layer != nil; }
 
+// The layer's drawables have the display's size in pixels, scaled to the screen.
+static void SizeLayer(int width, int height) {
+  CGSize size = CGSizeMake(width, height);
+  CAMetalLayer* layer = S().layer;
+  if (!CGSizeEqualToSize(layer.drawableSize, size)) layer.drawableSize = size;
+}
+
 SkCanvas* BeginFrame(int width, int height, bool readback) {
   @autoreleasepool {
   State& s = S();
@@ -80,8 +88,7 @@ SkCanvas* BeginFrame(int width, int height, bool readback) {
   // A frame to keep is composed offscreen: drawables can't be read back (iOS); EndFrame then
   // copies it to the layer.
   if (s.layer != nil && !readback) {
-    CGSize size = CGSizeMake(width, height);
-    if (!CGSizeEqualToSize(s.layer.drawableSize, size)) s.layer.drawableSize = size;
+    SizeLayer(width, height);
     s.frame = SkSurface::MakeFromCAMetalLayer(s.context.get(), (__bridge GrMTLHandle)s.layer,
                                               kTopLeft_GrSurfaceOrigin, 1, kBGRA_8888_SkColorType,
                                               SkColorSpace::MakeSRGB(), nullptr, &s.drawable);
@@ -108,10 +115,15 @@ void EndFrame(uint32_t* readback) {
     s.frame->readPixels(info, readback, static_cast<size_t>(s.frame->width()) * 4, 0, 0);
     if (s.layer != nil && s.frame == s.offscreen) {  // now show it
       sk_sp<SkImage> image = s.offscreen->makeImageSnapshot();
+      SizeLayer(image->width(), image->height());
       s.frame = SkSurface::MakeFromCAMetalLayer(s.context.get(), (__bridge GrMTLHandle)s.layer,
                                                 kTopLeft_GrSurfaceOrigin, 1, kBGRA_8888_SkColorType,
                                                 SkColorSpace::MakeSRGB(), nullptr, &s.drawable);
-      if (s.frame) s.frame->getCanvas()->drawImage(image, 0, 0);
+      if (s.frame) {
+        SkPaint copy;
+        copy.setBlendMode(SkBlendMode::kSrc);  // (over web pages it is translucent, and the drawable has an old frame)
+        s.frame->getCanvas()->drawImage(image, 0, 0, SkSamplingOptions(), &copy);
+      }
     }
   }
   if (!s.frame) return;
@@ -147,7 +159,16 @@ void EndFrame(uint32_t* readback) {
   }  // @autoreleasepool
 }
 
-sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer) {
+// The same picture with its alpha read as 1, whatever it holds: Skia takes our word for that an image is
+// opaque, but blends it all the same.
+static id<MTLTexture> WithoutAlpha(id<MTLTexture> t) {
+  return [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1)
+                                   slices:NSMakeRange(0, 1)
+                                  swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                                                        MTLTextureSwizzleBlue, MTLTextureSwizzleOne)];
+}
+
+sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer, bool alpha) {
   @autoreleasepool {
   std::lock_guard<std::recursive_mutex> g(Mutex());
   State& s = S();
@@ -163,12 +184,56 @@ sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer) {
     return nullptr;
   }
   GrMtlTextureInfo info;
-  info.fTexture.retain((__bridge GrMTLHandle)CVMetalTextureGetTexture(tex));
+  id<MTLTexture> texture = CVMetalTextureGetTexture(tex);
+  if (!alpha) texture = WithoutAlpha(texture) ?: texture;
+  info.fTexture.retain((__bridge GrMTLHandle)texture);
   GrBackendTexture backend(w, h, GrMipmapped::kNo, info);
   // The CVMetalTexture (and the pixel buffer it keeps) lives until Skia is done with the image.
   return SkImage::MakeFromTexture(s.context.get(), backend, kTopLeft_GrSurfaceOrigin, kBGRA_8888_SkColorType,
-                                  kOpaque_SkAlphaType, nullptr,
+                                  alpha ? kPremul_SkAlphaType : kOpaque_SkAlphaType, nullptr,
                                   [](void* t) { CFRelease(static_cast<CVMetalTextureRef>(t)); }, tex);
+  }  // @autoreleasepool
+}
+
+sk_sp<SkImage> ImageFromSurface(void* io_surface, bool alpha) {
+  @autoreleasepool {
+  std::lock_guard<std::recursive_mutex> g(Mutex());
+  State& s = S();
+  auto surface = static_cast<IOSurfaceRef>(io_surface);
+  if (!s.context || surface == nullptr) return nullptr;
+  MTLPixelFormat format;
+  SkColorType color;
+  switch (IOSurfaceGetPixelFormat(surface)) {
+    case kCVPixelFormatType_32RGBA: format = MTLPixelFormatRGBA8Unorm; color = kRGBA_8888_SkColorType; break;
+    case kCVPixelFormatType_32BGRA: format = MTLPixelFormatBGRA8Unorm; color = kBGRA_8888_SkColorType; break;
+    case kCVPixelFormatType_64RGBAHalf: format = MTLPixelFormatRGBA16Float; color = kRGBA_F16_SkColorType; break;
+    case 'AB30': format = MTLPixelFormatRGB10A2Unorm; color = kRGBA_1010102_SkColorType; break;
+    default: return nullptr;
+  }
+  int w = (int)IOSurfaceGetWidth(surface), h = (int)IOSurfaceGetHeight(surface);
+  MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+  d.usage = MTLTextureUsageShaderRead;
+  id<MTLTexture> texture = [s.device newTextureWithDescriptor:d iosurface:surface plane:0];
+  if (texture != nil && !alpha) texture = WithoutAlpha(texture);
+  if (texture == nil) return nullptr;
+  GrMtlTextureInfo info;
+  info.fTexture.retain((__bridge GrMTLHandle)texture);
+  GrBackendTexture backend(w, h, GrMipmapped::kNo, info);
+  if (!backend.isValid()) return nullptr;
+  // (The texture keeps the surface.)
+  return SkImage::MakeFromTexture(s.context.get(), backend, kTopLeft_GrSurfaceOrigin, color,
+                                  alpha ? kPremul_SkAlphaType : kOpaque_SkAlphaType, nullptr);
+  }  // @autoreleasepool
+}
+
+void WhenDone(std::function<void()> fn) {
+  @autoreleasepool {
+  State& s = S();
+  if (!s.context) return fn();
+  id<MTLCommandBuffer> last = [s.queue commandBuffer];
+  if (last == nil) return fn();
+  [last addCompletedHandler:^(id<MTLCommandBuffer>) { fn(); }];
+  [last commit];
   }  // @autoreleasepool
 }
 
@@ -188,6 +253,7 @@ struct Buffers::Impl {
   sk_sp<SkSurface> surface[2];
   sk_sp<SkImage> image[2];
   int back = 0, width = 0, height = 0;
+  uint64_t drawn[2] = {0, 0}, last = 0;
   void Release() {
     State& s = S();
     for (int i = 0; i < 2; i++) {
@@ -202,6 +268,7 @@ struct Buffers::Impl {
       }
     }
     width = height = 0;
+    drawn[0] = drawn[1] = last = 0;
   }
 };
 
@@ -245,9 +312,14 @@ sk_sp<SkImage> Buffers::Swap() {
   Impl& b = *impl;
   if (!b.image[b.back]) return nullptr;
   sk_sp<SkImage> front = b.image[b.back];
+  static uint64_t swaps = 0;
+  b.drawn[b.back] = b.last = ++swaps;
   b.back ^= 1;
   return front;
 }
+
+uint64_t Buffers::Last() const { return impl->last; }
+uint64_t Buffers::BackDrawn() const { return impl->drawn[impl->back]; }
 
 int64_t AllocatedKB() { return S().device ? (int64_t)(S().device.currentAllocatedSize >> 10) : 0; }
 

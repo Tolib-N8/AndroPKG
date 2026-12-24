@@ -4,6 +4,12 @@ import android.content.pm.ProviderInfo;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Process;
+import android.util.Log;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -30,12 +36,11 @@ final class SettingsProvider {
         global.put("airplane_mode_on", "0");
         Map<String, String> secure = table("secure");
         secure.put("user_setup_complete", "1");
-        secure.put("android_id", "a11d0a2f0d0e0001");
         secure.put("default_input_method", "");
+        secure.put("tts_default_synth", Speech.PACKAGE);
+        secure.put("voice_recognition_service", Speech.EARS.flattenToString());
         Map<String, String> system = table("system");
-        system.put("font_scale", "1.0");
         system.put("screen_brightness", "128");
-        system.put("time_12_24", "24");
         system.put("haptic_feedback_enabled", "1");
         system.put("sound_effects_enabled", "0");
     }
@@ -54,7 +59,7 @@ final class SettingsProvider {
         Bundle result = new Bundle();
         switch (op) {
             case "GET":
-                result.putString("value", t.get(arg));
+                result.putString("value", t.containsKey(arg) ? t.get(arg) : live(arg));
                 return result;
             case "PUT":
                 t.put(arg, extras == null ? null : extras.getString("value"));
@@ -65,6 +70,37 @@ final class SettingsProvider {
             default:
                 return null;
         }
+    }
+
+    /** What is not the same for everyone, or may change. */
+    private static String live(String name) {
+        switch (name) {
+            case "android_id": return androidId();
+            case "font_scale": return String.valueOf(HostSettings.fontScale());
+            case "time_12_24": return HostSettings.hours();
+            default: return null;
+        }
+    }
+
+    private static String androidId;
+
+    /** Settings.Secure.ANDROID_ID: random for each app, and the same from then on. */
+    private static String androidId() {
+        if (androidId != null) return androidId;
+        File file = new File(AndroPkgSystem.hostDataDir + "_android_id");
+        try {
+            if (!file.exists()) {
+                // (One that ran before there was a file keeps what it was told: it may know its user by it.)
+                boolean old = new File(AndroPkgSystem.dataDir, "shared_prefs").exists();
+                String id = old ? "a11d0a2f0d0e0001" : String.format("%016x", new SecureRandom().nextLong());
+                Files.write(file.toPath(), id.getBytes(StandardCharsets.US_ASCII));
+            }
+            androidId = new String(Files.readAllBytes(file.toPath()), StandardCharsets.US_ASCII);
+        } catch (IOException e) {
+            Log.w("andropkg", "no android_id file", e);
+            androidId = String.format("%016x", new SecureRandom().nextLong());
+        }
+        return androidId;
     }
 
     /** android.app.ContentProviderHolder handed out by IActivityManager.getContentProvider. */

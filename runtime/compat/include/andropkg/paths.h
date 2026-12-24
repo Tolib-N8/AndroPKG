@@ -10,6 +10,9 @@ extern "C" {
 /// Returns `path` itself, or a translated copy written into `buf` when `path` is under an
 /// Android system partition (/system, /apex, /product, /system_ext, /vendor, /odm) or /data.
 const char* andropkg_translate_path(const char* path, char* buf, size_t len);
+/// The other way, for what the system says a path resolves to (realpath): `host` as the Android
+/// path that apps know, when it was `asked` for by one ("/sdcard/x" -> "/storage/emulated/0/x").
+const char* andropkg_android_path(const char* asked, const char* host, char* buf, size_t len);
 #ifdef __cplusplus
 }
 

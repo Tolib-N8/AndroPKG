@@ -39,10 +39,14 @@ final class ActivityStack {
         boolean paused;       // sent PauseActivityItem, not resumed since
         boolean stopped;      // sent StopActivityItem (no longer visible)
         boolean waiting;      // for something the host shows over it (pauseForResult)
+        int orientation;      // ActivityInfo.SCREEN_ORIENTATION_*: the manifest's, or setRequestedOrientation's
+        Configuration config;    // the display as this activity was last told of it
+        Object sizeBuckets;   // SizeConfigurationBuckets: the sizes its resources tell apart
 
         Record(ActivityInfo info, Intent intent, Record resultTo, String resultWho, int requestCode) {
             this.token = new ActivityToken(info.name);
             this.info = info;
+            this.orientation = info.screenOrientation;
             this.intent = intent;
             this.resultTo = resultTo;
             this.resultWho = resultWho;
@@ -74,10 +78,101 @@ final class ActivityStack {
     }
 
     /** Resumes `r` with the results waiting for it; not while the host shows something over it. */
-    private static void resume(Record r) {
+    private void resume(Record r) {
         if (r.waiting) return;
+        updateOrientation();
         r.paused = r.stopped = false;
+        if (configure(r, true)) return;  // (the display was turned while it was not shown: started again)
         AndroPkgSystem.schedule(r.token, takeResults(r), resumeItem(false));
+    }
+
+    // ---- the display's orientation ----
+
+    /** What the activities shown want, from the top one down (WindowContainer.getOrientation). */
+    private int orientation() {
+        for (int i = stack.size() - 1; i >= 0; i--) {
+            Record r = stack.get(i);
+            if (r.orientation == ActivityInfo.SCREEN_ORIENTATION_BEHIND) continue;
+            if (!r.translucent || r.orientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return r.orientation;
+        }
+        return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    }
+
+    /** Turns the display if the activity in front or the way the device is held asks for it. */
+    synchronized void updateOrientation() {
+        if (stack.isEmpty() || hidden || !DisplayRotation.apply(orientation())) return;
+        configurationChanged();
+    }
+
+    /** The process, then every activity shown (the others when they are), then the windows. */
+    synchronized void configurationChanged() {
+        AndroPkgSystem.schedule(null, Hidden.callStatic(
+                Hidden.cls("android.app.servertransaction.ConfigurationChangeItem"), "obtain",
+                WindowManagerImpl.displayConfiguration(), 0), null);
+        for (Record r : new ArrayList<>(stack)) {
+            if (!r.stopped) configure(r, !r.paused);
+        }
+        DisplayRotation.announce();
+        WindowManagerImpl.resizeWindows();
+    }
+
+    /**
+     * Tells an activity about the display's configuration if it is another one than it knows: it
+     * gets onConfigurationChanged if its manifest names every change (configChanges), and is
+     * created again with its saved state otherwise (ActivityRecord.ensureActivityConfiguration):
+     * true, and it is resumed then (if `resumed`) with the results that waited for it.
+     */
+    private static boolean configure(Record r, boolean resumed) {
+        Configuration now = WindowManagerImpl.displayConfiguration();
+        Configuration before = r.config;
+        if (before == null || r.finishing) return false;
+        int changes = (int) Hidden.callStatic(Hidden.cls("android.window.SizeConfigurationBuckets"), "filterDiff",
+                before.diff(now), before, now, r.sizeBuckets) & ~0x20000000 /* CONFIG_WINDOW_CONFIGURATION */;
+        if (before.equals(now)) return false;
+        r.config = now;
+        int handled = (int) Hidden.call(r.info, "getRealConfigChanged");
+        if ((changes & ~handled) == 0) {
+            AndroPkgSystem.schedule(r.token, Hidden.callStatic(
+                    Hidden.cls("android.app.servertransaction.ActivityConfigurationChangeItem"), "obtain",
+                    WindowManagerImpl.displayOverride()), null);
+            return false;
+        }
+        Log.i(TAG, "relaunch " + r.info.name + " for 0x" + Integer.toHexString(changes & ~handled));
+        Object merged = Hidden.newInstance(Hidden.cls("android.util.MergedConfiguration"));
+        Hidden.call(merged, "setConfiguration", now, WindowManagerImpl.displayOverride());
+        List<Object> results = null;
+        if (resumed && !r.pendingResults.isEmpty()) {
+            results = new ArrayList<>(r.pendingResults);
+            r.pendingResults.clear();
+        }
+        AndroPkgSystem.schedule(r.token,
+                Hidden.callStatic(Hidden.cls("android.app.servertransaction.ActivityRelaunchItem"), "obtain",
+                        results, null, changes, merged, false /* preserveWindow */),
+                resumed ? resumeItem(false) : pauseItem(false));
+        return true;
+    }
+
+    synchronized void setOrientation(IBinder token, int orientation) {
+        Record r = find(token);
+        if (r == null || r.orientation == orientation) return;
+        r.orientation = orientation;
+        updateOrientation();
+    }
+
+    /** Whether `token`'s activity is one the user sees (or is about to). */
+    synchronized boolean isShown(IBinder token) {
+        Record r = find(token);
+        return r != null && !r.stopped;
+    }
+
+    synchronized int getOrientation(IBinder token) {
+        Record r = find(token);
+        return r != null ? r.orientation : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    }
+
+    synchronized void setSizeBuckets(IBinder token, Object buckets) {
+        Record r = find(token);
+        if (r != null) r.sizeBuckets = buckets;
     }
 
     /** The task went behind (iOS app backgrounded): pause and stop the top activity. */
@@ -194,22 +289,27 @@ final class ActivityStack {
                 + (doomed.isEmpty() ? "" : " (clearing " + doomed.size() + ")"));
         if (prev != null && doomed.contains(prev)) AndroPkgSystem.schedule(prev.token, null, pauseItem(true));
         else if (prev != null) pause(prev);
-        Configuration config = WindowManagerImpl.displayConfiguration(Resources.getSystem().getConfiguration());
-        Object launch = Hidden.callStatic(Hidden.cls("android.app.servertransaction.LaunchActivityItem"),
-                "obtain", intent, System.identityHashCode(r), info, config, new Configuration(), 0 /* deviceId */,
-                null /* referrer */, null, 2 /* PROCESS_STATE_TOP */, null, null, null, null, null,
-                true /* isForward */, null, new Binder() /* assistToken */,
-                AndroPkgSystem.activityClientController, new Binder() /* shareableActivityToken */, false, null);
-        AndroPkgSystem.schedule(r.token, launch, resumeItem(true));
         // As ActivityRecord.occludesParent: a translucent or floating activity (dialogs, login
         // overlays, trampolines) leaves the ones under it visible (paused, not stopped) down to
         // the first opaque one; an opaque one stops everything under it that is still visible.
         r.translucent = isTranslucentOrFloating(info);
-        if (!r.translucent) {
-            for (Record below : stack) {
-                if (below != r && !doomed.contains(below)) stop(below);
-            }
+        // An opaque activity comes up the way it wants to be seen; those under it hear of the
+        // turn only when they are shown again.
+        DisplayRotation.apply(orientation());
+        Configuration config = WindowManagerImpl.displayConfiguration();
+        r.config = new Configuration(config);
+        Object launch = Hidden.callStatic(Hidden.cls("android.app.servertransaction.LaunchActivityItem"),
+                "obtain", intent, System.identityHashCode(r), info, config, WindowManagerImpl.displayOverride(), 0 /* deviceId */,
+                null /* referrer */, null, 2 /* PROCESS_STATE_TOP */, null, null, null, null, null,
+                true /* isForward */, null, new Binder() /* assistToken */,
+                AndroPkgSystem.activityClientController, new Binder() /* shareableActivityToken */, false, null);
+        AndroPkgSystem.schedule(r.token, launch, resumeItem(true));
+        for (Record below : stack) {
+            if (below == r || doomed.contains(below)) continue;
+            if (!r.translucent) stop(below);
+            else if (!below.stopped) configure(below, false);
         }
+        DisplayRotation.announce();
         for (Record d : doomed) destroy(d);
         return 0;
     }
@@ -238,7 +338,10 @@ final class ActivityStack {
                 intent, AndroPkgSystem.appInfo.packageName);
         Object item = Hidden.callStatic(Hidden.cls("android.app.servertransaction.NewIntentItem"), "obtain",
                 Collections.singletonList(referrer), true);
-        r.paused = r.stopped = r.waiting = false;  // (a sign-in page's answer comes this way)
+        r.waiting = false;  // (a sign-in page's answer comes this way)
+        updateOrientation();
+        r.paused = r.stopped = false;
+        configure(r, true);
         AndroPkgSystem.schedule(r.token, item, resumeItem(false));
     }
 
@@ -395,6 +498,23 @@ final class ActivityStack {
         });
     }
 
+    /** Something that takes several of the host's screens, with a result at the end (once, on any thread). */
+    interface Flow { void run(Outcome answer); }
+    interface Outcome { void done(int resultCode, Intent data); }
+
+    void startFlow(IBinder resultTo, String resultWho, int requestCode, Flow flow) {
+        final Record caller;
+        synchronized (this) {
+            caller = pauseForResult(resultTo);
+        }
+        android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        flow.run((resultCode, data) -> main.post(() -> {
+            synchronized (this) {
+                deliverResult(caller, resultWho, requestCode, resultCode, data);
+            }
+        }));
+    }
+
     /**
      * ACTION_IMAGE_CAPTURE / ACTION_VIDEO_CAPTURE: the iOS camera screen. The photo or video goes
      * where EXTRA_OUTPUT says; without it, a photo comes back as a small bitmap ("data") and a
@@ -465,15 +585,14 @@ final class ActivityStack {
 
     /**
      * Activity.requestPermissions: Android shows its permission dialogs over the activity. Here
-     * everything is granted, except that the camera is iOS's to allow: it asks the user (once;
-     * later answers are the same).
+     * iOS asks the user, about what is its to allow (HostPermissions); the rest is granted.
      */
     synchronized boolean requestPermissions(Intent intent, IBinder resultTo, String resultWho, int requestCode) {
         final Record caller = pauseForResult(resultTo);
         final String[] names = intent.getStringArrayExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES");
         Runnable answer = () -> {
             int[] results = new int[names == null ? 0 : names.length];
-            for (int i = 0; i < results.length; i++) results[i] = CameraHal.checkPermission(names[i]);
+            for (int i = 0; i < results.length; i++) results[i] = HostPermissions.check(names[i]);
             Intent data = new Intent(intent.getAction())
                     .putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", names)
                     .putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", results);
@@ -481,8 +600,7 @@ final class ActivityStack {
                 deliverResult(caller, resultWho, requestCode, -1, data);
             }
         };
-        if (names != null && java.util.Arrays.asList(names).contains(CameraHal.PERMISSION)) CameraHal.requestPermission(answer);
-        else answer.run();
+        HostPermissions.request(names, answer);
         return true;
     }
 

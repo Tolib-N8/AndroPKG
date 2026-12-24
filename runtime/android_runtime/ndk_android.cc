@@ -4,22 +4,24 @@
 // symbols to the runtime's): plain C functions, so the Darwin build has the right ABI. AAsset*
 // and AConfiguration* are AOSP's own (frameworks/base/native/android); this file adds the
 // rest that the framework pieces here can back.
-#ifndef __REMOVED_IN
-#define __REMOVED_IN(api)  // bionic's availability macros (sys/cdefs.h) aren't in Darwin's
-#endif
-#ifndef __INTRODUCED_IN
-#define __INTRODUCED_IN(api)
-#endif
+#include "bionic_availability.h"
 #include <android/bitmap.h>
 #include <android/graphics/bitmap.h>
 #include <android/looper.h>
+#include <android/permission_manager.h>
+#include <android/storage_manager.h>
+#include <android_runtime/AndroidRuntime.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utils/Log.h>
 #include <utils/Looper.h>
+
+#include <string>
+#include <thread>
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
 
@@ -93,9 +95,12 @@ EXPORT int AndroidBitmap_unlockPixels(JNIEnv* env, jobject jbitmap) {
   return ANDROID_BITMAP_RESULT_SUCCESS;
 }
 
-EXPORT int AndroidBitmap_getHardwareBuffer(JNIEnv*, jobject, AHardwareBuffer** out) {
-  if (out) *out = nullptr;
-  return ANDROID_BITMAP_RESULT_BAD_PARAMETER;  // no hardware bitmaps (software rendering)
+EXPORT int AndroidBitmap_getHardwareBuffer(JNIEnv* env, jobject jbitmap, AHardwareBuffer** out) {
+  if (env == nullptr || jbitmap == nullptr || out == nullptr) return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+  ABitmap* b = ABitmap_acquireBitmapFromJava(env, jbitmap);
+  *out = b ? ABitmap_getHardwareBuffer(b) : nullptr;  // (null: a mutable bitmap)
+  if (b) ABitmap_releaseRef(b);
+  return *out ? ANDROID_BITMAP_RESULT_SUCCESS : ANDROID_BITMAP_RESULT_BAD_PARAMETER;
 }
 
 // ---- ATrace (libandroid): no systrace here ---------------------------------------------------
@@ -138,3 +143,73 @@ EXPORT int ASharedMemory_dupFromJava(JNIEnv* env, jobject sharedMemory) {
   int fd = env->CallIntMethodA(sharedMemory, getFd, nullptr);
   return fd >= 0 ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
 }
+
+// ---- APermissionManager: the app's own permissions, as Context.checkPermission says ------------
+
+EXPORT int32_t APermissionManager_checkPermission(const char* permission, pid_t pid, uid_t uid, int32_t* out) {
+  if (permission == nullptr || out == nullptr) return PERMISSION_MANAGER_STATUS_ERROR_UNKNOWN;
+  JavaVM* vm = android::AndroidRuntime::getJavaVM();
+  JNIEnv* env = android::AndroidRuntime::getJNIEnv();
+  bool attached = env == nullptr;
+  if (attached && (vm == nullptr || vm->AttachCurrentThread(&env, nullptr) != JNI_OK))
+    return PERMISSION_MANAGER_STATUS_SERVICE_UNAVAILABLE;
+  int32_t status = PERMISSION_MANAGER_STATUS_SERVICE_UNAVAILABLE;
+  env->PushLocalFrame(8);
+  jclass at = env->FindClass("android/app/ActivityThread");
+  jmethodID current = at ? env->GetStaticMethodID(at, "currentApplication", "()Landroid/app/Application;") : nullptr;
+  jobject app = current ? env->CallStaticObjectMethod(at, current) : nullptr;
+  if (app != nullptr) {
+    jmethodID check = env->GetMethodID(env->GetObjectClass(app), "checkPermission", "(Ljava/lang/String;II)I");
+    *out = env->CallIntMethod(app, check, env->NewStringUTF(permission), static_cast<jint>(pid), static_cast<jint>(uid));
+    status = PERMISSION_MANAGER_STATUS_OK;
+  }
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    status = PERMISSION_MANAGER_STATUS_ERROR_UNKNOWN;
+  }
+  env->PopLocalFrame(nullptr);
+  if (attached) vm->DetachCurrentThread();
+  return status;
+}
+
+// ---- APerformanceHint: as on a device whose power HAL has no hints ---------------------------------
+
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+EXPORT APerformanceHintManager* APerformanceHint_getManager() {
+  static char it;
+  return reinterpret_cast<APerformanceHintManager*>(&it);
+}
+EXPORT APerformanceHintSession* APerformanceHint_createSession(APerformanceHintManager*, const int32_t*, size_t,
+                                                               int64_t) {
+  return nullptr;
+}
+EXPORT int64_t APerformanceHint_getPreferredUpdateRateNanos(APerformanceHintManager*) { return -1; }
+EXPORT int APerformanceHint_updateTargetWorkDuration(APerformanceHintSession*, int64_t) { return EINVAL; }
+EXPORT int APerformanceHint_reportActualWorkDuration(APerformanceHintSession*, int64_t) { return EINVAL; }
+EXPORT int APerformanceHint_setThreads(APerformanceHintSession*, const pid_t*, size_t) { return EINVAL; }
+EXPORT void APerformanceHint_closeSession(APerformanceHintSession*) {}
+
+// ---- AStorageManager: OBB files are read (AObbScanner_getObbInfo), a file system inside one can't be
+// mounted. Apps then fall back to their own copy of the data or say so.
+
+EXPORT AStorageManager* AStorageManager_new() {
+  static char it;
+  return reinterpret_cast<AStorageManager*>(&it);
+}
+EXPORT void AStorageManager_delete(AStorageManager*) {}
+EXPORT void AStorageManager_mountObb(AStorageManager*, const char* file, const char*, AStorageManager_obbCallbackFunc fn,
+                                     void* data) {
+  ALOGW("andropkg: no mounting of OBB file systems (%s)", file ? file : "");
+  if (fn == nullptr) return;
+  std::string name = file ? file : "";
+  std::thread([=] { fn(name.c_str(), AOBB_STATE_ERROR_COULD_NOT_MOUNT, data); }).detach();
+}
+EXPORT void AStorageManager_unmountObb(AStorageManager*, const char* file, int, AStorageManager_obbCallbackFunc fn,
+                                       void* data) {
+  if (fn == nullptr) return;
+  std::string name = file ? file : "";
+  std::thread([=] { fn(name.c_str(), AOBB_STATE_ERROR_NOT_MOUNTED, data); }).detach();
+}
+EXPORT int AStorageManager_isObbMounted(AStorageManager*, const char*) { return 0; }
+EXPORT const char* AStorageManager_getMountedObbPath(AStorageManager*, const char*) { return nullptr; }

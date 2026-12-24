@@ -214,6 +214,12 @@ static int rw_timed(b_rwlock *l, bool write, const struct timespec *abs, clockid
 }
 NDK_EXPORT int bionic_pthread_rwlock_timedrdlock(b_rwlock *l, const struct timespec *abs) { return rw_timed(l, false, abs, CLOCK_REALTIME); }
 NDK_EXPORT int bionic_pthread_rwlock_timedwrlock(b_rwlock *l, const struct timespec *abs) { return rw_timed(l, true, abs, CLOCK_REALTIME); }
+NDK_EXPORT int bionic_pthread_rwlock_timedrdlock_monotonic_np(b_rwlock *l, const struct timespec *abs) { return rw_timed(l, false, abs, CLOCK_MONOTONIC); }
+NDK_EXPORT int bionic_pthread_rwlock_timedwrlock_monotonic_np(b_rwlock *l, const struct timespec *abs) { return rw_timed(l, true, abs, CLOCK_MONOTONIC); }
+NDK_EXPORT int bionic_pthread_rwlock_clockrdlock(b_rwlock *l, int clock, const struct timespec *abs) { return rw_timed(l, false, abs, clock == 1 ? CLOCK_MONOTONIC : CLOCK_REALTIME); }
+NDK_EXPORT int bionic_pthread_rwlock_clockwrlock(b_rwlock *l, int clock, const struct timespec *abs) { return rw_timed(l, true, abs, clock == 1 ? CLOCK_MONOTONIC : CLOCK_REALTIME); }
+NDK_EXPORT int bionic_pthread_barrierattr_setpshared(long *a, int s) { *a = s; return 0; }
+NDK_EXPORT int bionic_pthread_barrierattr_getpshared(const long *a, int *s) { *s = (int)*a; return 0; }
 NDK_EXPORT int bionic_pthread_rwlockattr_init(long *a) { *a = 0; return 0; }
 NDK_EXPORT int bionic_pthread_rwlockattr_destroy(long *a) { (void)a; return 0; }
 NDK_EXPORT int bionic_pthread_rwlockattr_setpshared(long *a, int s) { *a = s; return 0; }

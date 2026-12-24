@@ -39,8 +39,11 @@ final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.
     private final Handler handler = CameraHal.callbackHandler();
 
     private static final class Stream {
-        Object config;  // OutputConfiguration
+        Object config;           // OutputConfiguration
+        List<Surface> surfaces;  // instead of one, from native code
         int width, height, format;
+
+        List<?> surfaces() { return config == null ? surfaces : (List<?>) Hidden.call(config, "getSurfaces"); }
     }
 
     private static final class Target {
@@ -56,7 +59,7 @@ final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.
     }
 
     /** One CaptureRequest of a submitted (or repeating) burst. */
-    private static final class Request {
+    static final class Request {
         int requestId, index;  // the index in its burst
         CameraMeta settings;
         final List<Target> targets = new ArrayList<>();
@@ -164,6 +167,13 @@ final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.
     public Object submitRequestList(Object[] requests, boolean isRepeating) {
         List<Request> list = new ArrayList<>(requests.length);
         for (int i = 0; i < requests.length; i++) list.add(parse(requests[i], i));
+        long[] submitted = submit(list, isRepeating);
+        return Hidden.newInstance(Hidden.cls("android.hardware.camera2.utils.SubmitInfo"), (int) submitted[0],
+                submitted[1]);
+    }
+
+    /** The request's id and its last frame (repeating: that of the one it replaces). */
+    long[] submit(List<Request> list, boolean isRepeating) {
         long lastFrame;
         int requestId;
         synchronized (this) {
@@ -186,7 +196,7 @@ final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.
                 hal.start(startedWidth = size[0], startedHeight = size[1]);
             }
         }
-        return Hidden.newInstance(Hidden.cls("android.hardware.camera2.utils.SubmitInfo"), requestId, lastFrame);
+        return new long[] {requestId, lastFrame};
     }
 
     /** What the camera must deliver: 4:3 unless every stream is wide, as large as the largest. */
@@ -202,17 +212,22 @@ final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.
     }
 
     private Request parse(Object request, int index) {
+        // (A copy, as the caller's may change; other processes get one through the parcel.)
+        CameraMeta settings = new CameraMeta(Hidden.getField(request, "mLogicalCameraSettings"));
+        // CaptureRequest.convertSurfaceToStreamId has put the targets here for us.
+        return request(settings, (int[]) Hidden.getField(request, "mStreamIdxArray"),
+                (int[]) Hidden.getField(request, "mSurfaceIdxArray"), index);
+    }
+
+    /** For surface surfaceIds[i] of stream streamIds[i], ...; `index` in its burst. */
+    Request request(CameraMeta settings, int[] streamIds, int[] surfaceIds, int index) {
         Request r = new Request();
         r.index = index;
-        // (A copy, as the caller's may change; other processes get one through the parcel.)
-        r.settings = new CameraMeta(Hidden.getField(request, "mLogicalCameraSettings"));
-        // CaptureRequest.convertSurfaceToStreamId has put the targets here for us.
-        int[] streamIds = (int[]) Hidden.getField(request, "mStreamIdxArray");
-        int[] surfaceIds = (int[]) Hidden.getField(request, "mSurfaceIdxArray");
+        r.settings = settings;
         synchronized (this) {
             for (int i = 0; streamIds != null && i < streamIds.length; i++) {
                 Stream s = streams.get(streamIds[i]);
-                List<?> surfaces = s == null ? null : (List<?>) Hidden.call(s.config, "getSurfaces");
+                List<?> surfaces = s == null ? null : s.surfaces();
                 if (surfaces == null || surfaceIds[i] >= surfaces.size()) {
                     throw new IllegalArgumentException("request for a surface that is not configured");
                 }
@@ -331,11 +346,24 @@ final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.
         return streamId;
     }
 
+    /** For surfaces of native code, whose size may be set with ANativeWindow_setBuffersGeometry. */
+    synchronized int createStream(List<Surface> surfaces, int width, int height) {
+        Stream s = new Stream();
+        s.surfaces = surfaces;
+        configure(s, new Size(width, height));
+        int streamId = nextStreamId++;
+        streams.put(streamId, s);
+        return streamId;
+    }
+
     private static void configure(Stream s, Object outputConfiguration) {
         s.config = outputConfiguration;
-        Size size = (Size) Hidden.getField(outputConfiguration, "mConfiguredSize");
+        configure(s, (Size) Hidden.getField(outputConfiguration, "mConfiguredSize"));
+    }
+
+    private static void configure(Stream s, Size size) {
         s.format = CameraServiceImpl.FORMAT_PRIVATE;
-        List<?> surfaces = (List<?>) Hidden.call(outputConfiguration, "getSurfaces");
+        List<?> surfaces = s.surfaces();
         if (!surfaces.isEmpty()) {  // (none yet: a deferred SurfaceView/SurfaceTexture)
             s.format = (Integer) Hidden.callStatic(Hidden.cls("android.hardware.camera2.utils.SurfaceUtils"),
                     "getSurfaceFormat", surfaces.get(0));
@@ -385,6 +413,8 @@ final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.
     public Object getCameraInfo() {
         return service.getCameraCharacteristics(Integer.toString(id), android.os.Build.VERSION.SDK_INT, false);
     }
+
+    CameraMeta defaultRequest(int template) { return template(info, template); }
 
     public Object createDefaultRequest(int template) {
         if (template < TEMPLATE_PREVIEW || template > TEMPLATE_ZSL) {
@@ -479,7 +509,8 @@ final class CameraDeviceUserImpl implements CameraHal.Client, CameraServiceImpl.
         addResults(result, state, timestampNs, exposureNs, iso, info);
         for (Target t : r.targets) {
             if (t.stream.format == CameraServiceImpl.FORMAT_BLOB) takePicture(r, t, frame, timestampNs);
-            else hal.post(t.surface, t.stream.width, t.stream.height, info.orientation, info.front, timestampNs);
+            else hal.post(t.surface, t.stream.width, t.stream.height,
+                    info.orientation | CameraHal.DEVICE_UPRIGHT, info.front, timestampNs);
         }
         callback("onResultReceived", result.object, extras(r.requestId, r.index, frame, -1),
                 java.lang.reflect.Array.newInstance(

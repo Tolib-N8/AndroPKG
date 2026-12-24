@@ -320,3 +320,49 @@ NDK_EXPORT int bionic_isinf(double x) { return isinf(x); }
 NDK_EXPORT int bionic_isnan(double x) { return isnan(x); }
 NDK_EXPORT int bionic_isinff(float x) { return isinf(x); }
 NDK_EXPORT int bionic_isnanf(float x) { return isnan(x); }
+
+// ---- the rest of libm: Bessel functions of floats, classification, remquol, fenv ------------------------
+
+NDK_EXPORT float bionic_j0f(float x) { return (float)j0(x); }
+NDK_EXPORT float bionic_j1f(float x) { return (float)j1(x); }
+NDK_EXPORT float bionic_jnf(int n, float x) { return (float)jn(n, x); }
+NDK_EXPORT float bionic_y0f(float x) { return (float)y0(x); }
+NDK_EXPORT float bionic_y1f(float x) { return (float)y1(x); }
+NDK_EXPORT float bionic_ynf(int n, float x) { return (float)yn(n, x); }
+NDK_EXPORT double bionic_gamma_r(double x, int *s) { extern double lgamma_r(double, int *); return lgamma_r(x, s); }
+NDK_EXPORT float bionic_gammaf_r(float x, int *s) { extern float lgammaf_r(float, int *); return lgammaf_r(x, s); }
+NDK_EXPORT q128 bionic_lgammal_r(q128 x, int *s) { return d2q(bionic_gamma_r(q2d(x), s)); }
+NDK_EXPORT float bionic_scalbf(float x, float n) { return (float)(x * exp2(n)); }
+NDK_EXPORT q128 bionic_scalblnl(q128 x, long n) { return d2q(scalbln(q2d(x), n)); }
+NDK_EXPORT q128 bionic_significandl(q128 x) { return d2q(bionic_significand(q2d(x))); }
+NDK_EXPORT q128 bionic_remquol(q128 x, q128 y, int *q) { return d2q(remquo(q2d(x), q2d(y), q)); }
+NDK_EXPORT double bionic_nexttoward(double x, q128 y) { return nextafter(x, q2d(y)); }
+NDK_EXPORT float bionic_nexttowardf(float x, q128 y) { double d = q2d(y); return x == d ? (float)d : nextafterf(x, d > x ? INFINITY : -INFINITY); }
+NDK_EXPORT q128 bionic_nexttowardl(q128 x, q128 y) { return d2q(nextafter(q2d(x), q2d(y))); }
+NDK_EXPORT int bionic_isfinite(double x) { return isfinite(x); }
+NDK_EXPORT int bionic_isfinitef(float x) { return isfinite(x); }
+NDK_EXPORT int bionic_isnormal(double x) { return isnormal(x); }
+NDK_EXPORT int bionic_isnormalf(float x) { return isnormal(x); }
+NDK_EXPORT int bionic_isfinitel(q128 x) { return isfinite(q2d(x)); }
+NDK_EXPORT int bionic___isfinitel(q128 x) { return isfinite(q2d(x)); }
+NDK_EXPORT int bionic_isnormall(q128 x) { return isnormal(q2d(x)); }
+NDK_EXPORT int bionic___isnormall(q128 x) { return isnormal(q2d(x)); }
+NDK_EXPORT int bionic_isinfl(q128 x) { return isinf(q2d(x)); }
+NDK_EXPORT int bionic_isnanl(q128 x) { return isnan(q2d(x)); }
+
+// fenv_t is {fpcr, fpsr}, two words, in bionic; the exceptions are the same bits.
+typedef struct { uint32_t control, status; } l_fenv;
+static uint64_t get_control(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+static uint64_t get_status(void) { uint64_t v; __asm__ volatile("mrs %0, fpsr" : "=r"(v)); return v; }
+static void set_control(uint64_t v) { __asm__ volatile("msr fpcr, %0" : : "r"(v)); }
+static void set_status(uint64_t v) { __asm__ volatile("msr fpsr, %0" : : "r"(v)); }
+NDK_EXPORT const l_fenv bionic___fe_dfl_env = {0, 0};
+NDK_EXPORT int bionic_fegetenv(l_fenv *e) { *e = (l_fenv){(uint32_t)get_control(), (uint32_t)get_status()}; return 0; }
+NDK_EXPORT int bionic_fesetenv(const l_fenv *e) { set_control(e->control); set_status(e->status); return 0; }
+NDK_EXPORT int bionic_feholdexcept(l_fenv *e) { bionic_fegetenv(e); set_status(get_status() & ~0x1fULL); return 0; }
+NDK_EXPORT int bionic_feupdateenv(const l_fenv *e) { uint64_t now = get_status() & 0x1f; bionic_fesetenv(e); set_status(get_status() | now); return 0; }
+NDK_EXPORT int bionic_fegetexceptflag(uint32_t *f, int e) { *f = (uint32_t)get_status() & (uint32_t)e & 0x1f; return 0; }
+NDK_EXPORT int bionic_fesetexceptflag(const uint32_t *f, int e) { e &= 0x1f; set_status((get_status() & ~(uint64_t)e) | (*f & (uint32_t)e)); return 0; }
+NDK_EXPORT int bionic_fegetexcept(void) { return 0; }  // (as on Android's CPUs, none can trap)
+NDK_EXPORT int bionic_feenableexcept(int e) { (void)e; return -1; }
+NDK_EXPORT int bionic_fedisableexcept(int e) { (void)e; return 0; }

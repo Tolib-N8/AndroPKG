@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the test downloads and installs: an app with nothing in it. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.andropkg.test.inner" android:versionCode="3" android:versionName="1.3">
+    <application android:label="Inner app" android:hasCode="false" />
+</manifest>

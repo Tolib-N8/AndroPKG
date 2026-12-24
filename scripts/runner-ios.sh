@@ -44,6 +44,7 @@ for a in "$root/build/ios-stage/android-root/test/"*.apk "$root/build/ios-stage/
   n=$(basename "$a" .apk)
   "$root/scripts/prepare-native-libs.sh" "${a%/}" "$root/build/ios-stage/android-root/native/$n" ios >/dev/null
 done
+rm -rf "$root/build/ios-stage/Assets.xcassets"; cp -R "$root/host-app/Assets.xcassets" "$root/build/ios-stage/"
 (cd "$root/host-app" && xcodegen generate --quiet)
 if [ "${1:-}" = --apk ]; then
   # Tests finish on their own; ANDROPKG_INTERACTIVE=1 keeps the app on screen.
@@ -53,7 +54,7 @@ if [ "${1:-}" = --apk ]; then
   [ -n "${ANDROPKG_INTERACTIVE:-}" ] || envs="$envs, \"ANDROPKG_AUTOFINISH\": \"1\""
   # Test hooks (ANDROPKG_TEST_TAP=x,y in window pixels, _TYPE, _SWIPE, _BACK, _BACKGROUND)
   # are passed through to the app.
-  for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_GPU|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
+  for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_GPU|NO_RENDER_THREAD|SOFTWARE_VIEWS|REDRAW_ALL|GL_READBACK|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
     envs="$envs, \"$v\": \"$(printenv "$v")\""
   done
 else
@@ -64,7 +65,8 @@ fi
 dev=${ANDROPKG_DEVICE:-$(xcrun devicectl list devices 2>/dev/null | LC_ALL=C awk '/physical/ && (/available/ || /connected/) {for(i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) {print $i; exit}}')}
 [ -n "$dev" ] || { echo "no connected device"; exit 1; }
 xcodebuild -project "$root/host-app/AndroPkgRunner.xcodeproj" -scheme AndroPkgRunner -configuration Debug \
-  -destination "id=$dev" -derivedDataPath "$root/build/ios-dd" -allowProvisioningUpdates -quiet build
+  -destination "id=$dev" -derivedDataPath "$root/build/ios-dd" -allowProvisioningUpdates -quiet build \
+  ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon
 app="$root/build/ios-dd/Build/Products/Debug-iphoneos/AndroPkgRunner.app"
 xcrun devicectl device install app --device "$dev" "$app" >/dev/null
 xcrun devicectl device process launch --device "$dev" --console --terminate-existing \

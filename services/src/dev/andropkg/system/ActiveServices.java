@@ -163,7 +163,15 @@ final class ActiveServices {
         return true;
     }
 
-    synchronized int bind(Intent intent, Object connection, long flags) {
+    int bind(Intent intent, Object connection, long flags) {
+        ServiceInfo speech = AndroPkgSystem.appInfo.packageName.equals(intent.getPackage()) ? null : Speech.service(intent);
+        if (speech == null) return bindOwn(intent, connection, flags);
+        ComponentName name = new ComponentName(speech.packageName, speech.name);
+        Speech.bind(speech, b -> Hidden.call(connection, "connected", name, b, false));
+        return 1;
+    }
+
+    private synchronized int bindOwn(Intent intent, Object connection, long flags) {
         Record r = record(intent, true);
         if (r == null) {
             Log.w(TAG, "bindService: no service for " + intent);

@@ -82,7 +82,25 @@ ANDROPKG_STAGE_ONLY=$name scripts/stage-android-root.sh build/ios-stage >/dev/nu
 scripts/prepare-native-libs.sh "$root/$dst" "$root/build/ios-stage/android-root/native/$name" ios >/dev/null
 plist="$work/Info.plist"
 cp host-app/Info-extra.plist "$plist"
-/usr/libexec/PlistBuddy -c "Add :AndroPkgAPK string $apk_rel" "$plist"
+/usr/libexec/PlistBuddy -c "Add :AndroPkgAPK string $apk_rel" -c "Delete :CFBundleURLTypes" "$plist"
+# Links that open the app (its intent filters' own schemes), from other iOS apps too.
+schemes=$(LC_ALL=C sed -n 's/.*link scheme \([a-z][a-z0-9+.-]*\)$/\1/p' "$work/icon.log" | grep -vxE 'mailto|tel|sms|smsto|mms|mmsto|geo|market|intent' | sort -u)
+if [ -n "$schemes" ]; then
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" -c "Add :CFBundleURLTypes:0 dict" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLName string $pkg" -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$plist"
+  i=0
+  for s in $schemes; do
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:$i string $s" "$plist"; i=$((i + 1))
+  done
+  log "links: $(echo $schemes)"
+fi
+# Services in the local network that its code names: iOS looks only for those in Info.plist.
+i=$(/usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$plist" | grep -c '\._')
+for s in $(find "$dst" -name '*.apk' -exec unzip -p {} '*.dex' '*.so' \; 2>/dev/null | LC_ALL=C grep -aoE '_[a-zA-Z0-9][a-zA-Z0-9-]{0,20}\._(tcp|udp)' | sort -u); do
+  grep -qF ">$s<" "$plist" && continue
+  /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:$i string $s" "$plist"; i=$((i + 1))
+  log "local network: $s"
+done
 
 # 6. Build and sign.
 log "building"

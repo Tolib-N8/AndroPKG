@@ -2,9 +2,15 @@
 // main(). Output goes to stdout (devicectl --console) and to the screen.
 #import <UserNotifications/UserNotifications.h>
 #import "Launcher.h"
-#import <CoreMotion/CoreMotion.h>
+#import "Runtime.h"
+#import "InputDevices.h"
+#import "Keyboard.h"
+#import "PhoneNetwork.h"
+#import "Sensors.h"
 #import <QuartzCore/CAMetalLayer.h>
+#import <UIKit/UIGestureRecognizerSubclass.h>
 #import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
 
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -22,6 +28,8 @@ static int g_exit_code = 1;
 // The screen the Android display maps to (read on the main thread before ART starts).
 static int g_screen_w = 1080, g_screen_h = 2400, g_screen_dpi = 420;
 static int g_inset_top = 0, g_inset_bottom = 0;  // safe area, pixels
+static int g_cutout = 0;             // the Dynamic Island or notch: that much of the inset
+static int g_landscape_bottom = 0;   // the inset of the home indicator, held sideways
 
 static void Log(NSString* s) {
   printf("[ART-RUNNER] %s\n", s.UTF8String);
@@ -40,14 +48,13 @@ static bool GpuRendering() {
 }
 static void (*g_inject_touch)(int action, float x, float y);
 static void (*g_inject_pointer)(int action, int id, float x, float y);  // multi-touch
-static void (*g_ime_insert_text)(const char* utf8);
-static void (*g_ime_delete_backward)();
-static void (*g_ime_enter)();
 static void (*g_inject_key)(int action, int keycode);
+static void* (*g_web_at)(float x, float y);  // the web page there, below the frame (runtime/graphics/web_layers.h)
+static void (*g_touching_web)(void* view);
 
 // Touches on the Android window, in window pixels (MotionEvent actions; first finger only
 // until multi-touch lands).
-@interface AndroidWindowView : UIImageView <UIKeyInput>
+@interface AndroidWindowView : UIImageView
 @end
 
 // A view backed by a CAMetalLayer (GPU rendering).
@@ -58,11 +65,24 @@ static void (*g_inject_key)(int action, int keycode);
   return [CAMetalLayer class];
 }
 @end
+
+// The touches on a web page, which gets them itself, for Android too: a list around the page
+// scrolls with them, the app listens to them. What Android uses, the runtime takes from the page.
+@interface WebTouches : UIGestureRecognizer
+- (void)cancel;
+@end
+static NSHashTable<WebTouches*>* g_web_touches;
+static UIGestureRecognizer* g_back;  // (edgeSwipe:)
+
 @implementation AndroidWindowView {
   NSMapTable<UITouch*, NSNumber*>* _fingers;  // each touch's pointer id while it is down
 }
-- (void)send:(int)action touch:(UITouch*)t {
-  if (self.hidden) return;
+// A point of the view on the Android display (g_screen_w x g_screen_h pixels, as turned), which it shows scaled.
+- (CGPoint)pixels:(CGPoint)p {
+  return CGPointMake(p.x * g_screen_w / self.bounds.size.width, p.y * g_screen_h / self.bounds.size.height);
+}
+- (void)send:(int)action touch:(UITouch*)t event:(UIEvent*)event {
+  if (self.hidden || AndropkgSendPointer(t, event, action, [self pixels:[t locationInView:self]])) return;
   if (!_fingers) _fingers = [NSMapTable weakToStrongObjectsMapTable];
   NSNumber* finger = [_fingers objectForKey:t];
   if (action == 0 && !finger) {  // the smallest id no other finger uses
@@ -75,11 +95,8 @@ static void (*g_inject_key)(int action, int keycode);
     [_fingers setObject:finger forKey:t];
   }
   if (!finger) return;
-  CGPoint p = [t locationInView:self];
-  // The view shows the Android display (g_screen_w x g_screen_h pixels) scaled to its bounds.
-  CGFloat sx = g_screen_w / self.bounds.size.width;
-  CGFloat sy = g_screen_h / self.bounds.size.height;
-  float x = static_cast<float>(p.x * sx), y = static_cast<float>(p.y * sy);
+  CGPoint p = [self pixels:[t locationInView:self]];
+  float x = static_cast<float>(p.x), y = static_cast<float>(p.y);
   if (g_inject_pointer) {
     g_inject_pointer(action, finger.intValue, x, y);
   } else if (g_inject_touch && finger.intValue == 0) {
@@ -87,46 +104,107 @@ static void (*g_inject_key)(int action, int keycode);
   }
   if (action == 1 || action == 3) [_fingers removeObjectForKey:t];
 }
-// The iOS keyboard types into the focused Android text editor (andropkg's host IME).
-- (BOOL)canBecomeFirstResponder {
-  return YES;
-}
-- (BOOL)hasText {
-  return YES;
-}
-- (void)insertText:(NSString*)text {
-  if ([text isEqualToString:@"\n"]) {
-    if (g_ime_enter) g_ime_enter();
-  } else if (g_ime_insert_text) {
-    g_ime_insert_text(text.UTF8String);
-  }
-}
-- (void)deleteBackward {
-  if (g_ime_delete_backward) g_ime_delete_backward();
+// Over a web page the touch is the page's (which lies below this view), and Android's too: see WebTouches.
+- (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
+  UIView* hit = [super hitTest:p withEvent:e];
+  if (hit != self || !g_web_at) return hit;
+  CGPoint at = [self pixels:p];
+  UIView* page = (__bridge UIView*)g_web_at(static_cast<float>(at.x), static_cast<float>(at.y));
+  return page ? [page hitTest:[self convertPoint:p toView:page] withEvent:e] ?: hit : hit;
 }
 // The iOS back gesture (swipe from the left edge) is Android's BACK key.
 - (void)edgeSwipe:(UIScreenEdgePanGestureRecognizer*)g {
+  if (g.state == UIGestureRecognizerStateBegan) {  // (this view's own touches are cancelled by iOS)
+    for (WebTouches* w in g_web_touches) [w cancel];
+  }
   if (g.state == UIGestureRecognizerStateEnded && g_inject_key) {
     g_inject_key(0, 4 /* KEYCODE_BACK */);
     g_inject_key(1, 4);
   }
 }
-- (UITextAutocorrectionType)autocorrectionType {
-  return UITextAutocorrectionTypeNo;  // no marked/replaced text yet: plain key input
-}
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
-  for (UITouch* t in touches) [self send:0 touch:t];
+  for (UITouch* t in touches) [self send:0 touch:t event:e];
 }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
-  for (UITouch* t in touches) [self send:2 touch:t];
+  for (UITouch* t in touches) [self send:2 touch:t event:e];
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
-  for (UITouch* t in touches) [self send:1 touch:t];
+  for (UITouch* t in touches) [self send:1 touch:t event:e];
 }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e {
-  for (UITouch* t in touches) [self send:3 touch:t];
+  for (UITouch* t in touches) [self send:3 touch:t event:e];
 }
 @end
+
+@implementation WebTouches {
+  NSMutableSet<UITouch*>* _down;
+}
+- (void)tell:(int)action touches:(NSSet<UITouch*>*)touches event:(UIEvent*)e {
+  if (!_down) _down = [NSMutableSet set];
+  if (g_touching_web) g_touching_web((__bridge void*)self.view);
+  for (UITouch* t in touches) {
+    if (action == 0) {
+      [_down addObject:t];
+    } else if (![_down containsObject:t]) {
+      continue;
+    }
+    [static_cast<AndroidWindowView*>(g_frame_view) send:action touch:t event:e];
+    if (action == 1 || action == 3) [_down removeObject:t];
+  }
+  if (g_touching_web) g_touching_web(nullptr);
+  if (_down.count == 0 && action != 0) self.state = UIGestureRecognizerStateFailed;  // it never is a gesture
+}
+- (void)cancel {
+  if (_down.count) [self tell:3 touches:[_down copy] event:nil];
+}
+- (void)reset {
+  [super reset];
+  [_down removeAllObjects];
+}
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e { [self tell:0 touches:touches event:e]; }
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e { [self tell:2 touches:touches event:e]; }
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e { [self tell:1 touches:touches event:e]; }
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)e { [self tell:3 touches:touches event:e]; }
+- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer*)g { return NO; }
+- (BOOL)canBePreventedByGestureRecognizer:(UIGestureRecognizer*)g { return NO; }
+@end
+
+// (Called by the runtime, webview/wkwebview.mm.) A web page's view is seen now: below the frame,
+// which has a hole there, or over it.
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_web_view(void* view, void* web, bool below) {
+  UIView* page = (__bridge UIView*)view;
+  UIView* root = g_frame_view.superview;
+  g_metal_layer.opaque = NO;
+  if (below) {
+    [root insertSubview:page belowSubview:g_frame_view];
+  } else {
+    [root insertSubview:page aboveSubview:g_frame_view];
+  }
+  if (!g_web_touches) g_web_touches = [NSHashTable weakObjectsHashTable];
+  for (UIGestureRecognizer* g in page.gestureRecognizers) {
+    if ([g isKindOfClass:WebTouches.class]) return;
+  }
+  WebTouches* touches = [WebTouches new];
+  touches.cancelsTouchesInView = NO;
+  touches.delaysTouchesBegan = touches.delaysTouchesEnded = NO;
+  [page addGestureRecognizer:touches];
+  [g_web_touches addObject:touches];
+  [[(__bridge WKWebView*)web scrollView].panGestureRecognizer requireGestureRecognizerToFail:g_back];
+}
+
+// (Tests, "web x,y":) which view a touch at this point of the display is for.
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_test_hit(float x, float y) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    CGPoint p = CGPointMake(x * g_frame_view.bounds.size.width / g_screen_w, y * g_frame_view.bounds.size.height / g_screen_h);
+    UIView* hit = [g_frame_view.superview hitTest:[g_frame_view convertPoint:p toView:g_frame_view.superview] withEvent:nil];
+    bool page = false, both = false;
+    for (UIView* v = hit; v; v = v.superview) {
+      page |= [v isKindOfClass:WKWebView.class];
+      for (UIGestureRecognizer* g in v.gestureRecognizers) both |= [g isKindOfClass:WebTouches.class];
+    }
+    Log([NSString stringWithFormat:@"test: iOS gives it to %@%@", page ? @"the page" : @"Android", both ? @" and Android" : @""]);
+  });
+}
 
 static void FrameSink(const void* rgba, int w, int h, int stride, void*) {
   // Runs on the app's UI thread (an ART thread, no run loop): drain per frame.
@@ -159,63 +237,220 @@ static void FrameSink(const void* rgba, int w, int h, int stride, void*) {
   }
 }
 
-// ---- Sensors: CoreMotion -> android.hardware.SensorManager ----------------------------------
-// Started only while an app listens. iOS and Android share device axes (x right, y up, z out
-// of the screen); iOS reports acceleration in g along gravity, Android in m/s^2 against it.
-static CMMotionManager* g_motion;
-static NSOperationQueue* g_motion_queue;
-static void (*g_sensor_push)(int type, const float* values, int count);
+// ---- The screen's orientation ----------------------------------------------------------------
+// The runtime decides which way up the Android display is, from what the app in front asks for
+// and how the device is held (UIDevice: unchanged while iOS's portrait lock is on). Once the app
+// has drawn itself for it, it has this controller turn the iOS screen, and shows the picture
+// when that begins. iOS's status bar and home indicator follow Android's system bars.
+static int g_rotation;  // Surface.ROTATION_*: 1: the device's top is to the left
+static bool g_status_hidden, g_home_hidden, g_dark_icons;
 
-static void SensorToggle(int type, int enabled, int period_us) {
-  NSTimeInterval interval = MAX(period_us, 10000) / 1e6;  // SENSOR_DELAY_FASTEST (0) -> 100 Hz
+static UIInterfaceOrientationMask OrientationMask() {
+  switch (g_rotation) {
+    case 1: return UIInterfaceOrientationMaskLandscapeRight;  // (named after the home button's side)
+    case 2: return UIInterfaceOrientationMaskPortraitUpsideDown;
+    case 3: return UIInterfaceOrientationMaskLandscapeLeft;
+    default: return UIInterfaceOrientationMaskPortrait;
+  }
+}
+
+static void ScreenTurned() {
+  if (auto f = Runtime<void (*)()>("andropkg_display_turned")) f();
+}
+
+@interface AndroidViewController : UIViewController
+@end
+@implementation AndroidViewController
+// Gets the keys of a hardware keyboard while there is no text field for them.
+- (BOOL)canBecomeFirstResponder {
+  return YES;
+}
+- (void)viewDidAppear:(BOOL)animated {
+  [super viewDidAppear:animated];
+  [self becomeFirstResponder];
+}
+- (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
+  if (self.isFirstResponder) presses = AndropkgSendPresses(presses, YES, NO);
+  if (presses.count) [super pressesBegan:presses withEvent:e];
+}
+- (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
+  if (self.isFirstResponder) presses = AndropkgSendPresses(presses, NO, NO);
+  if (presses.count) [super pressesEnded:presses withEvent:e];
+}
+- (void)pressesCancelled:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)e {
+  if (self.isFirstResponder) presses = AndropkgSendPresses(presses, NO, NO);
+  if (presses.count) [super pressesCancelled:presses withEvent:e];
+}
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+  return OrientationMask();
+}
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+  [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+  [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext>) {
+    ScreenTurned();
+    [NSNotificationCenter.defaultCenter postNotificationName:AndropkgScreenTurned object:nil];
+  } completion:^(id<UIViewControllerTransitionCoordinatorContext>) {
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGSize size = self.view.bounds.size;
+    Log([NSString stringWithFormat:@"screen turned: %.0fx%.0f, interface %ld, safe area %.0f,%.0f,%.0f,%.0f, drawable %.0fx%.0f",
+                                   size.width, size.height,
+                                   (long)self.view.window.windowScene.effectiveGeometry.interfaceOrientation, safe.left,
+                                   safe.top, safe.right, safe.bottom, g_metal_layer.drawableSize.width,
+                                   g_metal_layer.drawableSize.height]);
+  }];
+}
+- (BOOL)prefersStatusBarHidden {
+  return g_status_hidden;
+}
+- (UIStatusBarStyle)preferredStatusBarStyle {
+  return g_dark_icons ? UIStatusBarStyleDarkContent : UIStatusBarStyleLightContent;
+}
+- (BOOL)prefersHomeIndicatorAutoHidden {
+  return g_home_hidden;
+}
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+  return g_home_hidden ? UIRectEdgeBottom | UIRectEdgeTop : UIRectEdgeNone;  // (a game's edges are its own)
+}
+@end
+static AndroidViewController* g_android_controller;
+
+// The runtime (any thread): the display has this rotation and size now.
+static void DisplayTurned(int rotation, int w, int h) {
   dispatch_async(dispatch_get_main_queue(), ^{
-    switch (type) {
-      case 1:  // TYPE_ACCELEROMETER
-        if (!enabled) { [g_motion stopAccelerometerUpdates]; break; }
-        g_motion.accelerometerUpdateInterval = interval;
-        [g_motion startAccelerometerUpdatesToQueue:g_motion_queue withHandler:^(CMAccelerometerData* d, NSError*) {
-          if (!d) return;
-          const float g = 9.80665f;
-          float v[3] = {(float)-d.acceleration.x * g, (float)-d.acceleration.y * g, (float)-d.acceleration.z * g};
-          g_sensor_push(1, v, 3);
-        }];
-        break;
-      case 4:  // TYPE_GYROSCOPE (rad/s, same axes and sign)
-        if (!enabled) { [g_motion stopGyroUpdates]; break; }
-        g_motion.gyroUpdateInterval = interval;
-        [g_motion startGyroUpdatesToQueue:g_motion_queue withHandler:^(CMGyroData* d, NSError*) {
-          if (!d) return;
-          float v[3] = {(float)d.rotationRate.x, (float)d.rotationRate.y, (float)d.rotationRate.z};
-          g_sensor_push(4, v, 3);
-        }];
-        break;
-      case 2:  // TYPE_MAGNETIC_FIELD (microtesla)
-        if (!enabled) { [g_motion stopMagnetometerUpdates]; break; }
-        g_motion.magnetometerUpdateInterval = interval;
-        [g_motion startMagnetometerUpdatesToQueue:g_motion_queue withHandler:^(CMMagnetometerData* d, NSError*) {
-          if (!d) return;
-          float v[3] = {(float)d.magneticField.x, (float)d.magneticField.y, (float)d.magneticField.z};
-          g_sensor_push(2, v, 3);
-        }];
-        break;
-    }
-    Log([NSString stringWithFormat:@"sensor %d %@", type, enabled ? @"on" : @"off"]);
+    g_rotation = rotation;
+    g_screen_w = w;
+    g_screen_h = h;
+    AndroidViewController* vc = g_android_controller;
+    UIWindowScene* scene = vc.viewIfLoaded.window.windowScene;
+    CGSize size = vc.viewIfLoaded.bounds.size;
+    BOOL resized = scene && (size.width > size.height) != (w > h);
+    Log([NSString stringWithFormat:@"display turned to %d: %dx%d", rotation * 90, w, h]);
+    [vc setNeedsUpdateOfSupportedInterfaceOrientations];
+    [scene requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc]
+                                                    initWithInterfaceOrientations:OrientationMask()]
+                                   errorHandler:^(NSError* error) {
+                                     Log([NSString stringWithFormat:@"the screen is not turned: %@", error]);
+                                   }];
+    if (!resized) ScreenTurned();  // nothing to wait for
   });
 }
 
-static void InstallSensors() {
-  using SetHost = void (*)(const int*, int, void (*)(int, int, int));
-  auto set_host = reinterpret_cast<SetHost>(dlsym(RTLD_DEFAULT, "andropkg_sensors_set_host"));
-  g_sensor_push = reinterpret_cast<void (*)(int, const float*, int)>(dlsym(RTLD_DEFAULT, "andropkg_sensor_push"));
-  if (!set_host || !g_sensor_push) return;
-  g_motion = [[CMMotionManager alloc] init];
-  g_motion_queue = [[NSOperationQueue alloc] init];
-  g_motion_queue.maxConcurrentOperationCount = 1;
-  std::vector<int> types;
-  if (g_motion.accelerometerAvailable) types.push_back(1);
-  if (g_motion.gyroAvailable) types.push_back(4);
-  if (g_motion.magnetometerAvailable) types.push_back(2);
-  set_host(types.data(), static_cast<int>(types.size()), SensorToggle);
+// (runtime/media/host_bridge.mm) What the app in front shows of Android's system bars.
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_system_bars(bool status, bool navigation,
+                                                                                        bool dark_icons) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    g_status_hidden = !status;
+    g_home_hidden = !navigation;
+    g_dark_icons = dark_icons;
+    [g_android_controller setNeedsStatusBarAppearanceUpdate];
+    [g_android_controller setNeedsUpdateOfHomeIndicatorAutoHidden];
+    [g_android_controller setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+  });
+}
+
+// ---- The phone's settings: Android's own (dev.andropkg.system.HostSettings) ------------------
+static NSString* g_phone;  // as the runtime knows them
+
+// (main thread)
+static NSString* PhoneSettings() {
+  NSMutableArray<NSString*>* locales = [NSMutableArray array];
+  NSString* region = NSLocale.currentLocale.countryCode;
+  for (NSString* tag in NSLocale.preferredLanguages) {  // (BCP 47; with the region, as a rule)
+    BOOL whole = [NSLocale localeWithLocaleIdentifier:tag].countryCode != nil || region == nil;
+    [locales addObject:whole ? tag : [NSString stringWithFormat:@"%@-%@", tag, region]];
+  }
+  [NSTimeZone resetSystemTimeZone];
+  NSString* hours = [NSDateFormatter dateFormatFromTemplate:@"j" options:0 locale:NSLocale.currentLocale];
+  UITraitCollection* t = UIScreen.mainScreen.traitCollection;
+  // Text sizes as Android's: 1 is iOS's default, up to 2 with the accessibility sizes.
+  CGFloat body = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledValueForValue:100
+                                                              compatibleWithTraitCollection:t] / 100;
+  return [NSString stringWithFormat:@"locales=%@ zone=%@ hour24=%d night=%d font=%.2f bold=%d%@",
+                                    [locales componentsJoinedByString:@","], NSTimeZone.systemTimeZone.name,
+                                    [hours rangeOfString:@"a"].location == NSNotFound,
+                                    t.userInterfaceStyle == UIUserInterfaceStyleDark, MIN(MAX(body, 0.85), 2.0),
+                                    t.legibilityWeight == UILegibilityWeightBold, AndropkgInputSettings()];
+}
+
+static void PhoneChanged() {
+  auto tell = Runtime<void (*)(const char*)>("andropkg_phone_changed");
+  if (!tell || !g_phone || getenv("ANDROPKG_TEST_PHONE")) return;
+  NSString* now = PhoneSettings();
+  if ([now isEqualToString:g_phone]) return;
+  g_phone = now;
+  Log([@"phone settings: " stringByAppendingString:now]);
+  tell(now.UTF8String);
+}
+
+// The network, which apps are told of with the settings. (ANDROPKG_TEST_PHONE may have "net=...".)
+static void WithRuntime(const char* name, void (^use)(void* function));
+static NSString* g_net;  // (under @synchronized of NSProcessInfo.processInfo)
+static dispatch_semaphore_t g_net_known;
+
+static void WatchNetwork() {
+  const char* test = getenv("ANDROPKG_TEST_PHONE");
+  if (g_net_known || (test && strstr(test, "net="))) return;
+  g_net_known = dispatch_semaphore_create(0);
+  AndropkgWatchNetwork(^(NSString* net) {
+    bool first;
+    @synchronized(NSProcessInfo.processInfo) {
+      first = g_net == nil;
+      g_net = net;
+    }
+    Log([@"network: " stringByAppendingString:[net componentsSeparatedByString:@",if="].firstObject]);
+    if (first) dispatch_semaphore_signal(g_net_known);
+    dispatch_async(dispatch_get_main_queue(), ^{  // (told twice what it knows, the runtime does nothing)
+      WithRuntime("andropkg_phone_changed", ^(void* f) { reinterpret_cast<void (*)(const char*)>(f)(net.UTF8String); });
+    });
+  });
+}
+
+// iOS tells within a few milliseconds.
+static std::string NetworkNow() {
+  if (!g_net_known) return "";
+  dispatch_semaphore_wait(g_net_known, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC));
+  @synchronized(NSProcessInfo.processInfo) {
+    return g_net ? std::string(" ") + g_net.UTF8String : "";
+  }
+}
+
+static void WatchPhone(UIViewController* vc) {
+  // (In the background iOS takes pictures of the app both light and dark: that is no change.)
+  void (^changed)(void) = ^{
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) PhoneChanged();
+  };
+  for (NSNotificationName n in @[ NSCurrentLocaleDidChangeNotification, NSSystemTimeZoneDidChangeNotification,
+                                  UIApplicationDidBecomeActiveNotification ]) {
+    [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification*) { changed(); }];
+  }
+  [vc registerForTraitChanges:@[ UITraitUserInterfaceStyle.class, UITraitPreferredContentSizeCategory.class,
+                                 UITraitLegibilityWeight.class ]
+                  withHandler:^(id<UITraitEnvironment>, UITraitCollection*) { changed(); }];
+}
+
+static void DeviceTurned() {  // (main thread; again when the runtime is there)
+  static int rotation = 0;
+  switch (UIDevice.currentDevice.orientation) {
+    case UIDeviceOrientationPortrait: rotation = 0; break;
+    case UIDeviceOrientationLandscapeLeft: rotation = 1; break;
+    case UIDeviceOrientationLandscapeRight: rotation = 3; break;
+    default: break;  // lying flat, upside down: as before
+  }
+  if (auto f = Runtime<void (*)(int)>("andropkg_device_turned")) f(rotation);
+}
+
+static void InstallRotation() {
+  auto set = Runtime<void (*)(void (*)(int, int, int))>("andropkg_set_turn_listener");
+  if (!set) return;
+  set(DisplayTurned);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [UIDevice.currentDevice beginGeneratingDeviceOrientationNotifications];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceOrientationDidChangeNotification object:nil
+                                                     queue:nil usingBlock:^(NSNotification*) { DeviceTurned(); }];
+    DeviceTurned();
+  });
 }
 
 static std::vector<std::string> g_extra_vm_options;  // e.g. -Dandropkg.nativeLibraryDir=...
@@ -270,7 +505,11 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
       "-Dandropkg.display.dpi=" + std::to_string(g_screen_dpi),
       "-Dandropkg.display.insetTop=" + std::to_string(g_inset_top),
       "-Dandropkg.display.insetBottom=" + std::to_string(g_inset_bottom),
+      "-Dandropkg.display.landscapeInsetTop=0",  // (an iPhone has no status bar then)
+      "-Dandropkg.display.landscapeInsetBottom=" + std::to_string(g_landscape_bottom),
+      "-Dandropkg.display.cutout=" + std::to_string(g_cutout),
   };
+  if (g_phone) opts.push_back(std::string("-Dandropkg.phone=") + g_phone.UTF8String + NetworkNow());
   if (getenv("ANDROPKG_AUTOFINISH")) opts.push_back("-Dandropkg.test.autofinish=1");
   for (const auto& o : g_extra_vm_options) opts.push_back(o);
   std::vector<JavaVMOption> vm_opts;
@@ -287,36 +526,25 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
   Log([NSString stringWithFormat:@"VM started in %.0f ms", (CFAbsoluteTimeGetCurrent() - t0) * 1000]);
   // libandroid_runtime is loaded by now (Runtime::InitNativeMethods).
   using SetSink = void (*)(void (*)(const void*, int, int, int, void*), void*);
-  if (auto set_sink = reinterpret_cast<SetSink>(dlsym(RTLD_DEFAULT, "andropkg_set_frame_sink"))) {
+  if (auto set_sink = Runtime<SetSink>("andropkg_set_frame_sink")) {
     set_sink(FrameSink, nullptr);
   }
   if (GpuRendering()) {
-    if (auto set_layer = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "andropkg_set_metal_layer"))) {
+    if (auto set_layer = Runtime<void (*)(void*)>("andropkg_set_metal_layer")) {
       dispatch_async(dispatch_get_main_queue(), ^{
         if (g_metal_layer) set_layer((__bridge void*)g_metal_layer);
       });
     }
   }
-  g_inject_touch = reinterpret_cast<void (*)(int, float, float)>(dlsym(RTLD_DEFAULT, "andropkg_inject_touch"));
-  g_inject_pointer = reinterpret_cast<void (*)(int, int, float, float)>(dlsym(RTLD_DEFAULT, "andropkg_inject_pointer"));
-  g_ime_insert_text = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "andropkg_ime_insert_text"));
-  g_ime_delete_backward = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_ime_delete_backward"));
-  g_ime_enter = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_ime_enter"));
-  g_inject_key = reinterpret_cast<void (*)(int, int)>(dlsym(RTLD_DEFAULT, "andropkg_inject_key"));
-  if (auto set_ime = reinterpret_cast<void (*)(void (*)(int))>(dlsym(RTLD_DEFAULT, "andropkg_set_ime_listener"))) {
-    set_ime([](int visible) {
-      dispatch_async(dispatch_get_main_queue(), ^{
-        if (visible) {
-          [g_frame_view becomeFirstResponder];
-        } else {
-          [g_frame_view resignFirstResponder];
-        }
-        Log(visible ? @"keyboard shown" : @"keyboard hidden");
-      });
-    });
-  }
+  g_inject_touch = Runtime<void (*)(int, float, float)>("andropkg_inject_touch");
+  g_inject_pointer = Runtime<void (*)(int, int, float, float)>("andropkg_inject_pointer");
+  g_inject_key = Runtime<void (*)(int, int)>("andropkg_inject_key");
+  g_web_at = Runtime<void* (*)(float, float)>("andropkg_web_at");
+  g_touching_web = Runtime<void (*)(void*)>("andropkg_touching_web");
 
   InstallSensors();
+  InstallRotation();
+  dispatch_async(dispatch_get_main_queue(), ^{ AndropkgWatchInputDevices(^{ PhoneChanged(); }); });
 
   jclass cls = env->FindClass(main_class);
   jmethodID main = cls ? env->GetStaticMethodID(cls, "main", "([Ljava/lang/String;)V") : nullptr;
@@ -342,12 +570,14 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
 }
 
 static NSString* g_chosen_apk;   // the launcher's choice
+static NSString* g_running_apk;  // what the VM runs
 static bool g_launcher;           // no APK given: AndroPkg opens on its list of apps
 static void* VMThread(void*);
 static void StartVM() {
   static bool started;
   if (started) return;
   started = true;
+  if (!g_phone) g_phone = @(getenv("ANDROPKG_TEST_PHONE") ?: PhoneSettings().UTF8String);
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setstacksize(&attr, 8 << 20);  // ART expects a large main-thread stack
@@ -376,6 +606,14 @@ static void* VMThread(void*) {
     dex_rel = "system/framework/andropkg-services.dex";
     main_class = "dev/andropkg/system/AndroPkgSystem";
     NSString* name = [@(apk).lastPathComponent stringByDeletingPathExtension];
+    g_running_apk = @(apk);
+    // The shortcut for which this app replaces another.
+    NSArray* next = [NSUserDefaults.standardUserDefaults arrayForKey:@"andropkg.nextShortcut"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"andropkg.nextShortcut"];
+    if (next.count == 3 && [next[0] isEqual:@(apk).lastPathComponent] && NSDate.date.timeIntervalSince1970 - [next[2] doubleValue] < 120) {
+      NSString* ident = [next[1] stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
+      setenv("ANDROPKG_LINK", [@"andropkg-shortcut:" stringByAppendingString:ident].UTF8String, 1);
+    }
     // App-private data (/data/user/0/<pkg>): Library/Application Support, not user-visible.
     NSString* support =
         NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
@@ -405,10 +643,79 @@ static void* VMThread(void*) {
   return nullptr;
 }
 
+// (runtime/media/host_bridge.mm) The Android app has something to finish: a wake lock, a download.
+// iOS lets an app go on for about half a minute in the background when it says so.
+static bool g_busy;  // (main thread, with these)
+static UIBackgroundTaskIdentifier g_background_task = UIBackgroundTaskInvalid;
+
+static void RunInBackground(bool on) {
+  UIApplication* app = UIApplication.sharedApplication;
+  if (on == (g_background_task != UIBackgroundTaskInvalid)) return;
+  if (on) {
+    g_background_task = [app beginBackgroundTaskWithName:@"andropkg.busy" expirationHandler:^{ RunInBackground(false); }];
+  } else {
+    [app endBackgroundTask:g_background_task];
+    g_background_task = UIBackgroundTaskInvalid;
+  }
+}
+
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_keep_running(bool on) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    g_busy = on;
+    RunInBackground(on && UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+  });
+}
+
 // iOS app lifecycle -> the Android task (top activity paused+stopped / restarted+resumed).
 static void SetAppVisible(int visible) {
-  auto set = reinterpret_cast<void (*)(int)>(dlsym(RTLD_DEFAULT, "andropkg_app_visibility"));  // after ART is up
+  auto set = Runtime<void (*)(int)>("andropkg_app_visibility");  // after ART is up
   if (set) set(visible);
+}
+
+// Calls `use` with a function of the runtime's: at once, or when ART has loaded its libraries.
+static void WithRuntime(const char* name, void (^use)(void* function)) {
+  if (void* f = AndropkgRuntime(name)) return use(f);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(),
+                 ^{ WithRuntime(name, use); });
+}
+
+// A link of the Android app's (its schemes are in the converted app's Info.plist).
+static void OpenLink(NSURL* url) {
+  setenv("ANDROPKG_LINK", url.absoluteString.UTF8String, 1);
+  WithRuntime("andropkg_link_opened", ^(void* f) { reinterpret_cast<void (*)()>(f)(); });
+}
+
+// The running (or, in the launcher, the chosen) app's file name.
+static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
+
+// The running app's shortcuts (dev.andropkg.system.Shortcuts): quick actions of the icon. In
+// AndroPkg they are those of the app that ran last, whose name they carry.
+extern "C" __attribute__((visibility("default"), used)) void andropkg_host_shortcuts(const char* json, const char* app) {
+  NSArray* items = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil];
+  NSString* name = g_launcher ? @(app) : nil;
+  NSMutableArray<UIApplicationShortcutItem*>* out = [NSMutableArray array];
+  for (NSDictionary* i in items) {
+    [out addObject:[[UIApplicationShortcutItem alloc] initWithType:@"andropkg.shortcut" localizedTitle:i[@"title"] localizedSubtitle:name
+                                                              icon:[UIApplicationShortcutIcon iconWithSystemImageName:@"arrow.up.forward.app"]
+                                                          userInfo:@{@"id" : i[@"id"], @"app" : g_running_apk ?: @""}]];
+  }
+  dispatch_async(dispatch_get_main_queue(), ^{ UIApplication.sharedApplication.shortcutItems = out; });
+}
+
+static NSString* const kNextShortcut = @"andropkg.nextShortcut";  // {app, id, when}, for the start that follows
+
+static void OpenShortcut(UIApplicationShortcutItem* item) {
+  NSString *app = static_cast<NSString*>(item.userInfo[@"app"]), *ident = static_cast<NSString*>(item.userInfo[@"id"]);
+  if (!ident) return;
+  if (app.length && RunningApp() && ![RunningApp() isEqualToString:app.lastPathComponent]) {  // another app's (asks)
+    [NSUserDefaults.standardUserDefaults setObject:@[ app.lastPathComponent, ident, @(NSDate.date.timeIntervalSince1970) ]
+                                            forKey:kNextShortcut];
+    andropkg_host_open_app(app.fileSystemRepresentation);
+    return;
+  }
+  if (g_launcher && !RunningApp()) [NSNotificationCenter.defaultCenter postNotificationName:AndropkgOpenApp object:app];
+  OpenLink([NSURL URLWithString:[@"andropkg-shortcut:" stringByAppendingString:
+      [ident stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet]]]);
 }
 
 @interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -421,7 +728,9 @@ static void SetAppVisible(int visible) {
   label.textAlignment = NSTextAlignmentCenter;
   label.text = g_status;
   g_status_label = label;
-  UIViewController* vc = [UIViewController new];
+  AndroidViewController* vc = [AndroidViewController new];
+  g_android_controller = vc;
+  WatchPhone(vc);
   UIView* root = [UIView new];
   root.backgroundColor = UIColor.blackColor;  // what shows through translucent windows
   label.frame = root.bounds;
@@ -435,7 +744,10 @@ static void SetAppVisible(int visible) {
   UIScreenEdgePanGestureRecognizer* back =
       [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:g_frame_view action:@selector(edgeSwipe:)];
   back.edges = UIRectEdgeLeft;
-  [g_frame_view addGestureRecognizer:back];
+  [root addGestureRecognizer:back];  // (also over web pages)
+  g_back = back;
+  AndropkgSetUpKeyboard(g_frame_view, ^(CGFloat height) { return height * g_screen_h / g_frame_view.bounds.size.height; }, vc);
+  AndropkgFollowPointer(g_frame_view, ^(CGPoint p) { return [static_cast<AndroidWindowView*>(g_frame_view) pixels:p]; });
   g_frame_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   g_frame_view.contentMode = UIViewContentModeScaleToFill;
   g_frame_view.hidden = YES;
@@ -450,14 +762,21 @@ static void SetAppVisible(int visible) {
   [root addSubview:g_frame_view];
   self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
   [NSNotificationCenter.defaultCenter addObserverForName:UISceneDidEnterBackgroundNotification object:scene
-                                                   queue:nil usingBlock:^(NSNotification*) { SetAppVisible(0); }];
+                                                   queue:nil usingBlock:^(NSNotification*) {
+                                                     RunInBackground(g_busy);
+                                                     SetAppVisible(0);
+                                                   }];
   [NSNotificationCenter.defaultCenter addObserverForName:UISceneWillEnterForegroundNotification object:scene
-                                                   queue:nil usingBlock:^(NSNotification*) { SetAppVisible(1); }];
+                                                   queue:nil usingBlock:^(NSNotification*) {
+                                                     RunInBackground(false);
+                                                     SetAppVisible(1);
+                                                   }];
   if (g_launcher) {
     __weak UIWindow* window = self.window;
     self.window.rootViewController = AndropkgLauncherController(^(NSString* apk) {
       g_chosen_apk = apk;
       window.rootViewController = vc;
+      [vc setNeedsUpdateOfSupportedInterfaceOrientations];
       AndropkgAddHomeButton(window);  // over everything the app shows
       StartVM();
     });
@@ -465,15 +784,28 @@ static void SetAppVisible(int visible) {
     self.window.rootViewController = vc;
   }
   [self.window makeKeyAndVisible];
-  [self importApks:o.URLContexts];
+  if (o.URLContexts.count) [self importApks:o.URLContexts];
+  if (UIApplicationShortcutItem* item = o.shortcutItem) {
+    dispatch_async(dispatch_get_main_queue(), ^{ OpenShortcut(item); });  // (once the launcher is there)
+  }
+}
+- (void)windowScene:(UIWindowScene*)scene performActionForShortcutItem:(UIApplicationShortcutItem*)item
+    completionHandler:(void (^)(BOOL))done {
+  OpenShortcut(item);
+  done(YES);
 }
 // An APK opened in AndroPkg (Files, the share sheet): installed for the launcher.
 - (void)scene:(UIScene*)scene openURLContexts:(NSSet<UIOpenURLContext*>*)contexts {
   [self importApks:contexts];
 }
 - (void)importApks:(NSSet<UIOpenURLContext*>*)contexts {
+  BOOL files = NO;
   for (UIOpenURLContext* c in contexts) {
-    if (!c.URL.isFileURL) continue;
+    if (!c.URL.isFileURL) {
+      if (!AndropkgCertificateGiven(c.URL)) OpenLink(c.URL);
+      continue;
+    }
+    files = YES;
     if ([c.URL.pathExtension.lowercaseString isEqualToString:@"p12"] ||
         [c.URL.pathExtension.lowercaseString isEqualToString:@"pfx"]) {
       AndropkgCertificateOpened(c.URL);  // the launcher asks for its password
@@ -486,15 +818,30 @@ static void SetAppVisible(int visible) {
       Log([NSString stringWithFormat:@"could not install %@: %@", c.URL.lastPathComponent, err]);
     }
   }
-  if (contexts.count) [NSNotificationCenter.defaultCenter postNotificationName:AndropkgAppsChanged object:nil];
+  if (files) [NSNotificationCenter.defaultCenter postNotificationName:AndropkgAppsChanged object:nil];
 }
 @end
+
+// An upright screen's safe area: status bar with the notch or Dynamic Island, home indicator.
+static UIEdgeInsets SafeArea(CGSize screen) {
+  if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) return UIEdgeInsetsMake(24, 0, 20, 0);
+  if (screen.height < screen.width * 2) return UIEdgeInsetsMake(20, 0, 0, 0);  // with a home button
+  CGFloat top = 59;
+  switch (static_cast<int>(screen.height)) {
+    case 812: top = 50; break;
+    case 844: case 926: top = 47; break;
+    case 896: top = 48; break;
+    case 874: case 956: top = 62; break;
+    case 912: top = 68; break;
+  }
+  return UIEdgeInsetsMake(top, 0, 34, 0);
+}
 
 @interface AppDelegate : UIResponder <UIApplicationDelegate, UNUserNotificationCenterDelegate>
 @end
 @implementation AppDelegate
 // Android notifications (runtime/media/notifications.mm): shown while the app is open too, as
-// Android shows them; a tap goes to the app's contentIntent.
+// Android shows them; what the user does with one goes to the app, which may have to be started.
 - (void)userNotificationCenter:(UNUserNotificationCenter*)center
        willPresentNotification:(UNNotification*)notification
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
@@ -504,13 +851,31 @@ static void SetAppVisible(int visible) {
 - (void)userNotificationCenter:(UNUserNotificationCenter*)center
     didReceiveNotificationResponse:(UNNotificationResponse*)response
              withCompletionHandler:(void (^)(void))done {
-  NSString* key = response.notification.request.content.userInfo[@"andropkg.key"];
-  auto opened = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "andropkg_notification_opened"));
-  if (key && opened) opened(key.UTF8String);
-  done();
+  NSDictionary* info = response.notification.request.content.userInfo;
+  NSString *key = info[@"andropkg.key"], *app = info[@"andropkg.app"], *action = response.actionIdentifier;
+  if (!key) return done();
+  int what = [action isEqualToString:UNNotificationDefaultActionIdentifier]   ? -1
+             : [action isEqualToString:UNNotificationDismissActionIdentifier] ? -2
+                                                                              : action.intValue;
+  NSString* text = [response isKindOfClass:UNTextInputNotificationResponse.class]
+                       ? ((UNTextInputNotificationResponse*)response).userText : nil;
+  if (app.length && RunningApp() && ![RunningApp() isEqualToString:app.lastPathComponent]) {
+    if (what == -1) andropkg_host_open_app(app.fileSystemRepresentation);  // another app's (asks)
+    return done();
+  }
+  if (g_launcher && !RunningApp()) {
+    if (what == -2) return done();
+    [NSNotificationCenter.defaultCenter postNotificationName:AndropkgOpenApp object:app];
+  }
+  WithRuntime("andropkg_notification_answered", ^(void* f) {
+    reinterpret_cast<void (*)(const char*, int, const char*)>(f)(key.UTF8String, what, text.UTF8String);
+    // (An answer sent from the lock screen: iOS suspends the app again after this.)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), done);
+  });
 }
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts {
   UNUserNotificationCenter.currentNotificationCenter.delegate = self;
+  WatchNetwork();
   UIScreen* screen = UIScreen.mainScreen;
   // Android renders on the CPU, so it draws at (at most) 2 pixels per point and the window is
   // scaled to the screen: a 3x iPhone has 2.25x the pixels to fill per frame otherwise.
@@ -519,16 +884,18 @@ static void SetAppVisible(int visible) {
   if (const char* env = getenv("ANDROPKG_RENDER_SCALE")) {
     if (atof(env) >= 1.0) scale = MIN(atof(env), screen.nativeScale);
   }
-  g_screen_w = static_cast<int>(lround(screen.bounds.size.width * scale));
-  g_screen_h = static_cast<int>(lround(screen.bounds.size.height * scale));
+  // (fixedCoordinateSpace: held upright, however the device is held now)
+  CGSize upright = screen.fixedCoordinateSpace.bounds.size;
+  g_screen_w = static_cast<int>(lround(upright.width * scale));
+  g_screen_h = static_cast<int>(lround(upright.height * scale));
   g_screen_dpi = static_cast<int>(160 * scale);  // Android dp == iOS point
-  // Safe area isn't known before a window exists; the key window of a fresh launch has it
-  // after the first layout. iPhones with a Dynamic Island: 59 pt top, 34 pt bottom.
-  UIWindow* probe = [[UIWindow alloc] initWithFrame:screen.bounds];
-  UIEdgeInsets safe = probe.safeAreaInsets;
-  if (safe.top == 0) safe = UIEdgeInsetsMake(59, 0, 34, 0);
+  // The safe area isn't known before a window exists, which is after ART starts: by the screen's
+  // height, in points.
+  UIEdgeInsets safe = SafeArea(upright);
   g_inset_top = static_cast<int>(safe.top * scale);
   g_inset_bottom = static_cast<int>(safe.bottom * scale);
+  g_landscape_bottom = safe.bottom > 0 ? static_cast<int>(21 * scale) : 0;
+  g_cutout = safe.top > 24 ? g_inset_top : 0;
   if (getenv("ANDROPKG_LOG_MEMORY")) {  // the app's footprint (what jetsam counts) every 2 s
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));

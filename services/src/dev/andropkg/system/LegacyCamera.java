@@ -50,6 +50,8 @@ final class LegacyCamera implements CameraHal.Client, CameraServiceImpl.Holder {
     private Surface surface;
     private boolean surfaceOwned;  // (made here, of a SurfaceTexture)
     private int displayOrientation;
+    private Surface recorder;  // (a MediaRecorder's) the frames as the sensor sees them
+    private int recorderWidth, recorderHeight;
     private boolean previewing, closed;
     private boolean callback, manualBuffers;  // setHasPreviewCallback: one frame, or one per buffer
     private final ArrayDeque<byte[]> buffers = new ArrayDeque<>();
@@ -81,7 +83,7 @@ final class LegacyCamera implements CameraHal.Client, CameraServiceImpl.Holder {
     static int setup(Camera camera, Object weakCamera, int id, String opPackage, boolean overrideToPortrait,
             boolean slowJpeg) {
         if (id < 0 || id >= CameraHal.list().length) return -ENODEV;
-        if (CameraHal.checkPermission(CameraHal.PERMISSION) != 0) {
+        if (HostPermissions.check(HostPermissions.CAMERA) != 0) {
             Log.w(TAG, "camera " + id + ": the app does not have the CAMERA permission");
             return -EACCES;
         }
@@ -127,6 +129,33 @@ final class LegacyCamera implements CameraHal.Client, CameraServiceImpl.Holder {
 
     static void setPreviewCallbackSurface(Camera camera, Surface surface) {
         if (surface != null) Log.w(TAG, "preview callbacks to a Surface (Allocation) are not supported");
+    }
+
+    private static Camera recorderCamera;  // opened by record() for a MediaRecorder without one
+
+    /** MediaRecorder with VideoSource.CAMERA (media_recorder.mm): `to` gets the frames, too; null: no longer. */
+    static void record(Camera camera, Surface preview, Surface to, int width, int height) {
+        if (camera == null && to != null) {
+            recorderCamera = camera = Camera.open();
+            if (camera == null) throw new RuntimeException("no camera to record");
+            setPreviewSurface(camera, preview);
+        }
+        if (camera == null) {
+            if (recorderCamera != null) recorderCamera.release();
+            recorderCamera = null;
+            return;
+        }
+        LegacyCamera c;
+        synchronized (cameras) {
+            c = cameras.get((Long) Hidden.getField(camera, "mNativeContext"));
+        }
+        if (c == null) return;  // (released before the recorder)
+        synchronized (c) {
+            c.recorder = to;
+            c.recorderWidth = width;
+            c.recorderHeight = height;
+        }
+        if (to != null) startPreview(camera);
     }
 
     static void startPreview(Camera camera) {
@@ -404,13 +433,16 @@ final class LegacyCamera implements CameraHal.Client, CameraServiceImpl.Holder {
 
     @Override
     public void onFrame(long timestampNs, boolean focusing, long exposureNs, int iso) {
-        Surface to;
-        int rotation, width, height;
+        Surface to, record;
+        int rotation, width, height, recordWidth, recordHeight;
         boolean frame, manual, yv12, focused = false, moved = false;
         byte[] buffer = null;
         synchronized (this) {
             if (closed || !previewing) return;
             to = surface;
+            record = recorder;
+            recordWidth = recorderWidth;
+            recordHeight = recorderHeight;
             // The app's preview is mirrored first and then turned; frames are posted the other way round.
             rotation = info.front ? (360 - displayOrientation) % 360 : displayOrientation;
             int[] size = size("preview-size");
@@ -440,6 +472,7 @@ final class LegacyCamera implements CameraHal.Client, CameraServiceImpl.Holder {
             }
         }
         if (to != null) hal.post(to, width, height, rotation, info.front, timestampNs);
+        if (record != null) hal.post(record, recordWidth, recordHeight, 0, false, timestampNs);
         if (frame) {
             if (buffer == null) buffer = new byte[frameSize(width, height, yv12)];
             if (hal.copy(buffer, width, height, yv12)) post(MSG_PREVIEW_FRAME, 0, buffer);

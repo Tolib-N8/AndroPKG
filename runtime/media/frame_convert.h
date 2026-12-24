@@ -34,17 +34,19 @@ class FrameConverter {
         return nullptr;
       }
     }
+    return Into(in, out_) ? out_ : nullptr;
+  }
+
+  // The same into a buffer of the caller's.
+  bool Into(CVPixelBufferRef in, CVPixelBufferRef out) {
     if (!transfer_) {
-      if (VTPixelTransferSessionCreate(nullptr, &transfer_) != noErr) return nullptr;
+      if (VTPixelTransferSessionCreate(nullptr, &transfer_) != noErr) return false;
       VTSessionSetProperty(transfer_, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Trim);
       VTSessionSetProperty(transfer_, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
     }
-    OSStatus st = VTPixelTransferSessionTransferImage(transfer_, in, out_);
-    if (st != noErr) {
-      NSLog(@"andropkg: frame conversion failed (%d)", (int)st);
-      return nullptr;
-    }
-    return out_;
+    OSStatus st = VTPixelTransferSessionTransferImage(transfer_, in, out);
+    if (st != noErr) NSLog(@"andropkg: frame conversion failed (%d)", (int)st);
+    return st == noErr;
   }
 
   static size_t Nv21Size(int w, int h) {
@@ -93,8 +95,11 @@ class FrameConverter {
   }
 
  private:
-  CVPixelBufferRef Yuv(CVPixelBufferRef in, int w, int h) {  // (locked for reading)
-    CVPixelBufferRef pb = Convert(in, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+  // (Locked for reading.) A video decoder's planes (video range) stay as they are, as on Android.
+  CVPixelBufferRef Yuv(CVPixelBufferRef in, int w, int h) {
+    bool same = (int)CVPixelBufferGetWidth(in) == w && (int)CVPixelBufferGetHeight(in) == h &&
+                CVPixelBufferGetPixelFormatType(in) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    CVPixelBufferRef pb = same ? in : Convert(in, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
     return pb && CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess ? pb : nullptr;
   }
   static const uint8_t* Row(CVPixelBufferRef pb, size_t plane, int row) {

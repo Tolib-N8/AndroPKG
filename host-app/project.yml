@@ -19,7 +19,8 @@ targets:
       - path: ../build/ios-stage/android-root
         type: folder
         buildPhase: resources
-      # The launcher icon of an app converted with scripts/convert-ipa.sh (absent otherwise).
+      # The icon: AndroPkg's own (host-app/Assets.xcassets, drawn as icon.svg), or that of an app
+      # converted with scripts/convert-ipa.sh.
       - path: ../build/ios-stage/Assets.xcassets
         optional: true
     settings:
@@ -28,7 +29,8 @@ targets:
         # dev apps share one bundle id / slot (installing one replaces the other).
         PRODUCT_BUNDLE_IDENTIFIER: $(ANDROPKG_BUNDLE_PREFIX).spikes
         PRODUCT_NAME: AndroPkgRunner
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""  # (convert-ipa.sh passes AppIcon with its catalog)
+        PRODUCT_MODULE_NAME: AndroPkgRunner  # (AndroPkgRunner-Swift.h, whatever the name of the app)
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""  # (the scripts pass AppIcon with its catalog)
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Info-extra.plist
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
@@ -47,7 +49,7 @@ targets:
         ENABLE_DEBUG_DYLIB: NO
         HEADER_SEARCH_PATHS: "$(SRCROOT)/../third_party/aosp/libnativehelper/include_jni"
         LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
-        OTHER_LDFLAGS: "$(SRCROOT)/../build/runtime-ios/libart.dylib -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreMotion -framework QuartzCore -framework Metal -framework UniformTypeIdentifiers -framework UserNotifications -framework PhotosUI -framework Photos -framework SafariServices -framework AuthenticationServices -framework QuickLook"
+        OTHER_LDFLAGS: "$(SRCROOT)/../build/runtime-ios/libart.dylib -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreMotion -framework QuartzCore -framework Metal -framework UniformTypeIdentifiers -framework UserNotifications -framework PhotosUI -framework Photos -framework SafariServices -framework AuthenticationServices -framework QuickLook -framework WebKit -framework Network -framework GameController -framework CoreHaptics -framework CoreTelephony -framework Contacts -framework ContactsUI -framework EventKit -framework EventKitUI -lresolv"
     dependencies:
       - package: AndroPkgConverter
         product: AndroPkgCore

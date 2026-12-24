@@ -93,7 +93,7 @@ final class PackageInstallerImpl {
         return root != null && root.getParentFile() != null ? root.getParentFile() : data;
     }
 
-    private static File stagingRoot() {
+    static File stagingRoot() {
         File d = new File(hostRoot(), "installer");
         d.mkdirs();
         return d;
@@ -188,22 +188,33 @@ final class PackageInstallerImpl {
     public void uninstall(Object[] args) {
         android.content.pm.VersionedPackage vp = find(args, android.content.pm.VersionedPackage.class);
         String pkg = vp != null ? vp.getPackageName() : null;
-        boolean removed = false;
-        if (pkg != null) {
-            removed = new File(appsDir(), pkg + ".apk").delete();
-            File dir = new File(appsDir(), pkg);
-            if (dir.isDirectory()) {
-                File[] fs = dir.listFiles();
-                if (fs != null) for (File f : fs) f.delete();
-                removed |= dir.delete();
-            }
+        boolean removed = remove(pkg);
+        report(find(args, IntentSender.class), removed ? PackageInstaller.STATUS_SUCCESS : PackageInstaller.STATUS_FAILURE,
+                pkg, -1, removed ? null : "not installed");
+    }
+
+    /** Takes an app out of the launcher's; false if it was not there. */
+    static boolean remove(String pkg) {
+        if (pkg == null || pkg.contains("/")) return false;
+        boolean removed = new File(appsDir(), pkg + ".apk").delete();
+        File dir = new File(appsDir(), pkg);
+        if (dir.isDirectory()) {
+            File[] fs = dir.listFiles();
+            if (fs != null) for (File f : fs) f.delete();
+            removed |= dir.delete();
         }
         if (removed) {
             installerFile(pkg).delete();
-            broadcast(Intent.ACTION_PACKAGE_REMOVED, pkg);
+            broadcast(Intent.ACTION_PACKAGE_REMOVED, pkg, false);
         }
-        report(find(args, IntentSender.class), removed ? PackageInstaller.STATUS_SUCCESS : PackageInstaller.STATUS_FAILURE,
-                pkg, -1, removed ? null : "not installed");
+        return removed;
+    }
+
+    /** One was put there: by whom, and the broadcasts. */
+    static void installed(String pkg, String installer, boolean update) {
+        recordInstaller(pkg, installer);
+        broadcast(Intent.ACTION_PACKAGE_ADDED, pkg, update);
+        if (update) broadcast(Intent.ACTION_PACKAGE_REPLACED, pkg, false);
     }
 
     private List<PackageInstaller.SessionInfo> infos(String installer) {
@@ -402,6 +413,7 @@ final class PackageInstallerImpl {
             if (apks.isEmpty()) error = "no APK written";
             if (error == null && pkg == null) pkg = packageOf(apks);
             if (error == null && pkg == null) error = "not an APK";
+            boolean update = error == null && apkOf(pkg) != null;
             if (error == null) {
                 try {
                     install(pkg, apks);
@@ -418,8 +430,7 @@ final class PackageInstallerImpl {
             s.dir.delete();
             if (error == null) {
                 Log.i(TAG, "installed " + pkg + " (" + apks.size() + " APK" + (apks.size() > 1 ? "s" : "") + ")");
-                recordInstaller(pkg, s.installer);
-                broadcast(Intent.ACTION_PACKAGE_ADDED, pkg);
+                installed(pkg, s.installer, update);
             } else {
                 Log.w(TAG, "session " + s.id + " failed: " + error);
             }
@@ -579,10 +590,12 @@ final class PackageInstallerImpl {
     }
 
     /** ACTION_PACKAGE_ADDED/REMOVED, as the package manager broadcasts them (stores refresh on it). */
-    private static void broadcast(String action, String pkg) {
+    private static void broadcast(String action, String pkg, boolean replacing) {
         try {
             Context app = (Context) Hidden.callStatic(Hidden.cls("android.app.ActivityThread"), "currentApplication");
-            if (app != null) app.sendBroadcast(new Intent(action, android.net.Uri.fromParts("package", pkg, null)));
+            Intent intent = new Intent(action, android.net.Uri.fromParts("package", pkg, null));
+            if (replacing) intent.putExtra(Intent.EXTRA_REPLACING, true);
+            if (app != null) app.sendBroadcast(intent);
         } catch (RuntimeException e) {
             Log.w(TAG, action, e);
         }
@@ -619,7 +632,7 @@ final class PackageInstallerImpl {
         }
     }
 
-    private static void install(String pkg, List<File> apks) throws Exception {
+    static void install(String pkg, List<File> apks) throws Exception {
         File apps = appsDir();
         File single = new File(apps, pkg + ".apk");
         File dir = new File(apps, pkg);

@@ -76,6 +76,13 @@ static void *darwin_symbol(const char *name) {
     return p ? p : dlsym(RTLD_DEFAULT, name);
 }
 
+// libmediandk is part of the framework's media library, which is loaded with the first media class.
+static void *media_symbol(const char *name) {
+    static void *h;
+    if (!h) h = dlopen("@rpath/libmedia_jni.dylib", RTLD_NOW | RTLD_GLOBAL);
+    return h ? dlsym(h, name) : NULL;
+}
+
 static void *system_impl_uncached(const char *name) {
     char buf[256];
     if (strlen(name) + 8 >= sizeof buf) return NULL;
@@ -87,6 +94,7 @@ static void *system_impl_uncached(const char *name) {
     // libandroid / libjnigraphics / libnativewindow: implemented by the runtime itself
     // (runtime/android_runtime/ndk_android.cc, AOSP's asset_manager.cpp, ...), same C ABI.
     if (in_sorted(kPlatformSymbols, sizeof kPlatformSymbols / sizeof *kPlatformSymbols, name)) return dlsym(RTLD_DEFAULT, name);
+    if (in_sorted(kMediaSymbols, sizeof kMediaSymbols / sizeof *kMediaSymbols, name)) return media_symbol(name);
     // libGLES*: the platform's GL (egl.m), where the ABI allows a direct call.
     if (in_sorted(kGlSymbols, sizeof kGlSymbols / sizeof *kGlSymbols, name)) return ndk_gl_proc(name);
     return NULL;

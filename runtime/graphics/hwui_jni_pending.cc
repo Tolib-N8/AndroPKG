@@ -1,12 +1,8 @@
 // andropkg (M2d interim): framework graphics JNI tables that need the GPU renderer
-// (ThreadedRenderer, TextureLayer, HardwareBufferRenderer), pdfium (PdfRenderer/PdfEditor),
+// (ThreadedRenderer, TextureLayer) or pdfium (PdfEditor, which only the print spooler uses),
 // or aren't built yet. Registering nothing makes their natives fail lazily with
 // UnsatisfiedLinkError instead of blocking startup.
 #include <jni.h>
-
-int register_android_graphics_Movie(JNIEnv*) { return 0; }
-int register_android_graphics_drawable_AnimatedImageDrawable(JNIEnv*) { return 0; }
-int register_android_graphics_BitmapRegionDecoder(JNIEnv*) { return 0; }
 
 namespace android {
 // HardwareRenderer: process-wide configuration natives succeed without effect, so app startup
@@ -64,8 +60,6 @@ int register_android_view_ThreadedRenderer(JNIEnv* env) {
   return 0;
 }
 int register_android_graphics_TextureLayer(JNIEnv*) { return 0; }
-int register_android_graphics_pdf_PdfRenderer(JNIEnv*) { return 0; }
 int register_android_graphics_pdf_PdfEditor(JNIEnv*) { return 0; }
-int register_android_graphics_pdf_PdfDocument(JNIEnv*) { return 0; }
-int register_android_graphics_HardwareBufferRenderer(JNIEnv*) { return 0; }
+int register_android_graphics_HardwareBufferRenderer(JNIEnv*) { return 0; }  // (window_jni.cc has it)
 }  // namespace android

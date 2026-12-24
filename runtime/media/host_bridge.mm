@@ -7,8 +7,10 @@
 // Tests, without a host:
 //   ANDROPKG_TEST_CAPTURE=<file>             a copy of that file is what the camera took
 //   ANDROPKG_TEST_HOST="<kind>=<a>,<b>;..."  the answers to requests by kind (none: closed), each
-//                                            logged with its arguments; documents get their bookmarks.
+//                                            logged with its arguments; documents get their bookmarks;
+//                                            for "signin", the pages that the browser would go to.
 //                                            "<kind>@<ms>=..." answers after a while;
+//                                            "<kind>=<first>|<second>|...": one after another;
 //                                            "can-open=<scheme>,...": the schemes iOS has apps for
 #include <dlfcn.h>
 #import <Foundation/Foundation.h>
@@ -19,7 +21,10 @@
 #include <string>
 #include <vector>
 
+#include "attached_env.h"
+
 extern "C" void andropkg_media_picked(int request_id, const char* const* answer, int count);
+extern "C" char* andropkg_sign_in_goes_to(const char* url);
 
 namespace {
 
@@ -27,6 +32,7 @@ JavaVM* gVm;
 std::mutex gLock;
 jclass gBridge;          // dev.andropkg.system.HostBridge (global)
 jmethodID gMediaPicked;  // static void onMediaPicked(int, String[])
+jmethodID gSignInGoesTo;  // static String signInGoesTo(String)
 
 template <typename F>
 F Host(const char* name) {
@@ -93,7 +99,16 @@ NSArray<NSString*>* TestAnswer(NSString* kind, int* delay_ms = nullptr) {
     NSArray<NSString*>* key = [[entry substringToIndex:eq.location] componentsSeparatedByString:@"@"];
     if (![key[0] isEqualToString:kind]) continue;
     if (delay_ms && key.count > 1) *delay_ms = key[1].intValue;
-    return [[entry substringFromIndex:eq.location + 1] componentsSeparatedByString:@","];
+    NSArray<NSString*>* turns = [[entry substringFromIndex:eq.location + 1] componentsSeparatedByString:@"|"];
+    static NSMutableDictionary<NSString*, NSNumber*>* asked = [NSMutableDictionary dictionary];
+    NSUInteger turn = 0;
+    if (turns.count > 1) {
+      @synchronized(asked) {
+        turn = MIN(asked[kind].unsignedIntegerValue, turns.count - 1);
+        asked[kind] = @(turn + 1);
+      }
+    }
+    return turns[turn].length || turns.count == 1 ? [turns[turn] componentsSeparatedByString:@","] : @[];
   }
   return @[];
 }
@@ -123,7 +138,16 @@ jboolean hb_request(JNIEnv* env, jclass, jint request_id, jstring jkind, jobject
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC),
                      dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                        std::vector<const char*> c;
-                       for (const std::string& a : answer) c.push_back(a.c_str());
+                       for (const std::string& a : answer) {
+                         if ([kind isEqualToString:@"signin"]) {
+                           char* to = andropkg_sign_in_goes_to(a.c_str());
+                           NSLog(@"andropkg: the browser at %s: %s", a.c_str(), to ?: "goes on");
+                           bool back = to != nullptr && strcmp(to, "app") == 0;
+                           free(to);
+                           if (!back) continue;
+                         }
+                         c.push_back(a.c_str());
+                       }
                        andropkg_media_picked(request_id, c.data(), static_cast<int>(c.size()));
                      });
       return JNI_TRUE;
@@ -167,6 +191,25 @@ jstring hb_open_bookmark(JNIEnv* env, jclass, jstring jbookmark) {
   }
 }
 
+// nativeSystemBars(status, navigation, darkIcons): what the app in front shows of the system bars.
+void hb_system_bars(JNIEnv*, jclass, jboolean status, jboolean navigation, jboolean dark_icons) {
+  auto set = Host<void (*)(bool, bool, bool)>("andropkg_host_system_bars");
+  if (set != nullptr) set(status == JNI_TRUE, navigation == JNI_TRUE, dark_icons == JNI_TRUE);
+}
+
+// nativeShortcuts(items, app): the quick actions of the icon on the home screen.
+void hb_shortcuts(JNIEnv* env, jclass, jstring items, jstring app) {
+  @autoreleasepool {
+    if (auto set = Host<void (*)(const char*, const char*)>("andropkg_host_shortcuts")) set(Str(env, items).UTF8String, Str(env, app).UTF8String);
+  }
+}
+
+// nativeKeepRunning: something is to be finished if the app goes to the background now.
+void hb_keep_running(JNIEnv*, jclass, jboolean on) {
+  if (getenv("ANDROPKG_LOG_MEDIA")) NSLog(@"andropkg: keep running: %d", on);
+  if (auto keep = Host<void (*)(bool)>("andropkg_host_keep_running")) keep(on == JNI_TRUE);
+}
+
 }  // namespace
 
 void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
@@ -178,6 +221,9 @@ void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
       M("nativeCaptureMedia", "(IZ)Z", hb_capture_media),
       M("nativeRequest", "(ILjava/lang/String;[Ljava/lang/String;)Z", hb_request),
       M("nativeCanOpen", "(Ljava/lang/String;)Z", hb_can_open),
+      M("nativeSystemBars", "(ZZZ)V", hb_system_bars),
+      M("nativeShortcuts", "(Ljava/lang/String;Ljava/lang/String;)V", hb_shortcuts),
+      M("nativeKeepRunning", "(Z)V", hb_keep_running),
       M("nativeOpenBookmark", "(Ljava/lang/String;)Ljava/lang/String;", hb_open_bookmark),
   };
 #undef M
@@ -189,13 +235,37 @@ void andropkg_bind_host_bridge(JNIEnv* env, jclass c) {
   std::lock_guard<std::mutex> g(gLock);
   gBridge = static_cast<jclass>(env->NewGlobalRef(c));
   gMediaPicked = env->GetStaticMethodID(c, "onMediaPicked", "(I[Ljava/lang/String;)V");
+  gSignInGoesTo = env->GetStaticMethodID(c, "signInGoesTo", "(Ljava/lang/String;)Ljava/lang/String;");
+}
+
+// The host's browser, not on the main thread: what to do with a link that a page goes to. NULL:
+// go there; "app": it is the app's, the sign-in is done; "none"; or another page. To be freed.
+extern "C" __attribute__((visibility("default"))) char* andropkg_sign_in_goes_to(const char* url) {
+  jclass bridge;
+  jmethodID method;
+  {
+    std::lock_guard<std::mutex> g(gLock);
+    bridge = gBridge;
+    method = gSignInGoesTo;
+  }
+  if (bridge == nullptr) return nullptr;
+  AttachedEnv env(gVm);
+  if (!env) return nullptr;
+  @autoreleasepool {
+    jstring link = JavaString(env.get(), @(url) ?: @"");
+    auto to = static_cast<jstring>(env->CallStaticObjectMethod(bridge, method, link));
+    env->DeleteLocalRef(link);
+    if (to == nullptr) return nullptr;
+    char* r = strdup(Str(env.get(), to).UTF8String ?: "");
+    env->DeleteLocalRef(to);
+    return r;
+  }
 }
 
 // The host: a request is answered (NULL/0: cancelled). For the photo picker and the camera, the
 // files; for others, what SystemIntents expects.
 extern "C" __attribute__((visibility("default"))) void andropkg_media_picked(int request_id, const char* const* answer,
                                                                              int count) {
-  JNIEnv* env = nullptr;
   jclass bridge;
   jmethodID method;
   {
@@ -203,16 +273,17 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_picked(int
     bridge = gBridge;
     method = gMediaPicked;
   }
-  if (gVm == nullptr || bridge == nullptr || gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+  if (bridge == nullptr) return;
+  AttachedEnv env(gVm);
+  if (!env) return;
   jclass string = env->FindClass("java/lang/String");
   jobjectArray arr = env->NewObjectArray(count < 0 ? 0 : count, string, nullptr);
   env->DeleteLocalRef(string);
   for (int i = 0; i < count; i++) {
-    jstring s = JavaString(env, @(answer[i] ?: "") ?: @"");
+    jstring s = JavaString(env.get(), @(answer[i] ?: "") ?: @"");
     env->SetObjectArrayElement(arr, i, s);
     env->DeleteLocalRef(s);
   }
   env->CallStaticVoidMethod(bridge, method, request_id, arr);
-  if (env->ExceptionCheck()) env->ExceptionClear();
   env->DeleteLocalRef(arr);
 }

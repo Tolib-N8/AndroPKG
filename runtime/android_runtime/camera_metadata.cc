@@ -21,6 +21,12 @@
 #include <vector>
 
 #include "../graphics/surface_consumer.h"
+#include "camera_metadata.h"
+
+using andropkg_camera::EntriesOf;
+using andropkg_camera::kTypeSize;
+using andropkg_camera::Metadata;
+using andropkg_camera::TypeOf;
 
 namespace {
 
@@ -32,7 +38,6 @@ struct TagInfo {
 const TagInfo kTags[] = {
 #include "camera_tags.inc"
 };
-constexpr int kTypeSize[] = {1, 4, 4, 8, 8, 8};  // byte, int32, float, int64, double, rational
 
 // "android.control.aeMode" -> "CONTROL_AE_MODE", "...availableJpegRStreams" -> "..._JPEG_R_STREAMS".
 std::string Spelling(const std::string& key) {
@@ -64,7 +69,9 @@ const TagInfo* FindByName(const std::string& key) {
   return it == byName->end() ? nullptr : it->second;
 }
 
-int TypeOf(uint32_t tag) {
+}  // namespace
+
+int andropkg_camera::TypeOf(uint32_t tag) {
   static const auto* types = [] {
     auto* m = new std::unordered_map<uint32_t, int>;
     for (const TagInfo& t : kTags) (*m)[t.tag] = t.type;
@@ -74,19 +81,22 @@ int TypeOf(uint32_t tag) {
   return it == types->end() ? -1 : it->second;
 }
 
-struct Metadata {
-  std::mutex lock;
-  std::map<uint32_t, std::vector<uint8_t>> entries;
-};
+bool andropkg_camera::TagOf(const std::string& key, uint32_t* tag) {
+  const TagInfo* t = FindByName(key);
+  if (t) *tag = t->tag;
+  return t != nullptr;
+}
+
+andropkg_camera::Entries andropkg_camera::EntriesOf(Metadata* m) {
+  std::lock_guard<std::mutex> g(m->lock);
+  return m->entries;
+}
+
+namespace {
 
 Metadata* M(JNIEnv* env, jlong ptr) {
   if (ptr == 0) jniThrowException(env, "java/lang/IllegalStateException", "Metadata object was already closed");
   return reinterpret_cast<Metadata*>(ptr);
-}
-
-std::map<uint32_t, std::vector<uint8_t>> EntriesOf(Metadata* m) {
-  std::lock_guard<std::mutex> g(m->lock);
-  return m->entries;
 }
 
 jlong m_allocate(JNIEnv*, jclass) { return reinterpret_cast<jlong>(new Metadata); }

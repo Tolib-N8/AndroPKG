@@ -14,10 +14,10 @@ import java.util.Map;
  * public SDK only, so hidden classes/methods are reached by name. Methods are matched by name
  * and arity, which keeps this code tolerant of small signature changes between releases.
  */
-final class Hidden {
+public final class Hidden {
     private Hidden() {}
 
-    static Class<?> cls(String name) {
+    public static Class<?> cls(String name) {
         try {
             return Class.forName(name);
         } catch (ClassNotFoundException e) {
@@ -44,11 +44,11 @@ final class Hidden {
         throw new IllegalStateException("andropkg: no method " + c.getName() + "." + name + "/" + arity);
     }
 
-    static Object call(Object target, String name, Object... args) {
+    public static Object call(Object target, String name, Object... args) {
         return invoke(method(target.getClass(), name, args.length), target, args);
     }
 
-    static Object callStatic(Class<?> c, String name, Object... args) {
+    public static Object callStatic(Class<?> c, String name, Object... args) {
         return invoke(method(c, name, args.length), null, args);
     }
 
@@ -65,9 +65,27 @@ final class Hidden {
         }
     }
 
-    static Object newInstance(Class<?> c, Object... args) {
-        for (Constructor<?> k : c.getDeclaredConstructors()) {
-            if (k.getParameterCount() == args.length) {
+    /** Whether a constructor with these parameters takes `args`. */
+    private static boolean takes(Class<?>[] parameters, Object[] args) {
+        if (parameters.length != args.length) return false;
+        for (int i = 0; i < args.length; i++) {
+            Class<?> p = parameters[i];
+            if (args[i] == null) {
+                if (p.isPrimitive()) return false;
+            } else if (p.isPrimitive() ? !defaultValue(p).getClass().isInstance(args[i]) : !p.isInstance(args[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** By the constructor that takes `args`; where none does exactly (an int for a long), by their number. */
+    public static Object newInstance(Class<?> c, Object... args) {
+        Constructor<?>[] all = c.getDeclaredConstructors();
+        boolean exact = false;
+        for (Constructor<?> k : all) exact |= takes(k.getParameterTypes(), args);
+        for (Constructor<?> k : all) {
+            if (exact ? takes(k.getParameterTypes(), args) : k.getParameterCount() == args.length) {
                 try {
                     k.setAccessible(true);
                     return k.newInstance(args);
@@ -79,7 +97,7 @@ final class Hidden {
         throw new IllegalStateException("andropkg: no constructor " + c.getName() + "/" + args.length);
     }
 
-    static Object getField(Object target, String name) {
+    public static Object getField(Object target, String name) {
         try {
             Field f = field(target instanceof Class ? (Class<?>) target : target.getClass(), name);
             return f.get(target instanceof Class ? null : target);
@@ -88,7 +106,7 @@ final class Hidden {
         }
     }
 
-    static void setField(Object target, String name, Object value) {
+    public static void setField(Object target, String name, Object value) {
         try {
             field(target.getClass(), name).set(target, value);
         } catch (IllegalAccessException e) {
@@ -96,7 +114,7 @@ final class Hidden {
         }
     }
 
-    static void setStaticField(Class<?> c, String name, Object value) {
+    public static void setStaticField(Class<?> c, String name, Object value) {
         try {
             field(c, name).set(null, value);
         } catch (IllegalAccessException e) {

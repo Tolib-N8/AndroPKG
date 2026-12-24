@@ -32,6 +32,7 @@ public final class AndroPkgSystem {
     static final String TAG = "andropkg";
 
     static String apkPath;
+    static PendingIntents senders;
     static String dataDir;
     static String hostDataDir;  // the app's data directory on the host (dataDir is its Android path)
     static volatile Throwable lastFatal;
@@ -43,6 +44,10 @@ public final class AndroPkgSystem {
     static IInterface activityClientController;
     static final ActivityStack stack = new ActivityStack();
     static final MediaSessionImpl mediaSessions = new MediaSessionImpl();
+    static final ClipboardImpl clipboard = new ClipboardImpl();
+    private static Broadcasts broadcasts;
+
+    static Broadcasts broadcasts() { return broadcasts; }
 
     /**
      * The APK's signing certificates (v3/v2 signature block, else v1 JAR signature), as the
@@ -82,6 +87,7 @@ public final class AndroPkgSystem {
         dataDir = args[1];
         launchActivity = args.length > 2 ? args[2] : null;
         startWatchdog(Thread.currentThread());
+        HostSettings.init();
         // As RuntimeInit.commonInit: uncaught exceptions are logged before the app's own
         // handler (crash reporters often exit without saying why).
         Hidden.callStatic(Thread.class, "setUncaughtExceptionPreHandler",
@@ -112,9 +118,16 @@ public final class AndroPkgSystem {
         Class<?> factory = Hidden.cls("android.content.type.DefaultMimeMapFactory");
         Hidden.callStatic(Hidden.cls("libcore.content.type.MimeMap"), "setDefaultSupplier",
                 (java.util.function.Supplier<Object>) () -> Hidden.callStatic(factory, "create"));
-        // Software rendering: windows draw through Surface.lockCanvas() into CPU buffers until
-        // hwui's GPU pipeline (RenderThread over Metal) is ported.
-        Hidden.setStaticField(Hidden.cls("android.view.ThreadedRenderer"), "sRendererEnabled", false);
+        // Likewise: java.util.logging goes to logcat, HttpURLConnection says who it is.
+        java.util.logging.LogManager.getLogManager().reset();
+        Hidden.newInstance(Hidden.cls("com.android.internal.logging.AndroidConfig"));
+        System.setProperty("http.agent", (String) Hidden.callStatic(
+                Hidden.cls("com.android.internal.os.RuntimeInit"), "getDefaultUserAgent"));
+        // Views record what they draw into display lists (ThreadedRenderer), or, to compare, draw
+        // it anew into each frame (Surface.lockCanvas), as for an app that asks for no acceleration.
+        if (System.getenv("ANDROPKG_SOFTWARE_VIEWS") != null) {
+            Hidden.setStaticField(Hidden.cls("android.view.ThreadedRenderer"), "sRendererEnabled", false);
+        }
         parsePackage();
         // The app's APKs, for /proc/self/maps (ndk-libs linker.c): on Android they are mapped
         // (ART maps the dex files from them), and integrity checks find their APK there.
@@ -127,6 +140,8 @@ public final class AndroPkgSystem {
         }
         String iconOut = System.getenv("ANDROPKG_RENDER_ICON");
         if (iconOut != null) {
+            // (scripts/convert-ipa.sh: the links that the iOS app opens)
+            for (String scheme : SystemIntents.ownSchemes()) Log.i(TAG, "link scheme " + scheme);
             if (!renderIcon(iconOut, 1024)) System.exit(1);
             System.exit(0);
         }
@@ -272,6 +287,7 @@ public final class AndroPkgSystem {
         try {
             android.system.Os.setenv("ANDROPKG_APP_DATA_HOST", hostData, true);
             android.system.Os.setenv("ANDROPKG_APP_DATA_PKG", appInfo.packageName, true);
+            android.system.Os.setenv("ANDROPKG_TARGET_SDK", String.valueOf(appInfo.targetSdkVersion), true);
         } catch (android.system.ErrnoException e) {
             throw new RuntimeException(e);
         }
@@ -372,19 +388,42 @@ public final class AndroPkgSystem {
         DisplayManagerImpl display = new DisplayManagerImpl();
         services.put("display", LocalService.create("android.hardware.display.IDisplayManager", display));
         services.put("window", LocalService.create("android.view.IWindowManager", new WindowManagerImpl(display)));
-        services.put("input", LocalService.create("android.hardware.input.IInputManager", new InputManagerImpl()));
+        services.put("input", LocalService.create("android.hardware.input.IInputManager", InputManagerImpl.INSTANCE));
         services.put("user", LocalService.create("android.os.IUserManager", new UserManagerImpl()));
+        services.put("uimode", LocalService.create("android.app.IUiModeManager", new HostSettings.UiMode()));
+        services.put("content", LocalService.create("android.content.IContentService", ContentServiceImpl.INSTANCE));
         services.put("locale", LocalService.create("android.app.ILocaleManager", new LocaleManagerImpl()));
         services.put("jobscheduler", LocalService.create("android.app.job.IJobScheduler", new JobSchedulerImpl()));
         services.put("notification", LocalService.create("android.app.INotificationManager", new NotificationManagerImpl()));
         services.put("mount", LocalService.create("android.os.storage.IStorageManager", new StorageManagerImpl()));
-        services.put("connectivity", LocalService.create("android.net.IConnectivityManager", new ConnectivityManagerImpl()));
+        services.put("connectivity", LocalService.create("android.net.IConnectivityManager", ConnectivityManagerImpl.INSTANCE));
+        services.put("wifi", LocalService.create("android.net.wifi.IWifiManager", new ConnectivityManagerImpl.Wifi()));
+        services.put("bluetooth_manager", LocalService.create("android.bluetooth.IBluetoothManager", new BluetoothImpl.Manager()));
+        services.put("servicediscovery", LocalService.create("android.net.nsd.INsdManager", new NsdManagerImpl()));
         services.put("audio", LocalService.create("android.media.IAudioService", new AudioServiceImpl()));
+        services.put("speech_recognition", LocalService.create("android.speech.IRecognitionServiceManager", new Speech.Recognizers()));
+        services.put("shortcut", LocalService.create("android.content.pm.IShortcutService", Shortcuts.INSTANCE));
+        services.put("print", LocalService.create("android.print.IPrintManager", PrintManagerImpl.INSTANCE));
+        services.put("texttospeech", LocalService.create("android.speech.tts.ITextToSpeechManager", new Speech.Voices()));
         services.put("uri_grants", LocalService.create("android.app.IUriGrantsManager", new DocumentsImpl.UriGrants()));
         services.put("media.camera", LocalService.create("android.hardware.ICameraService", CameraServiceImpl.INSTANCE));
         services.put("media_session", LocalService.create("android.media.session.ISessionManager", mediaSessions));
         services.put("media_router", LocalService.create("android.media.IMediaRouterService", new MediaRouterImpl()));
+        services.put("graphicsstats", LocalService.create("android.view.IGraphicsStats", new GraphicsStatsImpl()));
         services.put("media_metrics", LocalService.create("android.media.metrics.IMediaMetricsManager", new MediaMetricsImpl()));
+        services.put("clipboard", LocalService.create("android.content.IClipboard", clipboard));
+        services.put("alarm", LocalService.create("android.app.IAlarmManager", AlarmManagerImpl.INSTANCE));
+        services.put("power", LocalService.create("android.os.IPowerManager", PowerImpl.INSTANCE));
+        services.put("vibrator_manager", LocalService.create("android.os.IVibratorManagerService", VibratorImpl.INSTANCE));
+        services.put("batteryproperties", LocalService.create("android.os.IBatteryPropertiesRegistrar", new PowerImpl.Properties()));
+        services.put("batterystats", LocalService.create("com.android.internal.app.IBatteryStats", new PowerImpl.Stats()));
+        services.put("deviceidle", LocalService.create("android.os.IDeviceIdleController", new PowerImpl.Idle()));
+        services.put("thermalservice", LocalService.create("android.os.IThermalService", new PowerImpl.Thermal()));
+        services.put("location", LocalService.create("android.location.ILocationManager", LocationManagerImpl.INSTANCE));
+        services.put("auth", LocalService.create("android.hardware.biometrics.IAuthService", BiometricImpl.INSTANCE));
+        services.put("fingerprint", LocalService.create("android.hardware.fingerprint.IFingerprintService",
+                new BiometricImpl.Fingerprint()));
+        services.put("trust", LocalService.create("android.app.trust.ITrustManager", new BiometricImpl.Trust()));
         services.put("account", LocalService.create("android.accounts.IAccountManager", new AccountManagerImpl()));
         services.put("input_method", LocalService.create("com.android.internal.view.IInputMethodManager",
                 new InputMethodManagerImpl()));
@@ -426,7 +465,7 @@ public final class AndroPkgSystem {
         private final MediaStoreProvider mediaStore = new MediaStoreProvider();
         private Object mediaStoreHolder;
 
-        public int checkPermission(String name, int pid, int uid) { return CameraHal.checkPermission(name); }
+        public int checkPermission(String name, int pid, int uid) { return HostPermissions.check(name); }
 
         // getContentProvider(IApplicationThread, String callingPackage, String name, int userId,
         //                    boolean stable): only platform providers live outside the app.
@@ -441,13 +480,17 @@ public final class AndroPkgSystem {
                 return mediaStoreHolder;
             }
             if (DocumentsImpl.AUTHORITY.equals(name)) return DocumentsImpl.holder();
+            if (DownloadsProvider.AUTHORITY.equals(name)) return DownloadsProvider.holder();
+            if (ContactsProvider.AUTHORITY.equals(name)) return ContactsProvider.holder();
+            if (CalendarProvider.AUTHORITY.equals(name)) return CalendarProvider.holder();
             Log.w(TAG, "content provider \"" + name + "\" not provided");
             return null;
         }
 
         public void attachApplication(Object thread, long startSeq) {
             appThread = thread;
-            Configuration config = WindowManagerImpl.displayConfiguration(Resources.getSystem().getConfiguration());
+            HostSettings.load();
+            Configuration config = WindowManagerImpl.displayConfiguration();
             Object compat = Hidden.getField(Hidden.cls("android.content.res.CompatibilityInfo"),
                     "DEFAULT_COMPATIBILITY_INFO");
             Hidden.call(thread, "bindApplication",
@@ -456,18 +499,34 @@ public final class AndroPkgSystem {
                     Hidden.callStatic(Hidden.cls("android.content.pm.ProviderInfoList"), "fromList",
                             infos("providers")) /* providers */, null /* testName */, null /* profiler */, null, null, null,
                     0 /* debugMode */, false, false, false, false /* persistent */,
-                    config, compat, null /* services */, new Bundle() /* coreSettings */,
+                    config, compat, null /* services */, HostSettings.core(),
                     "unknown" /* buildSerial */, null, null, new long[0], null,
                     0L, 0L);
             // WebView without a WebView package: local content as styled text (WKWebView bridge
             // later). Installed once the application is bound: apps call
             // WebView.setDataDirectorySuffix() in attachBaseContext, before WebView may initialize.
             new android.os.Handler(android.os.Looper.getMainLooper())
-                    .post(dev.andropkg.system.webview.TextWebView::install);
-            ActivityInfo info = activityInfo(launchActivity);
-            Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                    .setComponent(new ComponentName(appInfo.packageName, info.name))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    .post(dev.andropkg.system.webview.WebViews::install);
+            PowerImpl.INSTANCE.startBattery(broadcasts);
+            ConnectivityManagerImpl.INSTANCE.start();
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(AlarmManagerImpl.INSTANCE::start);
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(DownloadsProvider::resume);
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(Shortcuts::start);
+            if (HostApp.isShortcut()) {  // (the application is to be there first: its resources name them)
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(this::startFirst);
+            } else {
+                startFirst();
+            }
+        }
+
+        private void startFirst() {
+            Intent intent = HostApp.takeLink();  // (opened by a link of another iOS app)
+            if (intent == null) {
+                intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                        .setComponent(new ComponentName(appInfo.packageName, launchActivity))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            ActivityInfo info = activityInfo(intent.getComponent().getClassName());
             stack.start(info, intent, null, null, -1);
         }
 
@@ -509,6 +568,11 @@ public final class AndroPkgSystem {
         // ---- broadcasts and pending intents ----
         private final Broadcasts broadcasts = new Broadcasts();
         private final PendingIntents pendingIntents = new PendingIntents(broadcasts, serviceManager);
+        {
+            AndroPkgSystem.broadcasts = broadcasts;
+            senders = pendingIntents;
+            AlarmManagerImpl.INSTANCE.init(pendingIntents);
+        }
 
         public Intent registerReceiverWithFeature(Object caller, String callerPackage, String featureId,
                 String receiverId, Object receiver, android.content.IntentFilter filter, String permission, int userId,
@@ -540,6 +604,10 @@ public final class AndroPkgSystem {
 
         public void cancelIntentSender(Object sender) { pendingIntents.cancel(sender); }
         public Intent getIntentForIntentSender(Object sender) { return pendingIntents.intentOf(sender); }
+        public boolean isIntentSenderTargetedToPackage(Object sender) {
+            Intent i = pendingIntents.intentOf(sender);
+            return i != null && (i.getPackage() != null || i.getComponent() != null);
+        }
         public Object getInfoForIntentSender(Object sender) { return pendingIntents.infoOf(sender); }
         public boolean registerIntentSenderCancelListenerEx(Object sender, Object receiver) { return true; }
 
@@ -577,6 +645,7 @@ public final class AndroPkgSystem {
             return stack.requestPermissions(intent, resultTo, resultWho, requestCode) ? 0 : -92;
         }
         // Links, sharing, documents -> Safari, the share sheet, Files.
+        if (Speech.start(intent, resultTo, resultWho, requestCode, stack)) return 0;
         if (SystemIntents.start(intent, type, resultTo, resultWho, requestCode)) return 0;
         // Another installed app (an app store's "Open", getLaunchIntentForPackage): the
         // host switches to it.
@@ -594,6 +663,11 @@ public final class AndroPkgSystem {
             stack.startOutside(SystemIntents.appSettings(), resultTo, resultWho, requestCode);
             return 0;
         }
+        if (android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE.equals(action)) {
+            stack.startFlow(resultTo, resultWho, requestCode,
+                    answer -> BluetoothImpl.requestEnable(on -> answer.done(on ? -1 : 0, null)));
+            return 0;
+        }
         // Another system settings screen (android.settings.*): Android always has the Settings
         // app, so apps open them without checking; there is none here. Started, as far as
         // the app can tell (an ActivityNotFoundException would end most of them).
@@ -608,11 +682,11 @@ public final class AndroPkgSystem {
 
     /** IActivityTaskManager. */
     static final class ActivityTaskManagerImpl {
-        /** ActivityManager.getDeviceConfigurationInfo (IActivityTaskManager on 14): a touch screen, no keyboard, GLES 3.0 (EAGL). */
+        /** ActivityManager.getDeviceConfigurationInfo (IActivityTaskManager on 14): a touch screen, GLES 3.0 (EAGL). */
         public android.content.pm.ConfigurationInfo getDeviceConfigurationInfo() {
             android.content.pm.ConfigurationInfo c = new android.content.pm.ConfigurationInfo();
             c.reqTouchScreen = android.content.res.Configuration.TOUCHSCREEN_FINGER;
-            c.reqKeyboardType = android.content.res.Configuration.KEYBOARD_NOKEYS;
+            c.reqKeyboardType = WindowManagerImpl.displayConfiguration().keyboard;
             c.reqNavigation = android.content.res.Configuration.NAVIGATION_NONAV;
             c.reqGlEsVersion = 0x00030000;
             return c;
@@ -627,6 +701,12 @@ public final class AndroPkgSystem {
                 String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flags,
                 Object profilerInfo, Bundle options) {
             return AndroPkgSystem.startActivity(intent, resolvedType, resultTo, resultWho, requestCode);
+        }
+
+        public int startActivityIntentSender(Object caller, Object target, IBinder whitelistToken, Intent fillIn,
+                String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flagsMask, int flagsValues,
+                Bundle options) {
+            return senders.start(target, fillIn, resultTo, resultWho, requestCode, flagsMask, flagsValues);
         }
 
         // startActivities(IApplicationThread caller, String callingPackage, String callingFeatureId,
@@ -668,6 +748,10 @@ public final class AndroPkgSystem {
             }
         }
 
+        public void setRequestedOrientation(IBinder token, int orientation) { stack.setOrientation(token, orientation); }
+        public int getRequestedOrientation(IBinder token) { return stack.getOrientation(token); }
+        public void reportSizeConfigurations(IBinder token, Object buckets) { stack.setSizeBuckets(token, buckets); }
+
         public void activityDestroyed(IBinder token) {
             stack.destroyed(token);
             if (stack.isEmpty()) {
@@ -693,9 +777,10 @@ public final class AndroPkgSystem {
 
         public PackageInfo getPackageInfo(String pkg, long flags, int userId) {
             if (appInfo.packageName.equals(pkg)) return packageInfo;
-            if (dev.andropkg.system.webview.TextWebView.PACKAGE.equals(pkg)) {
-                return dev.andropkg.system.webview.TextWebView.packageInfo();  // the WebView "package"
+            if (dev.andropkg.system.webview.WebViews.PACKAGE.equals(pkg)) {
+                return dev.andropkg.system.webview.WebViews.packageInfo();  // the WebView "package"
             }
+            if (Speech.PACKAGE.equals(pkg)) return Speech.packageInfo();
             PackageInfo system = SystemIntents.packageInfo(pkg);  // (AppAuth looks at the browser's)
             if (system != null) return system;
             PackageInfo other = PackageInstallerImpl.packageInfo(pkg, flags);  // an app the launcher has
@@ -708,6 +793,7 @@ public final class AndroPkgSystem {
 
         public ApplicationInfo getApplicationInfo(String pkg, long flags, int userId) {
             if (appInfo.packageName.equals(pkg)) return appInfo;
+            if (Speech.PACKAGE.equals(pkg)) return Speech.applicationInfo();
             PackageInfo pi = SystemIntents.packageInfo(pkg);
             if (pi == null) pi = PackageInstallerImpl.packageInfo(pkg, flags);
             return pi != null ? pi.applicationInfo : null;
@@ -750,6 +836,61 @@ public final class AndroPkgSystem {
 
         public ActivityInfo getReceiverInfo(ComponentName c, long flags, int userId) {
             return find(AndroPkgSystem.<ActivityInfo>infos("receivers"), c);
+        }
+
+        public Object queryIntentServices(Intent intent, String type, long flags, int userId) {
+            List<android.content.pm.ResolveInfo> list = query("services", intent, type);
+            android.content.pm.ResolveInfo speech = Speech.resolve(intent);
+            if (speech != null) list.add(speech);
+            return Hidden.newInstance(Hidden.cls("android.content.pm.ParceledListSlice"), list);
+        }
+
+        public android.content.pm.ResolveInfo resolveService(Intent intent, String type, long flags, int userId) {
+            List<android.content.pm.ResolveInfo> list = query("services", intent, type);
+            return list.isEmpty() ? Speech.resolve(intent) : list.get(0);
+        }
+
+        public Object queryIntentReceivers(Intent intent, String type, long flags, int userId) {
+            return Hidden.newInstance(Hidden.cls("android.content.pm.ParceledListSlice"), query("receivers", intent, type));
+        }
+
+        /** The app's own services or receivers for the intent, the highest priority first. */
+        @SuppressWarnings("unchecked")
+        private static List<android.content.pm.ResolveInfo> query(String kind, Intent intent, String type) {
+            List<android.content.pm.ResolveInfo> list = new java.util.ArrayList<>();
+            Intent i = intent.getSelector() != null ? intent.getSelector() : intent;
+            ComponentName c = i.getComponent();
+            if (!appInfo.packageName.equals(c != null ? c.getPackageName() : i.getPackage() != null ? i.getPackage() : appInfo.packageName)) {
+                return list;
+            }
+            for (Object component : components(kind)) {
+                android.content.pm.ComponentInfo info = (android.content.pm.ComponentInfo) Hidden.getField(component, "info");
+                android.content.IntentFilter filter = null;
+                int match = 0;
+                if (c != null) {
+                    if (!info.name.equals(c.getClassName())) continue;
+                } else {
+                    for (Object f : (List<Object>) Hidden.getField(component, "intents")) {
+                        match = ((android.content.IntentFilter) f).match(i.getAction(), type != null ? type : i.getType(),
+                                i.getScheme(), i.getData(), i.getCategories(), TAG);
+                        if (match < 0) continue;
+                        filter = (android.content.IntentFilter) f;
+                        break;
+                    }
+                    if (filter == null) continue;
+                }
+                info.applicationInfo = appInfo;
+                android.content.pm.ResolveInfo r = new android.content.pm.ResolveInfo();
+                if (info instanceof android.content.pm.ServiceInfo) r.serviceInfo = (android.content.pm.ServiceInfo) info;
+                else r.activityInfo = (ActivityInfo) info;
+                r.filter = filter;
+                r.match = match;
+                r.priority = filter != null ? filter.getPriority() : 0;
+                r.isDefault = filter == null || filter.hasCategory(Intent.CATEGORY_DEFAULT);
+                list.add(r);
+            }
+            list.sort((a, b) -> b.priority - a.priority);
+            return list;
         }
 
         public android.content.pm.ProviderInfo resolveContentProvider(String authority, long flags, int userId) {
@@ -840,10 +981,11 @@ public final class AndroPkgSystem {
             return null;
         }
 
-        public int checkPermission(String name, String pkg, int userId) { return CameraHal.checkPermission(name); }
-        public int checkUidPermission(String name, int uid) { return CameraHal.checkPermission(name); }
+        public int checkPermission(String name, String pkg, int userId) { return HostPermissions.check(name); }
+        public int checkUidPermission(String name, int uid) { return HostPermissions.check(name); }
 
-        public boolean hasSystemFeature(String name, int version) { return CameraServiceImpl.hasFeature(name); }
+        public boolean hasSystemFeature(String name, int version) { return SystemFeatures.has(name); }
+        public Object getSystemAvailableFeatures() { return SystemFeatures.list(); }
 
         public boolean isSafeMode() { return false; }
     }

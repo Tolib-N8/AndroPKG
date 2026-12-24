@@ -50,14 +50,21 @@ final class Broadcasts {
         return ((android.os.IInterface) receiver).asBinder();
     }
 
-    /** registerReceiver: returns the matching sticky broadcast, if any. */
+    /** What a sticky broadcast says before it is first sent. */
+    synchronized void putSticky(Intent intent) { sticky.put(intent.getAction(), intent); }
+
+    /** registerReceiver: returns the matching sticky broadcast, if any; the receiver gets them all. */
     synchronized Intent register(Object receiver, IntentFilter filter) {
-        Intent stickyMatch = null;
+        Intent first = null;
         for (Intent i : sticky.values()) {
-            if (matches(filter, i)) stickyMatch = i;
+            if (!matches(filter, i)) continue;
+            if (first == null) first = i;
+            if (receiver != null) {
+                main().post(() -> Hidden.call(receiver, "performReceive", new Intent(i), 0, null, null, false, true /* sticky */, 0));
+            }
         }
         if (receiver != null) registrations.add(new Registration(receiver, filter));
-        return stickyMatch;
+        return first;
     }
 
     synchronized void unregister(Object receiver) {
@@ -82,7 +89,7 @@ final class Broadcasts {
         Log.i(TAG, "broadcast " + in.getAction() + " -> " + (dynamic.size() + manifest.size()) + " receiver(s)");
         main().post(() -> {
             for (Object r : dynamic) {
-                Hidden.call(r, "performReceive", new Intent(in), 0, null, null, false, isSticky, 0);
+                Hidden.call(r, "performReceive", new Intent(in), 0, null, null, false, false, 0);
             }
             Object compat = Hidden.getField(Hidden.cls("android.content.res.CompatibilityInfo"),
                     "DEFAULT_COMPATIBILITY_INFO");

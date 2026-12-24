@@ -7,6 +7,7 @@
 // pause/resume, and maxStreams with priority-based stealing, as the real SoundPool does.
 #import <AudioToolbox/AudioToolbox.h>
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #import <AVFoundation/AVFoundation.h>
@@ -51,14 +52,9 @@ class ScopedEnv {
 };
 
 void ActivateAudioSession() {
-#if TARGET_OS_IPHONE
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    AVAudioSession* s = [AVAudioSession sharedInstance];
-    [s setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [s setActive:YES error:nil];
-  });
-#endif
+  // (audio_input.mm, in libandroid_runtime)
+  static auto* play = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_audio_session_play"));
+  if (play) play();
 }
 
 struct Sample {

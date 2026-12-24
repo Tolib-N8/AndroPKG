@@ -81,10 +81,16 @@ int ndk_signal_to_darwin(int linux_signal);
 
 // ---- eventfd / epoll (libc_net.c): hooks for read/write/close/fcntl -----------------------
 bool ndk_eventfd_read(int fd, void *buf, size_t n, ssize_t *ret);
+ssize_t ndk_packets_end(int fd, ssize_t r);  // (libc_net.c)
 bool ndk_eventfd_write(int fd, const void *buf, size_t n, ssize_t *ret);
 bool ndk_eventfd_nonblock(int fd, int set, int *flags);
 void ndk_eventfd_close(int fd);
 void ndk_epoll_close(int fd);
+void ndk_timerfd_close(int fd);  // (libc_more.c)
+bool ndk_app_logger(int buffer, int prio, const char *tag, const char *msg);
+
+/// bionic's text is UTF-8 in every locale, "C" as well: %ls, %lc and %s of a wide format need it.
+struct _xlocale *ndk_utf8_locale(void);  // (va.c)
 
 // ---- AAPCS64 varargs (va.c) ----------------------------------------------------------------
 /// The arguments of an AAPCS64 variadic call: register save areas + stack.

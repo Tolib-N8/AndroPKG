@@ -598,6 +598,44 @@ index 2a6dc7b..e361929 100644
  
  status_t CursorWindow::clear() {
      if (mReadOnly) {
+diff --git a/libs/hwui/RenderNode.cpp b/libs/hwui/RenderNode.cpp
+index 1c39db3..b347d21 100644
+--- a/libs/hwui/RenderNode.cpp
++++ b/libs/hwui/RenderNode.cpp
+@@ -24,6 +24,10 @@
+ #include "private/hwui/WebViewFunctor.h"
+ #ifdef __ANDROID__
+ #include "renderthread/CanvasContext.h"
++#elif defined(ANDROPKG)
++#include "andropkg_canvas_context.h"
++#include "gpu_metal.h"
++#include "pipeline/skia/SkiaDisplayList.h"
+ #else
+ #include "DamageAccumulator.h"
+ #include "pipeline/skia/SkiaDisplayList.h"
+@@ -69,6 +73,13 @@ RenderNode::RenderNode()
+         , mParentCount(0) {}
+ 
+ RenderNode::~RenderNode() {
++#ifdef ANDROPKG
++    // andropkg: on whichever thread (the finalizer's): the layers of the tree under it go with it,
++    // and one of its own that a software canvas or a renderer without a window gave it.
++    std::unique_lock<std::recursive_mutex> gpu(andropkg_gpu::Mutex(), std::defer_lock);
++    if (hasLayer() || mDisplayList) gpu.lock();
++    if (hasLayer()) setLayerSurface(nullptr);
++#endif
+     ImmediateRemoved observer(nullptr);
+     deleteDisplayList(observer);
+     LOG_ALWAYS_FATAL_IF(hasLayer(), "layer missed detachment!");
+@@ -174,7 +185,7 @@ void RenderNode::prepareLayer(TreeInfo& info, uint32_t dirtyMask) {
+ }
+ 
+ void RenderNode::pushLayerUpdate(TreeInfo& info) {
+-#ifdef __ANDROID__ // Layoutlib does not support CanvasContext and Layers
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support CanvasContext and Layers
+     LayerType layerType = properties().effectiveLayerType();
+     // If we are not a layer OR we cannot be rendered (eg, view was detached)
+     // we need to destroy any Layers we may have had previously
 diff --git a/libs/hwui/RenderNode.h b/libs/hwui/RenderNode.h
 index d1e04ad..663e800 100644
 --- a/libs/hwui/RenderNode.h
@@ -610,6 +648,53 @@ index d1e04ad..663e800 100644
  
  public:
      enum DirtyPropertyMask {
+diff --git a/libs/hwui/RootRenderNode.cpp b/libs/hwui/RootRenderNode.cpp
+index ddbbf58..52eee9b 100644
+--- a/libs/hwui/RootRenderNode.cpp
++++ b/libs/hwui/RootRenderNode.cpp
+@@ -16,13 +16,13 @@
+ 
+ #include "RootRenderNode.h"
+ 
+-#ifdef __ANDROID__ // Layoutlib does not support Looper (windows)
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support Looper (windows)
+ #include <utils/Looper.h>
+ #endif
+ 
+ namespace android::uirenderer {
+ 
+-#ifdef __ANDROID__ // Layoutlib does not support Looper
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support Looper
+ class FinishAndInvokeListener : public MessageHandler {
+ public:
+     explicit FinishAndInvokeListener(PropertyValuesAnimatorSet* anim) : mAnimator(anim) {
+@@ -68,7 +68,13 @@ void RootRenderNode::prepareTree(TreeInfo& info) {
+         }
+     }
+     // TODO: This is hacky
++#ifdef ANDROPKG
++    // The listeners call Java, which must not wait for the views' thread while the render thread
++    // has the GPU: the next frame of the views' tells them.
++    info.updateWindowPositions = info.mode == TreeInfo::MODE_FULL;
++#else
+     info.updateWindowPositions = true;
++#endif
+     RenderNode::prepareTree(info);
+     info.updateWindowPositions = false;
+     info.errorHandler = nullptr;
+diff --git a/libs/hwui/RootRenderNode.h b/libs/hwui/RootRenderNode.h
+index 1d3f5a8..aa0f602 100644
+--- a/libs/hwui/RootRenderNode.h
++++ b/libs/hwui/RootRenderNode.h
+@@ -74,7 +74,7 @@ private:
+     void detachVectorDrawableAnimator(PropertyValuesAnimatorSet* anim);
+ };
+ 
+-#ifdef __ANDROID__ // Layoutlib does not support Animations
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support Animations
+ class ContextFactoryImpl : public IContextFactory {
+ public:
+     explicit ContextFactoryImpl(RootRenderNode* rootNode) : mRootNode(rootNode) {}
 diff --git a/libs/hwui/SkiaCanvas.cpp b/libs/hwui/SkiaCanvas.cpp
 index 8394c3c..3fec8ab 100644
 --- a/libs/hwui/SkiaCanvas.cpp
@@ -647,13 +732,36 @@ index b785989..34b7cde 100644
      void reset(SkCanvas* skiaCanvas);
      void drawDrawable(SkDrawable* drawable) { mCanvas->drawDrawable(drawable); }
  
+diff --git a/libs/hwui/TreeInfo.cpp b/libs/hwui/TreeInfo.cpp
+index 750f869..0f3eaba 100644
+--- a/libs/hwui/TreeInfo.cpp
++++ b/libs/hwui/TreeInfo.cpp
+@@ -16,7 +16,11 @@
+ 
+ #include "TreeInfo.h"
+ 
++#ifdef ANDROPKG
++#include "andropkg_canvas_context.h"
++#else
+ #include "renderthread/CanvasContext.h"
++#endif
+ 
+ namespace android::uirenderer {
+ 
 diff --git a/libs/hwui/apex/android_bitmap.cpp b/libs/hwui/apex/android_bitmap.cpp
-index c442a7b..b494f1f 100644
+index c442a7b..dcee10b 100644
 --- a/libs/hwui/apex/android_bitmap.cpp
 +++ b/libs/hwui/apex/android_bitmap.cpp
-@@ -307,10 +307,15 @@ int ABitmap_compress(const AndroidBitmapInfo* info, ADataSpace dataSpace, const
+@@ -306,11 +306,23 @@ int ABitmap_compress(const AndroidBitmapInfo* info, ADataSpace dataSpace, const
+                                                               : ANDROID_BITMAP_RESULT_JNI_EXCEPTION;
  }
  
++#if !defined(__ANDROID__)
++namespace android {
++AHardwareBuffer* andropkg_hardware_buffer_of_bitmap(Bitmap& bitmap);
++}
++#endif
++
  AHardwareBuffer* ABitmap_getHardwareBuffer(ABitmap* bitmapHandle) {
 +#if defined(__ANDROID__)
      Bitmap* bitmap = TypeCast::toBitmap(bitmapHandle);
@@ -663,10 +771,42 @@ index c442a7b..b494f1f 100644
      }
      return buffer;
 +#else
-+    (void)bitmapHandle;  // andropkg: no hardware bitmaps (software rendering)
-+    return nullptr;
++    // andropkg: runtime/graphics/hardware_buffer.cc (a new reference; null: not for a mutable one)
++    Bitmap* bitmap = TypeCast::toBitmap(bitmapHandle);
++    return bitmap->isImmutable() ? android::andropkg_hardware_buffer_of_bitmap(*bitmap) : nullptr;
 +#endif
  }
+diff --git a/libs/hwui/hwui/AnimatedImageDrawable.cpp b/libs/hwui/hwui/AnimatedImageDrawable.cpp
+index 8049dc9..0e31724 100644
+--- a/libs/hwui/hwui/AnimatedImageDrawable.cpp
++++ b/libs/hwui/hwui/AnimatedImageDrawable.cpp
+@@ -15,7 +15,7 @@
+  */
+ 
+ #include "AnimatedImageDrawable.h"
+-#ifdef __ANDROID__ // Layoutlib does not support AnimatedImageThread
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support AnimatedImageThread
+ #include "AnimatedImageThread.h"
+ #endif
+ 
+@@ -185,7 +185,7 @@ void AnimatedImageDrawable::onDraw(SkCanvas* canvas) {
+     } else if (starting) {
+         // The image has animated, and now is being reset. Queue up the first
+         // frame, but keep showing the current frame until the first is ready.
+-#ifdef __ANDROID__ // Layoutlib does not support AnimatedImageThread
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support AnimatedImageThread
+         auto& thread = uirenderer::AnimatedImageThread::getInstance();
+         mNextSnapshot = thread.reset(sk_ref_sp(this));
+ #endif
+@@ -214,7 +214,7 @@ void AnimatedImageDrawable::onDraw(SkCanvas* canvas) {
+     }
+ 
+     if (mRunning && !mNextSnapshot.valid()) {
+-#ifdef __ANDROID__ // Layoutlib does not support AnimatedImageThread
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support AnimatedImageThread
+         auto& thread = uirenderer::AnimatedImageThread::getInstance();
+         mNextSnapshot = thread.decodeNextFrame(sk_ref_sp(this));
+ #endif
 diff --git a/libs/hwui/hwui/Bitmap.cpp b/libs/hwui/hwui/Bitmap.cpp
 index 92d875b..df48402 100644
 --- a/libs/hwui/hwui/Bitmap.cpp
@@ -687,7 +827,7 @@ index 92d875b..df48402 100644
      return Bitmap::allocateHeapBitmap(bitmap.info());
  #endif
 diff --git a/libs/hwui/jni/Bitmap.cpp b/libs/hwui/jni/Bitmap.cpp
-index 6ee7576..7d8a7ca 100644
+index 6ee7576..6b42316 100644
 --- a/libs/hwui/jni/Bitmap.cpp
 +++ b/libs/hwui/jni/Bitmap.cpp
 @@ -819,6 +819,43 @@ static jobject Bitmap_createFromParcel(JNIEnv* env, jobject, jobject parcel) {
@@ -765,6 +905,42 @@ index 6ee7576..7d8a7ca 100644
  #else
      doThrowRE(env, "Cannot use parcels outside of Android");
      return JNI_FALSE;
+@@ -1136,6 +1197,13 @@ static jobject Bitmap_copyPreserveInternalConfig(JNIEnv* env, jobject, jlong bit
+     return createBitmap(env, bitmap.release(), getPremulBitmapCreateFlags(false));
+ }
+ 
++#ifdef ANDROPKG
++namespace android {  // andropkg: runtime/graphics/hardware_buffer.cc
++sk_sp<Bitmap> andropkg_bitmap_of_hardware_buffer(JNIEnv* env, jobject buffer, sk_sp<SkColorSpace> colors);
++jobject andropkg_bitmap_get_hardware_buffer(JNIEnv* env, Bitmap& bitmap);
++}  // namespace android
++#endif
++
+ static jobject Bitmap_wrapHardwareBufferBitmap(JNIEnv* env, jobject, jobject hardwareBuffer,
+                                                jlong colorSpacePtr) {
+ #ifdef __ANDROID__ // Layoutlib does not support graphic buffer
+@@ -1148,6 +1216,11 @@ static jobject Bitmap_wrapHardwareBufferBitmap(JNIEnv* env, jobject, jobject har
+         return NULL;
+     }
+     return bitmap::createBitmap(env, bitmap.release(), getPremulBitmapCreateFlags(false));
++#elif defined(ANDROPKG)
++    sk_sp<Bitmap> bitmap = andropkg_bitmap_of_hardware_buffer(env, hardwareBuffer,
++                                                              GraphicsJNI::getNativeColorSpace(colorSpacePtr));
++    if (!bitmap.get()) return NULL;
++    return bitmap::createBitmap(env, bitmap.release(), getPremulBitmapCreateFlags(false));
+ #else
+     return NULL;
+ #endif
+@@ -1165,6 +1238,9 @@ static jobject Bitmap_getHardwareBuffer(JNIEnv* env, jobject, jlong bitmapPtr) {
+     Bitmap& bitmap = bitmapHandle->bitmap();
+     return uirenderer::HardwareBufferHelpers::AHardwareBuffer_toHardwareBuffer(
+             env, bitmap.hardwareBuffer());
++#elif defined(ANDROPKG)
++    LocalScopedBitmap bitmapHandle(bitmapPtr);
++    return andropkg_bitmap_get_hardware_buffer(env, bitmapHandle->bitmap());
+ #else
+     return nullptr;
+ #endif
 diff --git a/libs/hwui/jni/ImageDecoder.cpp b/libs/hwui/jni/ImageDecoder.cpp
 index 6744c6c..6fce6f9 100644
 --- a/libs/hwui/jni/ImageDecoder.cpp
@@ -778,6 +954,73 @@ index 6744c6c..6fce6f9 100644
      return throw_exception(env, kSourceException, "Only supported on Android", nullptr, source);
  #else
      int descriptor = jniGetFDFromFileDescriptor(env, fileDescriptor);
+diff --git a/libs/hwui/jni/Typeface.cpp b/libs/hwui/jni/Typeface.cpp
+index 209b35c..346adbb 100644
+--- a/libs/hwui/jni/Typeface.cpp
++++ b/libs/hwui/jni/Typeface.cpp
+@@ -145,6 +145,9 @@ static void Typeface_registerGenericFamily(JNIEnv *env, jobject, jstring familyN
+     ScopedUtfChars familyNameChars(env, familyName);
+     minikin::SystemFonts::registerFallback(familyNameChars.c_str(),
+                                            toTypeface(ptr)->fFontCollection);
++    // andropkg: the fonts come from fonts.xml, not in memory shared by the system server (whose
++    // reader does this): SystemFonts.getAvailableFonts and the NDK's list are made of these.
++    minikin::SystemFonts::addFontMap(std::shared_ptr(toTypeface(ptr)->fFontCollection));
+ }
+ 
+ #ifdef __ANDROID__
+diff --git a/libs/hwui/jni/android_graphics_DisplayListCanvas.cpp b/libs/hwui/jni/android_graphics_DisplayListCanvas.cpp
+index f060bb3..91fd2be 100644
+--- a/libs/hwui/jni/android_graphics_DisplayListCanvas.cpp
++++ b/libs/hwui/jni/android_graphics_DisplayListCanvas.cpp
+@@ -87,6 +87,8 @@ static void android_view_DisplayListCanvas_resetDisplayListCanvas(CRITICAL_JNI_P
+ static jint android_view_DisplayListCanvas_getMaxTextureSize(CRITICAL_JNI_PARAMS) {
+ #ifdef __ANDROID__ // Layoutlib does not support RenderProxy (RenderThread)
+     return android::uirenderer::renderthread::RenderProxy::maxTextureSize();
++#elif defined(ANDROPKG)
++    return 16384;  // andropkg: Metal's, on every device that iOS 17 runs on
+ #else
+     return 4096;
+ #endif
+diff --git a/libs/hwui/jni/android_graphics_RenderNode.cpp b/libs/hwui/jni/android_graphics_RenderNode.cpp
+index 8c7b9a4..535bcdf 100644
+--- a/libs/hwui/jni/android_graphics_RenderNode.cpp
++++ b/libs/hwui/jni/android_graphics_RenderNode.cpp
+@@ -23,6 +23,8 @@
+ #include <RenderNode.h>
+ #ifdef __ANDROID__ // Layoutlib does not support CanvasContext
+ #include <renderthread/CanvasContext.h>
++#elif defined(ANDROPKG)
++#include "andropkg_canvas_context.h"
+ #endif
+ #include <TreeInfo.h>
+ #include <effects/StretchEffect.h>
+@@ -614,7 +616,7 @@ static void android_view_RenderNode_requestPositionUpdates(JNIEnv* env, jobject,
+ 
+             ATRACE_NAME("Update SurfaceView position");
+ 
+-#ifdef __ANDROID__ // Layoutlib does not support CanvasContext
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support CanvasContext
+             JNIEnv* env = jnienv();
+             // Update the new position synchronously. We cannot defer this to
+             // a worker pool to process asynchronously because the UI thread
+@@ -644,7 +646,7 @@ static void android_view_RenderNode_requestPositionUpdates(JNIEnv* env, jobject,
+ 
+             ATRACE_NAME("SurfaceView position lost");
+             JNIEnv* env = jnienv();
+-#ifdef __ANDROID__ // Layoutlib does not support CanvasContext
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support CanvasContext
+             // Update the lost position synchronously. We cannot defer this to
+             // a worker pool to process asynchronously because the UI thread
+             // may be unblocked by the time a worker thread can process this,
+@@ -712,7 +714,7 @@ static void android_view_RenderNode_requestPositionUpdates(JNIEnv* env, jobject,
+                 StretchEffectBehavior::Shader) {
+                 JNIEnv* env = jnienv();
+ 
+-#ifdef __ANDROID__  // Layoutlib does not support CanvasContext
++#if defined(__ANDROID__) || defined(ANDROPKG)  // Layoutlib does not support CanvasContext
+                 SkVector stretchDirection = effect->getStretchDirection();
+                 jboolean keepListening = env->CallStaticBooleanMethod(
+                         gPositionListener.clazz, gPositionListener.callApplyStretch, mListener,
 diff --git a/libs/hwui/jni/graphics_jni_helpers.h b/libs/hwui/jni/graphics_jni_helpers.h
 index 78db54a..bb95c44 100644
 --- a/libs/hwui/jni/graphics_jni_helpers.h
@@ -791,6 +1034,28 @@ index 78db54a..bb95c44 100644
  #define CRITICAL_JNI_PARAMS
  #define CRITICAL_JNI_PARAMS_COMMA
  #else
+diff --git a/libs/hwui/pipeline/skia/SkiaDisplayList.cpp b/libs/hwui/pipeline/skia/SkiaDisplayList.cpp
+index af2d3b3..10cf2d6 100644
+--- a/libs/hwui/pipeline/skia/SkiaDisplayList.cpp
++++ b/libs/hwui/pipeline/skia/SkiaDisplayList.cpp
+@@ -27,6 +27,8 @@
+ #include "VectorDrawable.h"
+ #ifdef __ANDROID__
+ #include "renderthread/CanvasContext.h"
++#elif defined(ANDROPKG)
++#include "andropkg_canvas_context.h"
+ #endif
+ 
+ #include <SkImagePriv.h>
+@@ -95,7 +97,7 @@ bool SkiaDisplayList::prepareListAndChildren(
+     // If the prepare tree is triggered by the UI thread and no previous call to
+     // pinImages has failed then we must pin all mutable images in the GPU cache
+     // until the next UI thread draw.
+-#ifdef __ANDROID__ // Layoutlib does not support CanvasContext
++#if defined(__ANDROID__) || defined(ANDROPKG) // Layoutlib does not support CanvasContext
+     if (info.prepareTextures && !info.canvasContext.pinImages(mMutableImages)) {
+         // In the event that pinning failed we prevent future pinImage calls for the
+         // remainder of this tree traversal and also unpin any currently pinned images
 diff --git a/libs/hwui/utils/Color.cpp b/libs/hwui/utils/Color.cpp
 index 913af8a..48e44de 100644
 --- a/libs/hwui/utils/Color.cpp
