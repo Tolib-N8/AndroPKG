@@ -49,7 +49,7 @@ the memory of a native app.
 | **Runtime** | Android 14 ART + libcore on iOS. nterp assembly interpreter, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
 | **Framework** | `framework.jar` and `framework-res` in one process. Activities, fragments, services, broadcasts, content providers, settings, accounts, keystore, notifications. |
 | **UI** | Views and Jetpack Compose. Multi-touch with batched history, the iOS keyboard as the input method (autocorrection, dictation, marked text, password and number fields, windows that make room for it), hardware keyboards, mice and trackpads, Apple Pencil, game controllers, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur. |
-| **Graphics** | hwui draws through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`. GLES 2/3 for NDK and `GLSurfaceView` (with ETC1), frames shown without a copy in memory. `SurfaceView`, `TextureView`, `SurfaceControl` layers, `SurfaceTexture` as an external texture, and `HardwareBuffer`s as EGL images. |
+| **Graphics** | Views record display lists (`RenderNode`), and hwui plays what changed through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`: elevation shadows, outlines, ripples, animated vectors and images, hardware layers. GLES 2/3 for NDK and `GLSurfaceView` (with ETC1), frames shown without a copy in memory. `SurfaceView`, `TextureView`, `SurfaceControl` layers, `SurfaceTexture` as an external texture, and `HardwareBuffer`s as EGL images. |
 | **Native code** | Unmodified NDK `.so` files: ELF in Mach-O, bionic ABI on Darwin, TLS, syscall trampolines, libraries built for 4 KB pages relaid out for 16 KB pages. The NDK's media and camera libraries (`AMediaCodec`, `AImageReader`, `ACameraManager`, ...) on the same codecs and cameras as Java's. |
 | **Media** | `MediaCodec`:<br>• AAC, MP3, Opus, Vorbis.<br>• **H.264 and HEVC through VideoToolbox**, zero-copy to the GPU.<br>• Encoders: H.264, HEVC, AAC, Opus.<br><br>`MediaExtractor` for MP4/Ogg, and `MediaPlayer`/`VideoView`.<br><br>**Recording:** `AudioRecord`, `MediaRecorder` and `MediaMuxer` (MP4, 3GP, Ogg).<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** and the old `Camera` API on AVCaptureSession: previews (also as OpenGL textures), YUV analysis, photos. |
 | **Web** | `android.webkit.WebView` on WKWebView: JavaScript bridge, message channels (also through `androidx.webkit`), pages from the APK, requests answered by the app, cookies, downloads, dialogs, new windows, errors, saved history. |
@@ -123,7 +123,7 @@ Some of the less obvious pieces:
   - Before signing it rewrites `svc #0` into syscall trampolines and `mrs tpidr_el0` into loads
     of the bionic thread pointer. XNU owns `TPIDR_EL0`, so the instruction cannot be left as is.
 - **ART method overrides.** A short table makes selected framework methods native, so the
-  runtime can supply behaviour that otherwise assumes a hardware renderer, for example
+  runtime can supply behaviour that Android lacks or does elsewhere, for example
   `Canvas.drawRenderNode` on software canvases and `TextureView.draw`.
 - **Build without Soong.** `tools/bp.py` reads `Android.bp` and `tools/gen_cmake.py` writes
   CMake. AOSP changes live as patches in `runtime/patches/`.
@@ -185,6 +185,8 @@ scripts/convert-ipa.sh path/to/app.apk -o app.ipa --install
 |---|---|
 | `ANDROPKG_NO_NTERP=1` | Use ART's C++ switch interpreter instead of nterp. |
 | `ANDROPKG_NO_GPU=1` | Rasterize on the CPU instead of Metal. |
+| `ANDROPKG_SOFTWARE_VIEWS=1` | Let views draw every frame anew instead of recording display lists. |
+| `ANDROPKG_REDRAW_ALL=1` | Draw whole windows, not only what changed. |
 | `ANDROPKG_RENDER_SCALE=3` | Render at native resolution. |
 | `ANDROPKG_LOG_THROWS=<lines>` | Log every thrown exception, with stack depth `<lines>`. |
 | `ANDROPKG_LOG_MEDIA=1` | Trace MediaCodec, MediaExtractor and MediaPlayer. |

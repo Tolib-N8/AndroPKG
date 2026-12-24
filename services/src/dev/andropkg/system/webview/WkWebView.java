@@ -139,6 +139,7 @@ public final class WkWebView implements InvocationHandler {
     private final Map<Integer, ValueCallback<String>> evaluations = new HashMap<>();
     private int lastEvaluation;
     private final Placement placement;
+    private boolean hole;                  // the view was asked to draw one
     private final PageTouches touches;
     final Messages messages = new Messages(this);
     private final Map<Object, String> documentScripts = new LinkedHashMap<>();  // androidx.webkit's
@@ -446,6 +447,11 @@ public final class WkWebView implements InvocationHandler {
 
     private void updateFrame() {
         if (handle == 0 || !placement.update(background)) return;
+        boolean below = placement.place == Placement.BELOW;
+        if (below != hole) {  // what the window keeps of the view has the hole, or has none
+            hole = below;
+            view.invalidate();
+        }
         nativeSetBackground(handle, placement.background);
         nativePlace(handle, placement.place, placement.at, placement.alpha, placement.window, placement.covers);
     }
@@ -462,6 +468,12 @@ public final class WkWebView implements InvocationHandler {
         updateFrame();
         if (handle == 0) return;
         int x = view.getScrollX(), y = view.getScrollY();
+        if (canvas.isHardwareAccelerated()) {  // the window's display list
+            if (placement.place != Placement.BELOW) return;
+            Hidden.call(canvas, "punchHole", (float) x, (float) y, (float) (x + view.getWidth()),
+                    (float) (y + view.getHeight()), 0f, 0f, 1f);
+            return;
+        }
         if (canvas.getClass().getName().startsWith("android.view.Surface")) {
             if (placement.place != Placement.BELOW) return;
             Paint clear = new Paint();

@@ -253,6 +253,7 @@ struct Buffers::Impl {
   sk_sp<SkSurface> surface[2];
   sk_sp<SkImage> image[2];
   int back = 0, width = 0, height = 0;
+  uint64_t drawn[2] = {0, 0}, last = 0;
   void Release() {
     State& s = S();
     for (int i = 0; i < 2; i++) {
@@ -267,6 +268,7 @@ struct Buffers::Impl {
       }
     }
     width = height = 0;
+    drawn[0] = drawn[1] = last = 0;
   }
 };
 
@@ -310,9 +312,14 @@ sk_sp<SkImage> Buffers::Swap() {
   Impl& b = *impl;
   if (!b.image[b.back]) return nullptr;
   sk_sp<SkImage> front = b.image[b.back];
+  static uint64_t swaps = 0;
+  b.drawn[b.back] = b.last = ++swaps;
   b.back ^= 1;
   return front;
 }
+
+uint64_t Buffers::Last() const { return impl->last; }
+uint64_t Buffers::BackDrawn() const { return impl->drawn[impl->back]; }
 
 int64_t AllocatedKB() { return S().device ? (int64_t)(S().device.currentAllocatedSize >> 10) : 0; }
 

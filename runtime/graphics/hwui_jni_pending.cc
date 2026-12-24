@@ -4,10 +4,6 @@
 // UnsatisfiedLinkError instead of blocking startup.
 #include <jni.h>
 
-int register_android_graphics_Movie(JNIEnv*) { return 0; }
-int register_android_graphics_drawable_AnimatedImageDrawable(JNIEnv*) { return 0; }
-int register_android_graphics_BitmapRegionDecoder(JNIEnv*) { return 0; }
-
 namespace android {
 // HardwareRenderer: process-wide configuration natives succeed without effect, so app startup
 // proceeds; the window draws through the software path (Surface.lockCanvas) until the GPU

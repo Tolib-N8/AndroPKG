@@ -218,8 +218,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   output like native `.so` files. The optimizing compiler needs to learn the compressed
   reference arena. This brings compiled-code speed with no JIT.
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
-- ⏳ **A hardware renderer.** Record display lists on the UI thread and render them on a render
-  thread on the GPU, as Android does.
+- ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays
+  them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and
+  animated vectors, hardware layers, animated images, frame callbacks and metrics. Drawing a
+  scrolled list costs the main thread less than half of what it did.
+- ⏳ **A render thread.** Frames are still played on the UI thread; Android does it on another one.
 - ✅ **An encoder side.** `MediaCodec` encoders: H.264 and HEVC (VideoToolbox) from buffers,
   images or a Surface, AAC and Opus. Frames drawn with OpenGL get there without a copy in memory.
 

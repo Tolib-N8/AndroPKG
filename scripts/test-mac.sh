@@ -23,7 +23,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
         ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH \
-        ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_TEST_LAYERS ANDROPKG_LINK
+        ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_TEST_LAYERS ANDROPKG_LINK ANDROPKG_NO_GPU
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
 }
@@ -160,6 +160,31 @@ for want in "540,200 = ffffff" "50,520 = 00ff00" "540,1500 = ff0000" "1000,2300 
   grep -q "test: pixel $want" "$log/surfaceview.log" || fail "surfaceview: pixel $want" surfaceview
 done
 echo "ok   surfaceview checks"
+# What views draw is recorded once (RenderNode) and played by the runtime: who draws again, shadows,
+# outlines, ripples, vector drawables, layers, effects, holes, textures, animated images, frame
+# callbacks; the same without a GPU. Then old picture APIs of the same library.
+renderer_checks() {  # renderer_checks <log name>
+  for want in "views: hardware=true canvas=RecordingCanvas ffff0000,ff00ff00 -> ff0000ff,ff00ff00 drawn=1,0 moved: ffffffff,ff(80ff80|7fff7f) drawn=0" \
+      "scrolling: ffff0000 -> ff0000ff drawn again=0" "shadow: under it darker=true far=255 without=255" "clip: ffff0000,ffffffff" \
+      "reveal: ff0000ff,ffffffff ended=true in time=true then ff0000ff" "ripple: ff00ff00 pressed darker=true after=ff00ff00" \
+      "vector: ff00ff00,ffffffff -> ffffffff,ff00ff00 ended=true events=11 running=false" \
+      "layers: ffff0000,ffffffff moved ffffffff,ffff(8080|7f7f) drawn=0 changed ff(8080|7f7f)ff software ff0000ff hardware=false" \
+      "effect: edge=true outside=true without=ffff0000,ffffffff" "node: ffff0000 -> ff0000ff,ffffffff drawn=0" \
+      "surface canvas hardware=true" "surface moved to 500" "surface view: 0,ffffffff" \
+      "texture view: ffff0000 ff0000ff scaled ff0000ff,ffffffff updates=2" \
+      "animated image: ffff0000>ff00ff00>ff0000ff ends=1 running=false" \
+      "movie: 8x8 900 ms ffff0000 ff00ff00 ff0000ff ffff0000 stream=900 bad=null" \
+      "region: PNG 400x200 part 100x50 red=true blue=true; JPEG 400x200 part 100x50 red=true blue=true" \
+      "callbacks: commits=1 metrics>1=true total>0=true after=0" "sync group: added=true done=true" \
+      "window: accelerated=true canvas=true" "speed: "; do
+    grep -qE "\[renderer\] $want" "$log/$1.log" || fail "$1: $want" "$1"
+  done
+  echo "ok   $1 checks"
+}
+ANDROPKG_TEST_SCRIPT="wait 60000; exit" run renderer "\[renderer\] done" $(apk renderer)
+renderer_checks renderer
+ANDROPKG_NO_GPU=1 ANDROPKG_TEST_SCRIPT="wait 60000; exit" run renderer-cpu "\[renderer\] done" $(apk renderer)
+renderer_checks renderer-cpu
 # Video: MediaCodec (VideoToolbox) H.264 with B-frames and HEVC onto two SurfaceViews, H.264
 # through a TextureView's SurfaceTexture, an MP4 (H.264 + AAC) demuxed by MediaExtractor, and
 # an MP4 played by MediaPlayer in a VideoView (which keeps 4:3, at the left).

@@ -33,6 +33,10 @@
 #include <vector>
 
 #include "android_os_MessageQueue.h"
+#include "andropkg_canvas_context.h"
+#include "FrameInfo.h"
+#include "PropertyValuesAnimatorSet.h"
+#include "RootRenderNode.h"
 #include "gpu_metal.h"
 #include "ime.h"
 #include "layers.h"
@@ -46,6 +50,7 @@
 #include "include/core/SkBitmap.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColor.h"
+#include "include/core/SkDrawable.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkImageInfo.h"
 #include "include/core/SkPixmap.h"
@@ -384,6 +389,7 @@ std::set<Layer*> gLayers;        // all there are
 struct Bbq {  // BLASTBufferQueue
   std::string name;
   WindowSurface* surface = new WindowSurface;
+  bool given = false;  // the app has a Surface of it
 };
 
 template <typename T>
@@ -422,10 +428,21 @@ jlong bbq_create(JNIEnv* env, jclass, jstring name, jboolean) {
   return reinterpret_cast<jlong>(q);
 }
 jobject bbq_getSurface(JNIEnv* env, jclass, jlong ptr, jboolean) {
-  return env->NewObject(gJni.surfaceClass, gJni.surfaceCtor, reinterpret_cast<jlong>(Ptr<Bbq>(ptr)->surface));
+  auto* q = Ptr<Bbq>(ptr);
+  q->given = true;
+  return env->NewObject(gJni.surfaceClass, gJni.surfaceCtor, reinterpret_cast<jlong>(q->surface));
 }
 void bbq_update(JNIEnv*, jclass, jlong ptr, jlong sc, jlong w, jlong h, jint /*format*/) {
-  WindowSurface* s = Ptr<Bbq>(ptr)->surface;
+  auto* q = Ptr<Bbq>(ptr);
+  if (sc != 0) {
+    auto* l = Ptr<Layer>(sc);
+    std::lock_guard<std::mutex> g(gWmLock);
+    if (l->surface && l->surface != q->surface && !q->given) {  // (one is enough)
+      delete q->surface;
+      q->surface = l->surface;
+    }
+  }
+  WindowSurface* s = q->surface;
   if (sc != 0) {
     auto* l = Ptr<Layer>(sc);
     std::lock_guard<std::mutex> g(gWmLock);
@@ -2861,41 +2878,89 @@ void Register(JNIEnv* env, const char* className, const JNINativeMethod* methods
 
 }  // namespace
 
-namespace {
-// HardwareRenderer, for those who have one of their own: Surface.lockHardwareCanvas (games, video
-// overlays, screen recorders), blurs rendered into an ImageReader, the text Magnifier. A frame is
-// drawn on the calling thread, the way Surface.lockCanvas draws: with the GPU where there is one.
-// Windows themselves draw through Surface.lockCanvas.
-jclass gRenderNodeClass;
-jmethodID gRenderNodeCreate;  // RenderNode.nCreate(String)
-jlong hr_createRootRenderNode(JNIEnv* env, jclass) {
-  jstring name = env->NewStringUTF("RootRenderNode");
-  jlong node = env->CallStaticLongMethod(gRenderNodeClass, gRenderNodeCreate, name);
-  env->DeleteLocalRef(name);
-  return node;
-}
-}  // namespace
-
 namespace android {
 SkCanvas* andropkg_skcanvas_of(JNIEnv* env, jobject canvas);  // render_node_software.cc
 void andropkg_draw_render_node(SkCanvas* canvas, jlong node);
 jobject andropkg_render_node_bitmap(JNIEnv* env, jlong node, int width, int height);
 }
 
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void* pool);
+
 namespace {
+// HardwareRenderer: windows, whose views record what they draw into RenderNodes (ThreadedRenderer),
+// and those who have a renderer of their own: Surface.lockHardwareCanvas (games, video overlays,
+// screen recorders), blurs rendered into an ImageReader, the text Magnifier. A frame is drawn on
+// the calling thread, with the GPU where there is one (canvas_context.cc).
+using android::uirenderer::FrameInfoIndex;
+using android::uirenderer::RenderNode;
+using android::uirenderer::RootRenderNode;
+using android::uirenderer::TreeInfo;
+using android::uirenderer::renderthread::CanvasContext;
+
+class LogErrors : public android::uirenderer::ErrorHandler {
+  void onError(const std::string& message) override { ALOGE("RenderNode: %s", message.c_str()); }
+};
+
+jlong hr_createRootRenderNode(JNIEnv*, jclass) {
+  auto* node = new RootRenderNode(std::make_unique<LogErrors>());
+  node->incStrong(nullptr);  // (its Java object's, RenderNode.adopt)
+  node->setName("RootRenderNode");
+  return reinterpret_cast<jlong>(node);
+}
+
 struct RendererProxy {
-  jlong root;                 // the RenderNode of its tree (HardwareRenderer.mRootNode's)
+  explicit RendererProxy(RootRenderNode* root) : context(root) {}
+  CanvasContext context;
   jobject surface = nullptr;  // a global reference, or a weak one
   bool weak = false;
-  jobject canvas = nullptr;   // (global) for s_lockCanvas
-  jobject committed = nullptr, completed = nullptr;  // (global) the next frame's callbacks
+  jobject frame = nullptr, committed = nullptr, completed = nullptr;  // (global) the next frame's callbacks
+  bool force = false;  // the next frame is drawn even if nothing changed
+  uint32_t generation = 0;  // of frames: an animated image's next one is off when another came first
+  // The surface as the last frame left it: what others drew since is drawn over.
+  WindowSurface* last = nullptr;
+  uint64_t lastFrames = 0;
+  int width = 0, height = 0;
+  bool onGpu = false;
+  // What changed with each of the last frames (Buffers::Last): the back buffer lacks some of it.
+  std::deque<std::pair<uint64_t, SkIRect>> damage;
 };
+using RendererRef = std::shared_ptr<RendererProxy>;  // (what Java holds is a pointer to one)
+RendererProxy* Renderer(jlong proxy) { return Ptr<RendererRef>(proxy)->get(); }
 struct {
-  jclass canvas;
-  jmethodID canvasCtor;  // Canvas()
   jfieldID surfaceNative;  // Surface.mNativeObject
-  jmethodID onCommit, onComplete;
+  jmethodID onFrame, onCommit, onComplete, accept;
 } gRenderer;
+jobject NewTransaction(JNIEnv* env) {
+  // (Not before its natives are registered, which it asks for its finalizer.)
+  static jclass type = static_cast<jclass>(env->NewGlobalRef(env->FindClass("android/view/SurfaceControl$Transaction")));
+  static jmethodID ctor = env->GetMethodID(type, "<init>", "()V");
+  return env->NewObject(type, ctor);
+}
+
+// BLASTBufferQueue.syncNextTransaction: who wants the next frame of a surface (global references).
+std::mutex gSyncNextLock;
+std::map<WindowSurface*, jobject> gSyncNext;
+jobject TakeSyncNext(WindowSurface* s) {
+  std::lock_guard<std::mutex> g(gSyncNextLock);
+  auto at = gSyncNext.find(s);
+  if (at == gSyncNext.end()) return nullptr;
+  jobject consumer = at->second;
+  gSyncNext.erase(at);
+  return consumer;
+}
+jboolean bbq_syncNext(JNIEnv* env, jclass, jlong bbq, jobject consumer, jboolean) {
+  jobject before = TakeSyncNext(Ptr<Bbq>(bbq)->surface);
+  if (before) env->DeleteGlobalRef(before);
+  std::lock_guard<std::mutex> g(gSyncNextLock);
+  if (consumer) gSyncNext[Ptr<Bbq>(bbq)->surface] = env->NewGlobalRef(consumer);
+  return JNI_TRUE;
+}
+void bbq_clearSync(JNIEnv* env, jclass, jlong bbq) {
+  if (jobject consumer = TakeSyncNext(Ptr<Bbq>(bbq)->surface)) env->DeleteGlobalRef(consumer);
+}
+// (Nothing waits for a frame: transactions show with the one after them, whichever it is.)
+jobject bbq_gatherPending(JNIEnv* env, jclass, jlong, jlong) { return NewTransaction(env); }
 
 void SetRef(JNIEnv* env, jobject* ref, jobject to) {
   if (*ref) env->DeleteGlobalRef(*ref);
@@ -2904,53 +2969,261 @@ void SetRef(JNIEnv* env, jobject* ref, jobject to) {
 void DropSurface(JNIEnv* env, RendererProxy* p) {
   if (p->surface) p->weak ? env->DeleteWeakGlobalRef(p->surface) : env->DeleteGlobalRef(p->surface);
   p->surface = nullptr;
+  p->last = nullptr;
 }
-jlong hr_createProxy(JNIEnv*, jclass, jboolean, jlong root) { return reinterpret_cast<jlong>(new RendererProxy{root}); }
+
+// The GPU's lock, where there is one, and that this thread draws: transactions made meanwhile
+// (a SurfaceView that moves with the tree) are applied with the frame.
+struct Drawing {
+  std::unique_lock<std::recursive_mutex> gpu{andropkg_gpu::Mutex(), std::defer_lock};
+  void* pool = objc_autoreleasePoolPush();
+  bool outer = !std::exchange(tDrawing, true);
+  Drawing() { Lock(); }
+  void Lock() {
+    if (andropkg_gpu::Enabled()) gpu.lock();
+  }
+  void Unlock() {
+    if (gpu.owns_lock()) gpu.unlock();
+  }
+  ~Drawing() {
+    objc_autoreleasePoolPop(pool);
+    Unlock();
+    if (outer) Drew();
+  }
+};
+
+jlong hr_createProxy(JNIEnv*, jclass, jboolean, jlong root) {
+  Drawing d;
+  return reinterpret_cast<jlong>(new RendererRef(std::make_shared<RendererProxy>(Ptr<RootRenderNode>(root))));
+}
 void hr_setSurface(JNIEnv* env, jclass, jlong proxy, jobject surface, jboolean discard) {
-  auto* p = Ptr<RendererProxy>(proxy);
+  auto* p = Renderer(proxy);
   DropSurface(env, p);
   if (!surface) return;
   p->weak = discard;  // (a Surface's own renderer, of lockHardwareCanvas: it would keep itself alive)
   p->surface = p->weak ? env->NewWeakGlobalRef(surface) : env->NewGlobalRef(surface);
 }
-void hr_destroy(JNIEnv* env, jclass, jlong proxy, jlong) { DropSurface(env, Ptr<RendererProxy>(proxy)); }
-void hr_deleteProxy(JNIEnv* env, jclass, jlong proxy) {
-  auto* p = Ptr<RendererProxy>(proxy);
-  DropSurface(env, p);
-  for (jobject* r : {&p->canvas, &p->committed, &p->completed}) SetRef(env, r, nullptr);
-  delete p;
+void hr_destroy(JNIEnv* env, jclass, jlong proxy, jlong root) {
+  DropSurface(env, Renderer(proxy));
+  Drawing d;
+  Renderer(proxy)->context.destroy();
+  if (root) Ptr<RootRenderNode>(root)->destroy();
 }
+void hr_deleteProxy(JNIEnv* env, jclass, jlong proxy) {
+  auto* ref = Ptr<RendererRef>(proxy);
+  RendererProxy* p = ref->get();
+  DropSurface(env, p);
+  for (jobject* r : {&p->frame, &p->committed, &p->completed}) SetRef(env, r, nullptr);
+  Drawing d;
+  delete ref;
+}
+void hr_setFrameCallback(JNIEnv* env, jclass, jlong proxy, jobject callback) { SetRef(env, &Renderer(proxy)->frame, callback); }
 void hr_setCommitCallback(JNIEnv* env, jclass, jlong proxy, jobject callback) {
-  SetRef(env, &Ptr<RendererProxy>(proxy)->committed, callback);
+  SetRef(env, &Renderer(proxy)->committed, callback);
 }
 void hr_setCompleteCallback(JNIEnv* env, jclass, jlong proxy, jobject callback) {
-  SetRef(env, &Ptr<RendererProxy>(proxy)->completed, callback);
+  SetRef(env, &Renderer(proxy)->completed, callback);
 }
-jint hr_syncAndDraw(JNIEnv* env, jclass, jlong proxy, jlongArray, jint) {
-  constexpr jint kSurfaceLost = 1 << 1;  // HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND
-  auto* p = Ptr<RendererProxy>(proxy);
-  jobject surface = p->surface ? env->NewLocalRef(p->surface) : nullptr;
-  jlong native = surface ? env->GetLongField(surface, gRenderer.surfaceNative) : 0;
-  WindowSurface* s = Ptr<WindowSurface>(native);
-  bool drawn = s && s->width > 0 && s->height > 0;
-  if (drawn) {
-    if (!p->canvas) SetRef(env, &p->canvas, env->NewObject(gRenderer.canvas, gRenderer.canvasCtor));
-    s_lockCanvas(env, nullptr, native, p->canvas, nullptr);
-    if (SkCanvas* canvas = android::andropkg_skcanvas_of(env, p->canvas)) {
-      canvas->clear(SK_ColorTRANSPARENT);
-      android::andropkg_draw_render_node(canvas, p->root);
+
+// Draws what changed into the surface (locked here); whether there is a new frame.
+bool DrawInto(RendererProxy* p, WindowSurface* s, bool onGpu) {
+  Dropped dropped;
+  std::lock_guard<std::mutex> g(s->lock);
+  const int w = s->width, h = s->height;
+  const SkIRect whole = SkIRect::MakeWH(w, h);
+  SkRect changed = p->context.takeDamage();
+  SkIRect damage;
+  changed.roundOut(&damage);
+  if (!damage.intersect(whole)) damage.setEmpty();
+  bool same = p->last == s && p->lastFrames == s->frames && p->width == w && p->height == h && p->onGpu == onGpu &&
+              (!onGpu || s->gpuFrame);
+  static const bool all = getenv("ANDROPKG_REDRAW_ALL") != nullptr;
+  if (!same || p->force || all || s->isConsumer) damage = whole;
+  if (!same) p->damage.clear();
+  p->force = false;
+  if (damage.isEmpty()) return false;
+
+  if (onGpu) {
+    if (!s->gpu) s->gpu = std::make_unique<andropkg_gpu::Buffers>();
+    SkSurface* back = s->gpu->Back(w, h);
+    if (!back) return false;
+    if (s->gpuFrame && (s->gpuFrame->width() != w || s->gpuFrame->height() != h)) dropped.Take(&s->gpuFrame);
+    // What the back buffer lacks: all that changed since it was drawn.
+    SkIRect clip = damage;
+    uint64_t has = s->gpu->BackDrawn();
+    bool known = has != 0;
+    for (auto& [frame, area] : p->damage) {
+      if (frame > has) clip.join(area);
     }
-    s_unlockCanvasAndPost(env, nullptr, native, p->canvas);
+    if (known && has != s->gpu->Last()) known = !p->damage.empty() && p->damage.front().first <= has;
+    if (!known) clip = whole;
+    SkCanvas* canvas = back->getCanvas();
+    canvas->restoreToCount(1);
+    canvas->resetMatrix();
+    p->context.draw(canvas, clip);
+    s->Drawn();
+    s->gpuFrame = s->gpu->Swap();
+    p->damage.emplace_back(s->gpu->Last(), damage);
+    while (p->damage.size() > 4) p->damage.pop_front();
+  } else {
+    size_t n = static_cast<size_t>(w) * h;
+    if (s->pixels.size() != n) {
+      s->pixels.assign(n, 0);
+      damage = whole;
+    }
+    dropped.Take(s);
+    SkBitmap pixels;
+    pixels.installPixels(SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB()),
+                         s->pixels.data(), static_cast<size_t>(w) * 4);
+    SkCanvas canvas(pixels);
+    p->context.draw(&canvas, damage);
+    s->Drawn();
   }
-  if (jobject callback = std::exchange(p->committed, nullptr)) {
-    env->CallVoidMethod(callback, gRenderer.onCommit, jboolean(drawn));
-    env->DeleteGlobalRef(callback);
+  s->drawnW = w;
+  s->drawnH = h;
+  p->last = s;
+  p->lastFrames = s->frames;
+  p->width = w;
+  p->height = h;
+  p->onGpu = onGpu;
+  return true;
+}
+
+// Calls and lets go of a frame's callback.
+template <typename... Args>
+void CallBack(JNIEnv* env, jobject* callback, jmethodID method, Args... args) {
+  jobject to = std::exchange(*callback, nullptr);
+  if (!to) return;
+  if (!env->ExceptionCheck()) env->CallVoidMethod(to, method, args...);
+  env->DeleteGlobalRef(to);
+}
+
+jint DrawFrame(JNIEnv* env, const RendererRef& ref, const int64_t* info);
+
+// A frame that no view asked for: an animated image's next picture.
+class NextFrame : public android::MessageHandler {
+ public:
+  explicit NextFrame(const RendererRef& p) : p_(p), generation_(p->generation) {}
+  void handleMessage(const android::Message&) override {
+    RendererRef p = p_.lock();
+    JNIEnv* env = android::AndroidRuntime::getJNIEnv();
+    if (p && env && p->generation == generation_) DrawFrame(env, p, nullptr);
   }
-  if (jobject callback = std::exchange(p->completed, nullptr)) {
-    if (!env->ExceptionCheck()) env->CallVoidMethod(callback, gRenderer.onComplete);
-    env->DeleteGlobalRef(callback);
+
+ private:
+  std::weak_ptr<RendererProxy> p_;
+  const uint32_t generation_;
+};
+
+// `info`: the frame's times (FrameInfo.java); null: nothing was recorded, only animations go on.
+jint DrawFrame(JNIEnv* env, const RendererRef& ref, const int64_t* info) {
+  RendererProxy* p = ref.get();
+  p->generation++;
+  int64_t times[static_cast<int>(FrameInfoIndex::NumIndexes)] = {};
+  auto stamp = [&times](FrameInfoIndex i) { times[static_cast<int>(i)] = systemTime(SYSTEM_TIME_MONOTONIC); };
+  if (info) std::copy_n(info, android::uirenderer::UI_THREAD_FRAME_INFO_SIZE, times);
+  stamp(FrameInfoIndex::SyncQueued);
+  jobject surface = p->surface ? env->NewLocalRef(p->surface) : nullptr;
+  WindowSurface* s = surface ? Ptr<WindowSurface>(env->GetLongField(surface, gRenderer.surfaceNative)) : nullptr;
+  // (An ImageReader and OpenGL want the pixels in memory.)
+  bool onGpu = andropkg_gpu::Enabled() && (!s || (!s->isConsumer && !s->toGl));
+  CanvasContext::Target target;
+  target.gpu = onGpu ? andropkg_gpu::Context() : nullptr;
+  if (s) {
+    std::lock_guard<std::mutex> g(s->lock);
+    target.width = s->width;
+    target.height = s->height;
+    target.frameNumber = static_cast<int64_t>(s->frames) + 1;
   }
-  return drawn ? 0 : kSurfaceLost;
+  jint result;
+  bool drawn = false;
+  {
+    Drawing d;
+    stamp(FrameInfoIndex::SyncStart);
+    result = p->context.sync(info ? TreeInfo::MODE_FULL : TreeInfo::MODE_RT_ONLY, info, target);
+    if (p->frame && info) {
+      d.Unlock();
+      jobject callback = std::exchange(p->frame, nullptr);
+      if (!env->ExceptionCheck()) {
+        jobject commit = env->CallObjectMethod(callback, gRenderer.onFrame, result, jlong(target.frameNumber));
+        if (!env->ExceptionCheck() && commit) SetRef(env, &p->committed, commit);
+        env->DeleteLocalRef(commit);
+      }
+      env->DeleteGlobalRef(callback);
+      d.Lock();
+    }
+    stamp(FrameInfoIndex::IssueDrawCommandsStart);
+    if (s && !(result & CanvasContext::kDropped)) drawn = DrawInto(p, s, onGpu);
+  }
+  stamp(FrameInfoIndex::SwapBuffers);
+  if (drawn) PostFrame(s);
+  for (auto i : {FrameInfoIndex::SwapBuffersCompleted, FrameInfoIndex::FrameCompleted, FrameInfoIndex::GpuCompleted,
+                 FrameInfoIndex::CommandSubmissionCompleted, FrameInfoIndex::DisplayPresentTime}) {
+    stamp(i);
+  }
+  if (nsecs_t delay = p->context.nextFrameDelay(); delay >= 0 && !(result & CanvasContext::kDropped)) {
+    if (auto looper = android::Looper::getForThread()) {
+      constexpr nsecs_t kSoonest = 8 * 1000000LL;  // (one that is still being decoded is asked for again)
+      looper->sendMessageDelayed(std::max(delay, kSoonest), android::sp<NextFrame>::make(ref), android::Message(0));
+    }
+  }
+  if (!info) return result;
+
+  if (jobject consumer = drawn ? TakeSyncNext(s) : nullptr) {
+    jobject transaction = NewTransaction(env);
+    CallBack(env, &consumer, gRenderer.accept, transaction);
+    env->DeleteLocalRef(transaction);
+  }
+  CallBack(env, &p->committed, gRenderer.onCommit, jboolean(drawn));
+  CallBack(env, &p->completed, gRenderer.onComplete);
+  if (drawn) {
+    for (auto& o : p->context.observers) o->notify(times);
+  }
+  return result;
+}
+
+jint hr_syncAndDraw(JNIEnv* env, jclass, jlong proxy, jlongArray jinfo, jint size) {
+  int64_t info[android::uirenderer::UI_THREAD_FRAME_INFO_SIZE] = {};
+  static_assert(sizeof(jlong) == sizeof(int64_t));
+  env->GetLongArrayRegion(jinfo, 0, std::min<jint>(size, std::size(info)), reinterpret_cast<jlong*>(info));
+  RendererRef ref = *Ptr<RendererRef>(proxy);
+  return DrawFrame(env, ref, info);
+}
+
+void hr_setLightGeometry(JNIEnv*, jclass, jlong proxy, jfloat x, jfloat y, jfloat z, jfloat radius) {
+  Renderer(proxy)->context.setLightGeometry({x, y, z}, radius);
+}
+void hr_setLightAlpha(JNIEnv*, jclass, jlong proxy, jfloat ambient, jfloat spot) {
+  Renderer(proxy)->context.setLightAlpha(static_cast<uint8_t>(255 * ambient), static_cast<uint8_t>(255 * spot));
+}
+void hr_setForceDark(JNIEnv*, jclass, jlong proxy, jboolean on) { Renderer(proxy)->context.setForceDark(on); }
+void hr_setStopped(JNIEnv*, jclass, jlong proxy, jboolean on) { Renderer(proxy)->context.setStopped(on); }
+void hr_forceNext(JNIEnv*, jclass, jlong proxy) { Renderer(proxy)->force = true; }
+jfloat hr_setColorMode(JNIEnv*, jclass, jlong, jint) { return 1; }  // (the picture is sRGB)
+void hr_stopDrawing(JNIEnv*, jclass, jlong proxy) { Renderer(proxy)->context.stopDrawing(); }
+void hr_destroyResources(JNIEnv*, jclass, jlong proxy) {
+  Drawing d;
+  Renderer(proxy)->context.destroyHardwareResources();
+}
+void hr_registerNode(JNIEnv*, jclass, jlong root, jlong node) {
+  Ptr<RootRenderNode>(root)->attachAnimatingNode(Ptr<RenderNode>(node));
+}
+void hr_registerVector(JNIEnv*, jclass, jlong root, jlong animator) {
+  Ptr<RootRenderNode>(root)->addVectorDrawableAnimator(Ptr<android::uirenderer::PropertyValuesAnimatorSet>(animator));
+}
+void hr_addNode(JNIEnv*, jclass, jlong proxy, jlong node, jboolean front) {
+  Renderer(proxy)->context.addRenderNode(Ptr<RenderNode>(node), front);
+}
+void hr_removeNode(JNIEnv*, jclass, jlong proxy, jlong node) {
+  Drawing d;
+  Renderer(proxy)->context.removeRenderNode(Ptr<RenderNode>(node));
+}
+void hr_addObserver(JNIEnv*, jclass, jlong proxy, jlong observer) {
+  Renderer(proxy)->context.observers.emplace_back(Ptr<android::uirenderer::FrameMetricsObserver>(observer));
+}
+void hr_removeObserver(JNIEnv*, jclass, jlong proxy, jlong observer) {
+  auto& all = Renderer(proxy)->context.observers;
+  all.erase(std::remove(all.begin(), all.end(), Ptr<android::uirenderer::FrameMetricsObserver>(observer)), all.end());
 }
 jobject hr_createHardwareBitmap(JNIEnv* env, jclass, jlong node, jint width, jint height) {
   return android::andropkg_render_node_bitmap(env, node, width, height);
@@ -3020,7 +3293,7 @@ struct {
   jfieldID tvUpdateLayer, tvUpdateSurface, tvOpaque;  // booleans
   jfieldID tvNativeWindow;     // TextureView.mNativeWindow (lockCanvas' window: the texture's buffer)
   jmethodID onAvailable, onUpdated;  // SurfaceTextureListener.onSurfaceTextureAvailable, ...Updated
-  jmethodID getWidth, getHeight;
+  jmethodID getWidth, getHeight, isHardware;
   jfieldID matrixNative;       // Matrix.native_instance
 } gTex;
 
@@ -3405,6 +3678,45 @@ jobject tv_getBitmap(JNIEnv* env, jobject view, jobject bitmap) {
   return bitmap;
 }
 
+// A TextureView in a display list: whatever its latest frame is when that is played, with the
+// transform that the view has then.
+class TextureFrame : public SkDrawable {
+ public:
+  TextureFrame(JNIEnv* env, jobject texture, jobject matrix, int w, int h)
+      : texture_(env->NewWeakGlobalRef(texture)), matrix_(matrix ? env->NewWeakGlobalRef(matrix) : nullptr), w_(w), h_(h) {}
+  ~TextureFrame() override {
+    JNIEnv* env = android::AndroidRuntime::getJNIEnv();
+    if (!env) return;
+    env->DeleteWeakGlobalRef(texture_);
+    if (matrix_) env->DeleteWeakGlobalRef(matrix_);
+  }
+
+ protected:
+  SkRect onGetBounds() override { return SkRect::MakeIWH(w_, h_); }
+  void onDraw(SkCanvas* canvas) override {
+    JNIEnv* env = android::AndroidRuntime::getJNIEnv();
+    if (!env) return;
+    jobject texture = env->NewLocalRef(texture_), matrix = matrix_ ? env->NewLocalRef(matrix_) : nullptr;
+    if (TextureRef t{env, texture}) {
+      Dropped dropped;
+      WindowSurface::Placement placement;
+      if (sk_sp<SkImage> image = LatestFrame(t->surface, canvas->recordingContext() == nullptr, &placement, &dropped)) {
+        SkAutoCanvasRestore restore(canvas, true);
+        if (auto* m = matrix ? reinterpret_cast<SkMatrix*>(env->GetLongField(matrix, gTex.matrixNative)) : nullptr) {
+          canvas->concat(*m);
+        }
+        DrawPlaced(canvas, image, placement, SkRect::MakeIWH(w_, h_), nullptr);
+      }
+    }
+    env->DeleteLocalRef(texture);
+    env->DeleteLocalRef(matrix);
+  }
+
+ private:
+  jweak texture_, matrix_;
+  int w_, h_;
+};
+
 void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
   int w = env->CallIntMethod(view, gTex.getWidth), h = env->CallIntMethod(view, gTex.getHeight);
   if (w <= 0 || h <= 0) return;
@@ -3459,9 +3771,16 @@ void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
       if (!TextureRef(env, st)) return;  // released by it
     }
   }
-  env->DeleteLocalRef(st);
   SkCanvas* sk = android::andropkg_skcanvas_of(env, canvas);
   if (!t || !sk) return;
+  if (env->CallBooleanMethod(canvas, gTex.isHardware)) {  // it is recorded
+    jobject matrix = env->GetObjectField(view, gTex.tvMatrix);
+    sk_sp<SkDrawable> frame(new TextureFrame(env, st, matrix, w, h));
+    sk->drawDrawable(frame.get());
+    env->DeleteLocalRef(matrix);
+    return;
+  }
+  env->DeleteLocalRef(st);
   Dropped dropped;
   WindowSurface::Placement placement;
   sk_sp<SkImage> image = LatestFrame(t->surface, sk->recordingContext() == nullptr, &placement, &dropped);
@@ -3557,6 +3876,7 @@ void RegisterSurfaceTexture(JNIEnv* env) {
   jclass view = env->FindClass("android/view/View");
   gTex.getWidth = env->GetMethodID(view, "getWidth", "()I");
   gTex.getHeight = env->GetMethodID(view, "getHeight", "()I");
+  gTex.isHardware = env->GetMethodID(env->FindClass("android/graphics/Canvas"), "isHardwareAccelerated", "()Z");
   jclass lst = env->FindClass("android/view/TextureView$SurfaceTextureListener");
   gTex.onAvailable = env->GetMethodID(lst, "onSurfaceTextureAvailable", "(Landroid/graphics/SurfaceTexture;II)V");
   gTex.onUpdated = env->GetMethodID(lst, "onSurfaceTextureUpdated", "(Landroid/graphics/SurfaceTexture;)V");
@@ -3589,9 +3909,6 @@ int register_andropkg_window(JNIEnv* env) {
   register_andropkg_software_render_node(env);
   ZeroFillNatives(env, "android/graphics/HardwareRenderer");
   register_android_view_ThreadedRenderer(env);  // the process-wide config natives, as before
-  jclass rn = env->FindClass("android/graphics/RenderNode");
-  gRenderNodeClass = static_cast<jclass>(env->NewGlobalRef(rn));
-  gRenderNodeCreate = env->GetStaticMethodID(rn, "nCreate", "(Ljava/lang/String;)J");
   static const JNINativeMethod kHardwareRenderer[] = {
       M("nCreateRootRenderNode", "()J", hr_createRootRenderNode),
       M("nCreateProxy", "(ZJ)J", hr_createProxy),
@@ -3599,13 +3916,29 @@ int register_andropkg_window(JNIEnv* env) {
       M("nSetSurface", "(JLandroid/view/Surface;Z)V", hr_setSurface),
       M("nDestroy", "(JJ)V", hr_destroy),
       M("nSyncAndDrawFrame", "(J[JI)I", hr_syncAndDraw),
+      M("nSetLightGeometry", "(JFFFF)V", hr_setLightGeometry),
+      M("nSetLightAlpha", "(JFF)V", hr_setLightAlpha),
+      M("nSetForceDark", "(JZ)V", hr_setForceDark),
+      M("nSetStopped", "(JZ)V", hr_setStopped),
+      M("nForceDrawNextFrame", "(J)V", hr_forceNext),
+      M("nSetColorMode", "(JI)F", hr_setColorMode),
+      M("nStopDrawing", "(J)V", hr_stopDrawing),
+      M("nDestroyHardwareResources", "(J)V", hr_destroyResources),
+      M("nRegisterAnimatingRenderNode", "(JJ)V", hr_registerNode),
+      M("nRegisterVectorDrawableAnimator", "(JJ)V", hr_registerVector),
+      M("nAddRenderNode", "(JJZ)V", hr_addNode),
+      M("nRemoveRenderNode", "(JJ)V", hr_removeNode),
+      M("nAddObserver", "(JJ)V", hr_addObserver),
+      M("nRemoveObserver", "(JJ)V", hr_removeObserver),
+      M("nSetFrameCallback", "(JLandroid/graphics/HardwareRenderer$FrameDrawingCallback;)V", hr_setFrameCallback),
       M("nSetFrameCommitCallback", "(JLandroid/graphics/HardwareRenderer$FrameCommitCallback;)V", hr_setCommitCallback),
       M("nSetFrameCompleteCallback", "(JLandroid/graphics/HardwareRenderer$FrameCompleteCallback;)V", hr_setCompleteCallback),
       M("nCreateHardwareBitmap", "(JII)Landroid/graphics/Bitmap;", hr_createHardwareBitmap),
       M("nCopySurfaceInto", "(Landroid/view/Surface;IIIILandroid/graphics/HardwareRenderer$CopyRequest;)V", hr_copySurfaceInto),
   };
-  gRenderer.canvas = static_cast<jclass>(env->NewGlobalRef(env->FindClass("android/graphics/Canvas")));
-  gRenderer.canvasCtor = env->GetMethodID(gRenderer.canvas, "<init>", "()V");
+  gRenderer.onFrame = env->GetMethodID(env->FindClass("android/graphics/HardwareRenderer$FrameDrawingCallback"),
+                                       "onFrameDraw", "(IJ)Landroid/graphics/HardwareRenderer$FrameCommitCallback;");
+  gRenderer.accept = env->GetMethodID(env->FindClass("java/util/function/Consumer"), "accept", "(Ljava/lang/Object;)V");
   gRenderer.surfaceNative = env->GetFieldID(env->FindClass("android/view/Surface"), "mNativeObject", "J");
   gRenderer.onCommit = env->GetMethodID(env->FindClass("android/graphics/HardwareRenderer$FrameCommitCallback"),
                                         "onFrameCommit", "(Z)V");
@@ -3669,6 +4002,9 @@ int register_andropkg_window(JNIEnv* env) {
       M("nativeUpdate", "(JJJJI)V", bbq_update),
       M("nativeIsSameSurfaceControl", "(JJ)Z", bbq_isSameSurfaceControl),
       M("nativeMergeWithNextTransaction", "(JJJ)V", bbq_mergeWithNext),
+      M("nativeSyncNextTransaction", "(JLjava/util/function/Consumer;Z)Z", bbq_syncNext),
+      M("nativeClearSyncTransaction", "(J)V", bbq_clearSync),
+      M("nativeGatherPendingTransactions", "(JJ)Landroid/view/SurfaceControl$Transaction;", bbq_gatherPending),
   };
   static const JNINativeMethod kSurface[] = {
       M("nativeIsValid", "(J)Z", s_isValid),

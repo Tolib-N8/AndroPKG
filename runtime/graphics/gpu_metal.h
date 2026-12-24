@@ -73,6 +73,10 @@ struct Buffers {
   SkSurface* Back(int width, int height);
   /// The back buffer's image becomes the front; the buffers swap.
   sk_sp<SkImage> Swap();
+  /// Every Swap() of the process has a number, 1 and up: the last one here, and the one with
+  /// which the back buffer got what it has now (0: it has nothing).
+  uint64_t Last() const;
+  uint64_t BackDrawn() const;
   struct Impl;
   Impl* impl;
 };

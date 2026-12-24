@@ -259,7 +259,7 @@ final class WindowManagerImpl {
             if (outSizeCompatScale != null && outSizeCompatScale.length > 0) outSizeCompatScale[0] = 1f;
             // ADD_OKAY, and the window is visible (the activity is in front).
             Class<?> g = Hidden.cls("android.view.WindowManagerGlobal");
-            return (int) Hidden.getField(g, "ADD_FLAG_APP_VISIBLE")
+            return (int) Hidden.getField(g, "ADD_FLAG_APP_VISIBLE") | (int) Hidden.getField(g, "ADD_FLAG_USE_BLAST")
                     | (touchMode ? (int) Hidden.getField(g, "ADD_FLAG_IN_TOUCH_MODE") : 0);
         }
 
@@ -331,6 +331,13 @@ final class WindowManagerImpl {
                 updateBars();  // (the first window: the host can be told now)
             }
             return result;
+        }
+
+        /** The same from a window that has worked out its frame by itself (as place does) and waits for nothing. */
+        public void relayoutAsync(Object window, Object attrs, int requestedWidth, int requestedHeight, int viewVisibility,
+                int flags, int seq, int lastSyncSeqId) {
+            relayout(window, attrs, requestedWidth, requestedHeight, viewVisibility, flags, seq, lastSyncSeqId,
+                    null, null, null, null, null, null);
         }
 
         /** The window's frame, exactly as WMS computes it (WindowLayout is shared with the client). */

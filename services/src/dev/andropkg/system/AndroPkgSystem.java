@@ -123,9 +123,11 @@ public final class AndroPkgSystem {
         Hidden.newInstance(Hidden.cls("com.android.internal.logging.AndroidConfig"));
         System.setProperty("http.agent", (String) Hidden.callStatic(
                 Hidden.cls("com.android.internal.os.RuntimeInit"), "getDefaultUserAgent"));
-        // Software rendering: windows draw through Surface.lockCanvas() into CPU buffers until
-        // hwui's GPU pipeline (RenderThread over Metal) is ported.
-        Hidden.setStaticField(Hidden.cls("android.view.ThreadedRenderer"), "sRendererEnabled", false);
+        // Views record what they draw into display lists (ThreadedRenderer), or, to compare, draw
+        // it anew into each frame (Surface.lockCanvas), as for an app that asks for no acceleration.
+        if (System.getenv("ANDROPKG_SOFTWARE_VIEWS") != null) {
+            Hidden.setStaticField(Hidden.cls("android.view.ThreadedRenderer"), "sRendererEnabled", false);
+        }
         parsePackage();
         // The app's APKs, for /proc/self/maps (ndk-libs linker.c): on Android they are mapped
         // (ART maps the dex files from them), and integrity checks find their APK there.
