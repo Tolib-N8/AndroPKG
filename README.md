@@ -173,6 +173,7 @@ scripts/test-mac.sh              # every test app, with pixel checks
 scripts/runner-ios.sh --apk hello                    # a test app
 ANDROPKG_INTERACTIVE=1 scripts/runner-ios.sh --apk <name>
 #   ^ your own APK: build/apps-ext/<name>.apk (gitignored)
+scripts/runner-sim.sh hello                          # a test app in the iOS Simulator: iOS's own screens
 
 # 5. One Android app as its own iOS app: name, launcher icon, preverified classes
 scripts/convert-ipa.sh path/to/app.apk -o app.ipa --install
