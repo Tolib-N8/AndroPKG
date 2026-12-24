@@ -227,7 +227,7 @@ enum Load { kByPage, kByApp, kErrorPage };
   jlong window;           // below: where the window shows it, as told last (@synchronized)
   andropkg_graphics::WebRect seen;
   std::vector<andropkg_graphics::WebRect> covers;
-  dispatch_block_t finish;  // the page has loaded; told once its title is known
+  dispatch_block_t finish;  // the page has loaded; told once its scripts have run and its title is known
   NSMutableDictionary<NSString*, WKFrameInfo*>* frames;  // those in the page that have sent messages (Messages.java)
   bool gone;
 }
@@ -240,7 +240,8 @@ static NSHashTable<APWebView*>* gAll;
 
 - (void)send:(int)event n:(jlong)n args:(NSArray*)args {
   if (gone) return;
-  if (finish && event != kTitle) {
+  // (what comes only after the page that has finished: the next one, or the end)
+  if (finish && (event == kStarted || event == kCommitted || event == kError || event == kCrashed || event == kClose)) {
     dispatch_block_t f = finish;
     finish = nil;
     f();
@@ -539,11 +540,18 @@ static NSHashTable<APWebView*>* gAll;
   if ([self ofErrorPage:n]) return [self errorPageCame];
   NSArray* args = @[ OrNull(w.URL.absoluteString) ];
   [self titled];
-  if (title) return [self send:kFinished n:0 args:args];
-  // (WebKit tells the title later than this. On Android it is there first.)
+  // WebKit can say so while the document is still "interactive", before its module scripts have run;
+  // on Android the load event has been by then. The title is there first, too (WebKit tells it later).
   __weak APWebView* me = self;
   dispatch_block_t told = finish = ^{ [me send:kFinished n:0 args:args]; };
-  [w evaluateJavaScript:@"document.title" completionHandler:^(id t, NSError*) {
+  NSString* complete = @"if (document.readyState !== 'complete')"
+                        "  await new Promise(done => {"
+                        "    addEventListener('load', () => setTimeout(done, 0), {once: true});"
+                        "    setTimeout(done, 3000);"
+                        "  });"
+                        "return document.title;";
+  [w callAsyncJavaScript:complete arguments:nil inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
+       completionHandler:^(id t, NSError*) {
     APWebView* v = me;
     if (!v || v->finish != told) return;
     v->finish = nil;
