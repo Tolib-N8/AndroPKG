@@ -37,6 +37,8 @@ final class SettingsProvider {
         Map<String, String> secure = table("secure");
         secure.put("user_setup_complete", "1");
         secure.put("default_input_method", "");
+        secure.put("tts_default_synth", Speech.PACKAGE);
+        secure.put("voice_recognition_service", Speech.EARS.flattenToString());
         Map<String, String> system = table("system");
         system.put("screen_brightness", "128");
         system.put("haptic_feedback_enabled", "1");

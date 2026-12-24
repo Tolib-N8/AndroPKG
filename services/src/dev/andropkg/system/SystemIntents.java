@@ -81,9 +81,10 @@ final class SystemIntents {
             MESSAGES = {"com.android.messaging", "com.android.messaging.ui.conversation.LaunchConversationActivity", "Messages"},
             MAPS = {"com.android.maps", "com.android.maps.MapsActivity", "Maps"},
             LINKS = {"com.android.links", "com.android.links.LinkActivity", "iOS"},
+            SPEECH = {Speech.PACKAGE, Speech.PACKAGE + ".SpeechActivity", "iOS"},
             INSTALLER = {"com.android.packageinstaller", "com.android.packageinstaller.InstallStart", "Package installer"};
     private static final List<String[]> APPS =
-            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, INSTALLER);
+            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, SPEECH, INSTALLER);
 
     private static String[] appFor(Intent intent, String type) {
         String a = intent.getAction();
@@ -121,6 +122,7 @@ final class SystemIntents {
                 break;
         }
         if (PackageInstallerScreen.takes(intent, type)) app = INSTALLER;
+        if (Speech.takes(intent)) app = SPEECH;
         // An app may name the activity it found before (queryIntentActivities); another package
         // is an app that is not installed.
         String named = namedPackage(intent);

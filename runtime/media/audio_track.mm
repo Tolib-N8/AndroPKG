@@ -36,6 +36,7 @@ void andropkg_bind_device(JNIEnv* env, jclass c);  // device.mm
 void andropkg_bind_legacy_camera(JNIEnv* env, jclass c);  // legacy_camera.cc
 void andropkg_bind_nsd(JNIEnv* env, jclass c);  // service_discovery.cc
 void andropkg_bind_bluetooth(JNIEnv* env, jclass c);  // bluetooth.mm
+void andropkg_bind_speech(JNIEnv* env, jclass c);  // speech.mm
 
 namespace {
 
@@ -789,6 +790,10 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
   if (jclass b = LoadServicesClass(env, "dev.andropkg.system.BluetoothImpl")) {
     andropkg_bind_bluetooth(env, b);  // (bluetooth.mm)
     env->DeleteLocalRef(b);
+  }
+  if (jclass s = LoadServicesClass(env, "dev.andropkg.system.Speech")) {
+    andropkg_bind_speech(env, s);  // (speech.mm)
+    env->DeleteLocalRef(s);
   }
   InstallRemoteCommands();
   env->CallStaticVoidMethod(c, env->GetStaticMethodID(c, "onHostReady", "()V"));

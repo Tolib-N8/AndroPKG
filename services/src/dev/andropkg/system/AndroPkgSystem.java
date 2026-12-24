@@ -401,6 +401,8 @@ public final class AndroPkgSystem {
         services.put("bluetooth_manager", LocalService.create("android.bluetooth.IBluetoothManager", new BluetoothImpl.Manager()));
         services.put("servicediscovery", LocalService.create("android.net.nsd.INsdManager", new NsdManagerImpl()));
         services.put("audio", LocalService.create("android.media.IAudioService", new AudioServiceImpl()));
+        services.put("speech_recognition", LocalService.create("android.speech.IRecognitionServiceManager", new Speech.Recognizers()));
+        services.put("texttospeech", LocalService.create("android.speech.tts.ITextToSpeechManager", new Speech.Voices()));
         services.put("uri_grants", LocalService.create("android.app.IUriGrantsManager", new DocumentsImpl.UriGrants()));
         services.put("media.camera", LocalService.create("android.hardware.ICameraService", CameraServiceImpl.INSTANCE));
         services.put("media_session", LocalService.create("android.media.session.ISessionManager", mediaSessions));
@@ -630,6 +632,7 @@ public final class AndroPkgSystem {
             return stack.requestPermissions(intent, resultTo, resultWho, requestCode) ? 0 : -92;
         }
         // Links, sharing, documents -> Safari, the share sheet, Files.
+        if (Speech.start(intent, resultTo, resultWho, requestCode, stack)) return 0;
         if (SystemIntents.start(intent, type, resultTo, resultWho, requestCode)) return 0;
         // Another installed app (an app store's "Open", getLaunchIntentForPackage): the
         // host switches to it.
@@ -758,6 +761,7 @@ public final class AndroPkgSystem {
             if (dev.andropkg.system.webview.WebViews.PACKAGE.equals(pkg)) {
                 return dev.andropkg.system.webview.WebViews.packageInfo();  // the WebView "package"
             }
+            if (Speech.PACKAGE.equals(pkg)) return Speech.packageInfo();
             PackageInfo system = SystemIntents.packageInfo(pkg);  // (AppAuth looks at the browser's)
             if (system != null) return system;
             PackageInfo other = PackageInstallerImpl.packageInfo(pkg, flags);  // an app the launcher has
@@ -770,6 +774,7 @@ public final class AndroPkgSystem {
 
         public ApplicationInfo getApplicationInfo(String pkg, long flags, int userId) {
             if (appInfo.packageName.equals(pkg)) return appInfo;
+            if (Speech.PACKAGE.equals(pkg)) return Speech.applicationInfo();
             PackageInfo pi = SystemIntents.packageInfo(pkg);
             if (pi == null) pi = PackageInstallerImpl.packageInfo(pkg, flags);
             return pi != null ? pi.applicationInfo : null;
@@ -812,6 +817,61 @@ public final class AndroPkgSystem {
 
         public ActivityInfo getReceiverInfo(ComponentName c, long flags, int userId) {
             return find(AndroPkgSystem.<ActivityInfo>infos("receivers"), c);
+        }
+
+        public Object queryIntentServices(Intent intent, String type, long flags, int userId) {
+            List<android.content.pm.ResolveInfo> list = query("services", intent, type);
+            android.content.pm.ResolveInfo speech = Speech.resolve(intent);
+            if (speech != null) list.add(speech);
+            return Hidden.newInstance(Hidden.cls("android.content.pm.ParceledListSlice"), list);
+        }
+
+        public android.content.pm.ResolveInfo resolveService(Intent intent, String type, long flags, int userId) {
+            List<android.content.pm.ResolveInfo> list = query("services", intent, type);
+            return list.isEmpty() ? Speech.resolve(intent) : list.get(0);
+        }
+
+        public Object queryIntentReceivers(Intent intent, String type, long flags, int userId) {
+            return Hidden.newInstance(Hidden.cls("android.content.pm.ParceledListSlice"), query("receivers", intent, type));
+        }
+
+        /** The app's own services or receivers for the intent, the highest priority first. */
+        @SuppressWarnings("unchecked")
+        private static List<android.content.pm.ResolveInfo> query(String kind, Intent intent, String type) {
+            List<android.content.pm.ResolveInfo> list = new java.util.ArrayList<>();
+            Intent i = intent.getSelector() != null ? intent.getSelector() : intent;
+            ComponentName c = i.getComponent();
+            if (!appInfo.packageName.equals(c != null ? c.getPackageName() : i.getPackage() != null ? i.getPackage() : appInfo.packageName)) {
+                return list;
+            }
+            for (Object component : components(kind)) {
+                android.content.pm.ComponentInfo info = (android.content.pm.ComponentInfo) Hidden.getField(component, "info");
+                android.content.IntentFilter filter = null;
+                int match = 0;
+                if (c != null) {
+                    if (!info.name.equals(c.getClassName())) continue;
+                } else {
+                    for (Object f : (List<Object>) Hidden.getField(component, "intents")) {
+                        match = ((android.content.IntentFilter) f).match(i.getAction(), type != null ? type : i.getType(),
+                                i.getScheme(), i.getData(), i.getCategories(), TAG);
+                        if (match < 0) continue;
+                        filter = (android.content.IntentFilter) f;
+                        break;
+                    }
+                    if (filter == null) continue;
+                }
+                info.applicationInfo = appInfo;
+                android.content.pm.ResolveInfo r = new android.content.pm.ResolveInfo();
+                if (info instanceof android.content.pm.ServiceInfo) r.serviceInfo = (android.content.pm.ServiceInfo) info;
+                else r.activityInfo = (ActivityInfo) info;
+                r.filter = filter;
+                r.match = match;
+                r.priority = filter != null ? filter.getPriority() : 0;
+                r.isDefault = filter == null || filter.hasCategory(Intent.CATEGORY_DEFAULT);
+                list.add(r);
+            }
+            list.sort((a, b) -> b.priority - a.priority);
+            return list;
         }
 
         public android.content.pm.ProviderInfo resolveContentProvider(String authority, long flags, int userId) {

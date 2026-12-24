@@ -211,6 +211,12 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Being a Bluetooth device oneself: `BluetoothGattServer` (reads, long and prepared writes,
   notifications) and advertising of services, the name or an iBeacon, which is all that iOS sends.
   Classic Bluetooth is not open to iOS apps.
+- ✅ Speech: `TextToSpeech` with iOS's voices (each language and voice, speed and pitch, words as
+  they are said, files), `SpeechRecognizer` and `RecognizerIntent`'s dialog on iOS's recognizer,
+  behind iOS's permission.
+- ✅ Apps find their own services and receivers through the package manager
+  (`queryIntentServices`, `resolveService`, `queryBroadcastReceivers`), which libraries such as
+  Firebase's and media sessions' look for.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
 ## ⏳ M6: Performance, phase 2

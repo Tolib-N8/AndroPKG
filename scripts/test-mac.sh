@@ -22,7 +22,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   # POSIX sh: "VAR=x run ..." assignments outlive the function call; reset them per test.
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
-        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH \
+        ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH ANDROPKG_TEST_SPEECH \
         ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_TEST_LAYERS ANDROPKG_LINK ANDROPKG_NO_GPU
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
@@ -467,6 +467,25 @@ for want in "resolver resolved .* attributes={empty=, path=/a b, raw=..ф} host=
 done
 grep -qE "\[nearby\] (WRONG|FAILED)" "$log/nearby.log" && fail "nearby: see WRONG/FAILED" nearby
 echo "ok   nearby checks"
+# Speech: iOS's voices as TextToSpeech's engine (their words as they are said, a stop, files that are
+# shorter when they speak faster), without a sound; SpeechRecognizer and the dialog of
+# RecognizerIntent with a pretend recognizer, and when nobody says anything. What an app finds of its
+# own services and receivers through the package manager.
+ANDROPKG_TEST_SPEECH="hello big world" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run speech "\[speech\] done" $(apk speech)
+for want in 'queries: Parts\$High0,Parts\$Low-500 best=Parts\$High0 meta=low receivers=Parts\$Heard0 by name=Parts\$Low0 none=0 elsewhere=0' \
+    "engine: status=0 engines=1 default=true voices>5=true voice=true" "languages: 1,1,0,0,-2, set=0 ru_RU set=1 en_GB voice=0 true english=1" \
+    "speak: start a, range 0-5, range 6-9, range 10-15, done a, start b, done b speaking=true" \
+    "stop: began=true stopped=true speaking=false" "file: seconds=true twice as fast=true" "old check: result=1 eng-USA=true" \
+    "recognizer: available=true dialog=1 heard: ready, sound, begins, .*\[hello big world\], ends, results \[hello big world, HELLO BIG WORLD\] 2" \
+    "one result: ready, sound, begins, ends, results \[hello big world\] 1" "no such language: error 12" "cancelled: ready, sound(, begins)?$" \
+    "from a file: ready, .*results \[hello big world, HELLO BIG WORLD\] 2" "dialog: result=-1 \[hello big world, HELLO BIG WORLD\]"; do
+  grep -qE "\[speech\] $want" "$log/speech.log" || fail "speech: $want" speech
+done
+ANDROPKG_TEST_SPEECH="" ANDROPKG_TEST_SCRIPT="wait 90000; exit" run speech-silence "\[speech\] done" $(apk speech)
+for want in "recognizer: .* heard: ready, sound, error 6" "from a file: ready, sound, error 6" "dialog: result=1 null"; do
+  grep -qE "\[speech\] $want" "$log/speech-silence.log" || fail "speech: $want" speech-silence
+done
+echo "ok   speech checks"
 # Bluetooth LE with pretend devices: scans (all, first match, batches, an intent), discovery, a bond,
 # a connection with everything a GATT client does, a device that hangs up; a later launch knows the
 # device and stays with it (autoConnect). The app as a device: it advertises a service of its own,

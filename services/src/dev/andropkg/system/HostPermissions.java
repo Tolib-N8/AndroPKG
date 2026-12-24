@@ -13,9 +13,10 @@ import java.util.List;
 final class HostPermissions {
     static final String CAMERA = "android.permission.CAMERA", MICROPHONE = "android.permission.RECORD_AUDIO",
             LOCATION = "android.permission.ACCESS_COARSE_LOCATION", PRECISE_LOCATION = "android.permission.ACCESS_FINE_LOCATION",
-            NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS", BLUETOOTH = "android.permission.BLUETOOTH_CONNECT";
+            NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS", BLUETOOTH = "android.permission.BLUETOOTH_CONNECT",
+            SPEECH = "dev.andropkg.permission.SPEECH_RECOGNITION";  // (only iOS has it)
     private static final String[] KINDS =  // andropkg_permissions::Kind
-            {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION, NOTIFICATIONS, BLUETOOTH};
+            {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION, NOTIFICATIONS, BLUETOOTH, SPEECH};
 
     private static final List<List<Runnable>> waiting = new ArrayList<>();
     static {
@@ -34,7 +35,7 @@ final class HostPermissions {
         int kind = kindOf(name);
         // (Before Android 6, permissions came with the installation; such an app never asks, and
         // iOS does when it opens the camera or the microphone.)
-        if (kind < 0 || AndroPkgSystem.appInfo.targetSdkVersion < 23) return 0;
+        if (kind < 0 || (kind != 6 && AndroPkgSystem.appInfo.targetSdkVersion < 23)) return 0;
         // (Before Android 12, Bluetooth came with the installation.)
         if (kind == 5 && AndroPkgSystem.appInfo.targetSdkVersion < 31) return 0;
         // (Before Android 13 an app may show notifications unless the user has said no.)

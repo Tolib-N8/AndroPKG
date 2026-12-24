@@ -88,6 +88,8 @@
 		<string>_companion-link._tcp</string>
 		<string>_FC9F5ED42C8A._tcp</string>
 	</array>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>The Android app wants to understand what you say.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>The Android app wants to record sound.</string>
 	<!-- "Save Image" in the share sheet. -->
