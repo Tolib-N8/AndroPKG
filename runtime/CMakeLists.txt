@@ -392,4 +392,9 @@ if(TARGET dex2oat_main)
                  $<TARGET_OBJECTS:libart-disassembler> $<TARGET_OBJECTS:libvixl>)
   target_link_libraries(dex2oat PRIVATE andropkg_art z)
   set_target_properties(dex2oat PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
+
+  # profman: which methods dex2oat compiles.
+  add_executable(profman $<TARGET_OBJECTS:profman_main>)
+  target_link_libraries(profman PRIVATE andropkg_art z)
+  set_target_properties(profman PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
 endif()

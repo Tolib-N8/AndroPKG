@@ -242,14 +242,15 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
     calls run 3 to 18 times faster than in the interpreter.
   - ✅ The Java library (a jar of the boot class path is compiled on its own, with no boot image):
     30 MB of code; a hash map test runs 23 times faster.
-  - ✅ The Android framework and andropkg's services (`scripts/aot-boot.sh`): all 35 jars, 146 MB of
-    code. All app tests pass on the Mac with everything compiled; a small app's launch takes about half
-    the processor time.
+  - ✅ The Android framework and andropkg's services (`scripts/aot-boot.sh`). Only what apps use is
+    compiled, as on a phone: the methods of Android's own boot image profiles and 9,200 more that
+    our test apps ran (`scripts/aot-profile.sh`): 23 MB in 12 files; all 35 jars whole are 146 MB
+    and no faster.
   - ✅ On the iPhone (`ANDROPKG_AOT=1 scripts/runner-ios.sh --apk <name>`): a test app shows its first
-    frame in 0.34 s instead of 0.45, scrolling a list takes 1.0 ms of the main thread for a frame
+    frame in 0.28 s instead of 0.44, scrolling a list takes 1.0 ms of the main thread for a frame
     instead of 2.0; loops, arithmetic and maps run 5 to 37 times faster, strings twice.
-  - ⏳ Less code (146 MB now, 84 of them `framework.jar`): only what apps use, from a profile. The VM
-    itself starts 60 ms later, because it opens 35 files.
+  - ⏳ On by default, and in the IPAs of converted apps. Large apps by their own profiles
+    (`assets/dexopt/baseline.prof`), not whole.
   - ⏳ Apps compiled where they are installed.
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
 - ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays

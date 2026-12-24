@@ -30,10 +30,10 @@ if [ -z "${ANDROPKG_NO_PREVERIFY:-}" ]; then
     done
   fi
 fi
-# ANDROPKG_AOT=1: the framework, the services and the app as machine code (about 150 MB more).
+# ANDROPKG_AOT=1: the framework, the services and the app as machine code (about 25 MB more).
 if [ -n "${ANDROPKG_AOT:-}" ]; then
   fw="$root/build/aot/ios-root/system/framework/oat/arm64/framework.odex"
-  if [ ! -f "$fw" ] || [ "$root/build/runtime-macos/dex2oat" -nt "$fw" ]; then
+  if [ ! -f "$fw" ] || [ "$root/build/runtime-macos/dex2oat" -nt "$fw" ] || [ "$root/runtime/aot/methods.txt" -nt "$fw" ]; then
     "$root/scripts/aot-boot.sh" --platform ios -o "$root/build/aot/ios-root" >/dev/null
   fi
 fi

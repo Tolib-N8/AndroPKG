@@ -31,14 +31,16 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
 run hello "^done" -cp build/tests/hello/classes.dex Hello
 # The same program interpreted and compiled ahead of time (tests/aot): the output must be the same.
 (export ANDROPKG_NO_AOT=1; run aot-interpreted "^aot ok" -cp build/tests/aot/classes.dex AotTest)
-mkdir -p build/tests/aot-compiled
-cp build/tests/aot/classes.dex build/tests/aot-compiled/classes.dex
-ANDROPKG_BCP=full scripts/aot-compile.sh -o build/tests/aot-compiled/oat/arm64 "$root/build/tests/aot-compiled/classes.dex"
-run aot-compiled "^aot ok" -verbose:oat -cp "$root/build/tests/aot-compiled/classes.dex" AotTest checks 10
-grep -q "classes.odex is kOatUpToDate" "$log/aot-compiled.log" || fail "aot: the compiled code was not used" aot-compiled
-for f in interpreted compiled; do grep "^check " "$log/aot-$f.log" | sort -u >"$log/aot-$f.txt"; done
-cmp -s "$log/aot-interpreted.txt" "$log/aot-compiled.txt" || fail "aot: the results differ" aot-compiled
-echo "ok   aot results"
+if [ -z "${ANDROPKG_NO_AOT:-}" ]; then  # (scripts/aot-profile.sh runs all of this interpreted)
+  mkdir -p build/tests/aot-compiled
+  cp build/tests/aot/classes.dex build/tests/aot-compiled/classes.dex
+  ANDROPKG_BCP=full scripts/aot-compile.sh -o build/tests/aot-compiled/oat/arm64 "$root/build/tests/aot-compiled/classes.dex"
+  run aot-compiled "^aot ok" -verbose:oat -cp "$root/build/tests/aot-compiled/classes.dex" AotTest checks 10
+  grep -q "classes.odex is kOatUpToDate" "$log/aot-compiled.log" || fail "aot: the compiled code was not used" aot-compiled
+  for f in interpreted compiled; do grep "^check " "$log/aot-$f.log" | sort -u >"$log/aot-$f.txt"; done
+  cmp -s "$log/aot-interpreted.txt" "$log/aot-compiled.txt" || fail "aot: the results differ" aot-compiled
+  echo "ok   aot results"
+fi
 run looper "looper done" -cp build/tests/looper/classes.dex LooperTest
 run resources "resources ok" -cp build/tests/resources/classes.dex ResourcesTest
 apk() { echo -Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 -cp build/services/services.dex \

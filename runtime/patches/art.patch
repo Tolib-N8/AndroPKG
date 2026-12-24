@@ -1178,7 +1178,7 @@ index 2deb5ef..d6b3407 100644
        *needs_native_bridge = true;
        handle = NativeBridgeLoadLibrary(path_arg, RTLD_NOW);
 diff --git a/openjdkjvm/OpenjdkJvm.cc b/openjdkjvm/OpenjdkJvm.cc
-index da6fc85..4df2685 100644
+index da6fc85..44c0bf5 100644
 --- a/openjdkjvm/OpenjdkJvm.cc
 +++ b/openjdkjvm/OpenjdkJvm.cc
 @@ -33,6 +33,9 @@
@@ -1201,9 +1201,18 @@ index da6fc85..4df2685 100644
  #include "thread_list.h"
  #include "verify_object.h"
  
-@@ -342,6 +348,54 @@ JNIEXPORT void JVM_GC(void) {
+@@ -340,8 +346,63 @@ JNIEXPORT void JVM_GC(void) {
+   art::Runtime::Current()->GetHeap()->CollectGarbage(/* clear_soft_references */ false);
+ }
  
++#if defined(ANDROPKG)
++extern "C" void andropkg_write_method_profile();
++#endif
++
  JNIEXPORT __attribute__((noreturn)) void JVM_Exit(jint status) {
++#if defined(ANDROPKG)
++  andropkg_write_method_profile();
++#endif
    LOG(INFO) << "System.exit called, status: " << status;
 +#if defined(__APPLE__)
 +  if (status != 0) {  // andropkg: who gave up (apps exit after errors they handle silently)
@@ -1256,7 +1265,7 @@ index da6fc85..4df2685 100644
    art::Runtime::Current()->CallExitHook(status);
    // Unsafe to call exit() while threads may still be running. They would race
    // with static destructors.
-@@ -352,7 +406,12 @@ JNIEXPORT jstring JVM_NativeLoad(JNIEnv* env,
+@@ -352,7 +413,12 @@ JNIEXPORT jstring JVM_NativeLoad(JNIEnv* env,
                                   jstring javaFilename,
                                   jobject javaLoader,
                                   jclass caller) {
@@ -3774,10 +3783,31 @@ index bfe9c8f..cfa940e 100644
  
  ALWAYS_INLINE
 diff --git a/runtime/runtime.cc b/runtime/runtime.cc
-index 36d7d7e..1b53d38 100644
+index 36d7d7e..1d19c85 100644
 --- a/runtime/runtime.cc
 +++ b/runtime/runtime.cc
-@@ -1273,6 +1273,10 @@ void Runtime::StartDaemonThreads() {
+@@ -328,6 +328,10 @@ Runtime::Runtime()
+   }
+ }
+ 
++#if defined(ANDROPKG)
++extern "C" void andropkg_write_method_profile();
++#endif
++
+ Runtime::~Runtime() {
+   ScopedTrace trace("Runtime shutdown");
+   if (is_native_bridge_loaded_) {
+@@ -363,6 +367,9 @@ Runtime::~Runtime() {
+   } else {
+     LOG(WARNING) << "Current thread not detached in Runtime shutdown";
+   }
++#if defined(ANDROPKG)
++  andropkg_write_method_profile();
++#endif
+ 
+   if (dump_gc_performance_on_shutdown_) {
+     heap_->CalculatePreGcWeightedAllocatedBytes();
+@@ -1273,6 +1280,10 @@ void Runtime::StartDaemonThreads() {
    VLOG(startup) << "Runtime::StartDaemonThreads exiting";
  }
  
@@ -3788,7 +3818,7 @@ index 36d7d7e..1b53d38 100644
  static size_t OpenBootDexFiles(ArrayRef<const std::string> dex_filenames,
                                 ArrayRef<const std::string> dex_locations,
                                 ArrayRef<const int> dex_fds,
-@@ -1290,8 +1294,19 @@ static size_t OpenBootDexFiles(ArrayRef<const std::string> dex_filenames,
+@@ -1290,8 +1301,19 @@ static size_t OpenBootDexFiles(ArrayRef<const std::string> dex_filenames,
        continue;
      }
      bool verify = Runtime::Current()->IsVerificationEnabled();
@@ -3809,7 +3839,7 @@ index 36d7d7e..1b53d38 100644
        LOG(WARNING) << "Failed to open .dex from file '" << dex_filename << "' / fd " << dex_fd
                     << ": " << error_msg;
        ++failure_count;
-@@ -1886,6 +1901,9 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+@@ -1886,6 +1908,9 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
                         ArrayRef<const int>(GetBootClassPathFds()),
                         &boot_class_path);
      }
@@ -3819,7 +3849,7 @@ index 36d7d7e..1b53d38 100644
      if (!class_linker_->InitWithoutImage(std::move(boot_class_path), &error_msg)) {
        LOG(ERROR) << "Could not initialize without image: " << error_msg;
        return false;
-@@ -2202,14 +2220,27 @@ void Runtime::InitNativeMethods() {
+@@ -2202,14 +2227,27 @@ void Runtime::InitNativeMethods() {
      }
    }
    {
@@ -3847,7 +3877,7 @@ index 36d7d7e..1b53d38 100644
    }
    env->DeleteGlobalRef(java_lang_Object);
  
-@@ -2415,6 +2446,15 @@ uint64_t Runtime::GetStat(int kind) {
+@@ -2415,6 +2453,15 @@ uint64_t Runtime::GetStat(int kind) {
  }
  
  void Runtime::BlockSignals() {
