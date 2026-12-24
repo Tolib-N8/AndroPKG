@@ -21,7 +21,8 @@ if [ "$1" = boot ]; then
   if [ -f "$stamp" ] && [ -z "$(find prebuilts/out/android-14/bootclasspath -newer "$stamp" -name '*.jar' | head -1)" ]; then
     exit 0
   fi
-  find build/android-root -path '*/oat/arm64/*.vdex' -not -path '*/data/*' -delete
+  # (machine code of scripts/aot-boot.sh goes with its own vdex files)
+  find build/android-root \( -path '*/oat/arm64/*.vdex' -o -path '*/oat/arm64/*.odex' \) -not -path '*/data/*' -delete
   ANDROPKG_PREVERIFY=boot run "$root/build/apps/hello.apk" "$data" >build/preverify-boot.log 2>&1 || true
   grep -q "preverification done" build/preverify-boot.log || { echo "preverify boot failed: build/preverify-boot.log"; exit 1; }
   echo "preverified: $(find build/android-root -path '*/oat/arm64/*.vdex' -not -path '*/data/*' | wc -l | tr -d ' ') boot jars"
@@ -32,7 +33,7 @@ apk=$target
 [ -d "$target" ] && apk="$target/base.apk"
 vdex="$(dirname "$apk")/oat/arm64/$(basename "$apk" .apk).vdex"
 [ -f "$vdex" ] && [ "$vdex" -nt "$apk" ] && exit 0
-rm -f "$vdex"
+rm -f "$vdex" "${vdex%.vdex}.odex"
 # (An app all in native code has no classes.)
 unzip -l "$apk" classes.dex >/dev/null 2>&1 || exit 0
 log="build/preverify-$(basename "${target%/}" .apk).log"

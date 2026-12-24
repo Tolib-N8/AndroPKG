@@ -1,7 +1,8 @@
 #!/bin/sh
 # Converts an Android app into an iOS app: one APK (or a split package's directory), its native
-# libraries converted and signed, its classes preverified, its name and launcher icon, and the
-# andropkg runtime, in a signed .ipa. The app opens its APK directly (Info.plist AndroPkgAPK).
+# libraries converted and signed, its classes verified and compiled ahead of time, its name and
+# launcher icon, and the andropkg runtime, in a signed .ipa. The app opens its APK directly
+# (Info.plist AndroPkgAPK).
 #   scripts/convert-ipa.sh <app.apk | split-dir> [-o out.ipa] [--bundle-id id] [--install]
 # The bundle id defaults to the runner's (Config/Local.xcconfig): free (Personal Team) profiles
 # allow only a few apps and app ids, so dev builds share one slot. An IPA for AltStore/SideStore,
@@ -51,7 +52,7 @@ log "runtime"
 [ -d build/runtime-ios ] || cmake -S runtime -B build/runtime-ios -G Ninja -DCMAKE_SYSTEM_NAME=iOS \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.4 -DCMAKE_OSX_SYSROOT=iphoneos
 ninja -C build/runtime-ios >/dev/null
-ninja -C build/runtime-macos >/dev/null   # (preverification and the icon run on the Mac)
+ninja -C build/runtime-macos >/dev/null   # (verification, compilation and the icon run on the Mac)
 scripts/build-java.sh >/dev/null
 scripts/preverify.sh boot
 scripts/preverify.sh "$dst"

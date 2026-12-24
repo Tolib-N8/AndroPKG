@@ -14,6 +14,12 @@ for t in tests/*/; do
   "$J/bin/javac" --release 8 -nowarn -cp "$sdk" -d "$out" "$t"*.java 2>/dev/null
   JAVA_HOME=$J "$HOME/Library/Android/sdk/build-tools/36.0.0/d8" --min-api 34 --lib "$sdk" --output "$out" "$out"/*.class
 done
+# Compiled, as they are on the iPhone (ANDROPKG_NO_AOT=1: everything interpreted).
+if [ -z "${ANDROPKG_NO_AOT:-}" ]; then
+  scripts/aot-boot.sh --if-changed >/dev/null
+  scripts/aot-app.sh "$root/build/services/services.dex" "$root/build/services" >/dev/null
+  for a in "$root"/build/apps/*.apk; do scripts/aot-app.sh "$a" "$root/build/apps" >/dev/null; done
+fi
 log=$(mktemp -d)
 fail() { echo "FAIL: $1 (log: $log/$2.log)"; exit 1; }
 run() {  # run <name> <expected-regex> <dalvikvm args...>
@@ -29,6 +35,18 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   echo "ok   $name"
 }
 run hello "^done" -cp build/tests/hello/classes.dex Hello
+# The same program interpreted and compiled ahead of time (tests/aot): the output must be the same.
+(export ANDROPKG_NO_AOT=1; run aot-interpreted "^aot ok" -cp build/tests/aot/classes.dex AotTest)
+if [ -z "${ANDROPKG_NO_AOT:-}" ]; then  # (scripts/aot-profile.sh runs all of this interpreted)
+  mkdir -p build/tests/aot-compiled
+  cp build/tests/aot/classes.dex build/tests/aot-compiled/classes.dex
+  ANDROPKG_BCP=full scripts/aot-compile.sh -o build/tests/aot-compiled/oat/arm64 "$root/build/tests/aot-compiled/classes.dex"
+  run aot-compiled "^aot ok" -verbose:oat -cp "$root/build/tests/aot-compiled/classes.dex" AotTest checks 10
+  grep -q "classes.odex is kOatUpToDate" "$log/aot-compiled.log" || fail "aot: the compiled code was not used" aot-compiled
+  for f in interpreted compiled; do grep "^check " "$log/aot-$f.log" | sort -u >"$log/aot-$f.txt"; done
+  cmp -s "$log/aot-interpreted.txt" "$log/aot-compiled.txt" || fail "aot: the results differ" aot-compiled
+  echo "ok   aot results"
+fi
 run looper "looper done" -cp build/tests/looper/classes.dex LooperTest
 run resources "resources ok" -cp build/tests/resources/classes.dex ResourcesTest
 apk() { echo -Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 -cp build/services/services.dex \

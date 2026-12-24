@@ -43,13 +43,17 @@ class Gen:
         self.cache = {}
         self.out = []
 
-    def mod(self, name):
-        if name not in self.cache:
+    def mod(self, name, codegen=None):
+        key = (name, codegen)
+        if key not in self.cache:
+            variant = self.variant
+            if codegen:  # the target's own instruction sets to generate code for (ART's compiler)
+                variant = Variant(**{**self.cfg.get("VARIANT", {}), "codegen": codegen})
             try:
-                self.cache[name] = self.tree.resolve(name, self.variant)
+                self.cache[key] = self.tree.resolve(name, variant)
             except KeyError:
-                self.cache[name] = None
-        return self.cache[name]
+                self.cache[key] = None
+        return self.cache[key]
 
     def exported_includes(self, name, seen):
         """Include dirs a dependency exports to its users (recursively through re-exports)."""
@@ -73,7 +77,7 @@ class Gen:
         return dirs
 
     def emit_target(self, t):
-        name, m = t["name"], self.mod(t["bp"])
+        name, m = t["name"], self.mod(t["bp"], tuple(t.get("codegen", ())))
         if m is None:
             raise SystemExit(f"bp module {t['bp']} not found")
         srcs, gen_srcs = [], []
@@ -127,6 +131,7 @@ class Gen:
         if t.get("art"):
             cflags += self.cfg.get("ART_CFLAGS", [])
             asflags += self.cfg.get("ART_ASFLAGS", [])
+        cflags += [f"-DART_ENABLE_CODEGEN_{c}" for c in t.get("codegen", ())]  # (art.go)
         remove = set(t.get("remove_cflags", []))
         cflags = [f for f in cflags if f not in remove]
         if m.get("rtti"):

@@ -63,6 +63,7 @@
 // One function for every native of an "inert" class: returns 0 / 0.0 / null whatever the
 // signature (x0 and d0 cleared; arguments are caller-saved and ignored).
 extern "C" void andropkg_jni_zero();
+extern "C" void andropkg_write_method_profile();
 __asm__(
     ".text\n"
     ".p2align 2\n"
@@ -2854,6 +2855,7 @@ void RunTestScript(std::string script) {
       ALOGI("test: script done");
       fflush(stdout);
       fflush(stderr);
+      andropkg_write_method_profile();
       _exit(0);
     } else {
       ALOGW("test: unknown command '%s'", cmd.c_str());

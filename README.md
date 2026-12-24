@@ -6,7 +6,7 @@
 
 ![Platform](https://img.shields.io/badge/runs%20on-iOS%20%7C%20macOS%20(arm64)-black?logo=apple)
 ![Android](https://img.shields.io/badge/Android-14%20(API%2034)-3DDC84?logo=android&logoColor=white)
-![ART](https://img.shields.io/badge/ART-nterp%20interpreter-4285F4)
+![ART](https://img.shields.io/badge/ART-ahead--of--time%20%2B%20nterp-4285F4)
 ![Graphics](https://img.shields.io/badge/graphics-Skia%20on%20Metal-8A2BE2)
 ![Status](https://img.shields.io/badge/status-experimental-orange)
 
@@ -28,8 +28,9 @@ whole OS, it runs only in the foreground, and it needs a JIT that iOS doesn't re
 
 andropkg is closer to **Wine for Android**:
 
-- The app's **dex bytecode** runs on the real **Android 14 ART**, compiled for iOS. It uses ART's
-  assembly interpreter (nterp), so no JIT is involved.
+- The app's **dex bytecode** runs on the real **Android 14 ART**, compiled for iOS. The framework
+  and converted apps are compiled to machine code ahead of time, on the Mac; ART's assembly
+  interpreter (nterp) runs the rest, so no JIT is involved.
 - The app's **native `.so` libraries** run as they are. Android and iOS are both arm64, so the
   ELF code is wrapped into signed Mach-O images and linked by our own ELF loader.
 - The real **Android framework** (`framework.jar`, hwui, Skia, androidfw, minikin) runs in the
@@ -46,7 +47,7 @@ the memory of a native app.
 
 | Area | Status |
 |---|---|
-| **Runtime** | Android 14 ART + libcore on iOS. nterp assembly interpreter, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
+| **Runtime** | Android 14 ART + libcore on iOS. Machine code compiled ahead of time (dex2oat), nterp assembly interpreter for the rest, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
 | **Framework** | `framework.jar` and `framework-res` in one process. Activities, fragments, services, broadcasts, content providers, settings, accounts, keystore, notifications. |
 | **UI** | Views and Jetpack Compose. Multi-touch with batched history, the iOS keyboard as the input method (autocorrection, dictation, marked text, password and number fields, windows that make room for it), hardware keyboards, mice and trackpads, Apple Pencil, game controllers, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur. |
 | **Graphics** | Views record display lists (`RenderNode`), and hwui plays what changed through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`: elevation shadows, outlines, ripples, animated vectors and images, hardware layers. GLES 2/3 for NDK and `GLSurfaceView` (with ETC1), frames shown without a copy in memory. `SurfaceView`, `TextureView`, `SurfaceControl` layers, `SurfaceTexture` as an external texture, and `HardwareBuffer`s as EGL images. |
@@ -56,8 +57,11 @@ the memory of a native app.
 | **System apps** | Intents for Android's system apps open iOS's screens: links in Safari, browser sign-in (AppAuth, Custom Tabs), the share sheet, Quick Look, Photos, Camera, and the Storage Access Framework on Files. Other iOS apps open a converted app by its links. |
 | **Notifications** | Android's notifications as iOS's: buttons, an answer typed into one, pictures, groups, the badge; they reach the app also after iOS has ended it. |
 | **Settings** | The iPhone's languages, region, time zone, 12/24 hours, dark mode, text size and bold text, also when they change; an app's own language and night mode. |
-| **Device** | Clipboard, vibration, Face ID (`BiometricPrompt`), location and geocoder, alarms, wake locks, battery, sensors. |
-| **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets, TLS (Conscrypt/BoringSSL). The iPhone's real network state (Wi-Fi, cellular, Low Data Mode), `DownloadManager`, and installing the APKs that apps download. |
+| **Device** | Clipboard, vibration, Face ID (`BiometricPrompt`), location and geocoder, alarms, wake locks, battery, sensors, screen rotation, Bluetooth Low Energy (as a central and as a device), printing and PDFs. |
+| **Speech** | `TextToSpeech` with iOS's voices, `SpeechRecognizer` on iOS's recognizer. |
+| **Personal data** | Contacts, calendars and the media library through Android's providers, each behind iOS's own permission. |
+| **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets, TLS (Conscrypt/BoringSSL). The iPhone's real network state (Wi-Fi, cellular, Low Data Mode), `DownloadManager`, service discovery (`NsdManager`), and installing the APKs that apps download. |
+| **Getting apps onto the iPhone** | An APK as its own signed iOS app (`scripts/convert-ipa.sh`), or opened on the phone in AndroPkg, a launcher that installs APKs from Files and the share sheet without a computer. |
 
 ### Real apps
 
@@ -68,8 +72,8 @@ the memory of a native app.
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
 
-A corpus of 30 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
-media, video, camera, recording, system intents, notifications, settings, the network, downloads, service discovery, Bluetooth, NDK, GLES, WebView and GPU memory. It runs on every change.
+A corpus of 43 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
+media, video, camera, recording, system intents, notifications, settings, the network, downloads, service discovery, Bluetooth, contacts, calendars, speech, printing, NDK, GLES, WebView and GPU memory. It runs on every change.
 
 ## How it works
 
@@ -82,7 +86,7 @@ flowchart TB
     end
 
     subgraph RT["andropkg runtime: one iOS process"]
-        ART["ART (Android 14)<br/>nterp · CC GC"]
+        ART["ART (Android 14)<br/>machine code · nterp · CC GC"]
         FW["framework.jar · hwui · androidfw · minikin"]
         SVC["in-process system services<br/>activities · windows · input · packages"]
         LDR["ELF loader + bionic shim<br/>(ELF wrapped in signed Mach-O)"]
@@ -112,6 +116,16 @@ Some of the less obvious pieces:
     pointer's low 32 bits, and turning it back into a pointer is a single
     `orr xN, xN, #0x7000000000`, an AArch64 logical immediate. This is how nterp's hand-written
     assembly runs unchanged in spirit.
+- **Machine code without a JIT.**
+  - iOS runs only signed code, so ART's own compiler (dex2oat) works on the Mac, ahead of time.
+    Its ELF output is wrapped into a signed Mach-O library, like an app's `.so` files, and ART
+    loads it through dyld.
+  - Of the framework, only what apps use is compiled, as on a phone: by Android's own profiles and
+    one recorded from the test apps. That is 23 MB instead of 146, and no slower.
+  - Apps are compiled whole up to 10 MB of dex code; larger ones by the baseline profile in their
+    APK, if there is one.
+  - If iOS refuses the machine code, for example because it wasn't signed again, the app still
+    runs, interpreted.
 - **nterp on Mach-O.**
   - ART's assembly interpreter is generated from its templates and ported from ELF/GNU-as to
     Apple's assembler at build time (`tools/nterp_macho.py`).
@@ -132,17 +146,28 @@ The original design document (in Russian) is [docs/PLAN.md](docs/PLAN.md).
 
 ## Performance
 
-Measured on an iPhone 16 Pro and an Apple silicon Mac, release build.
+Measured on an iPhone 16 Pro. Machine code against ART's assembly interpreter (nterp), which
+itself is 2 to 7 times faster than ART's portable one:
 
-| | Before | Now |
+| | Interpreted | Machine code |
 |---|---|---|
-| Method calls (`fib`), switch interpreter → nterp | 34 ms | **5 ms** (~7×) |
-| String building | 62 ms | **15 ms** (~4×) |
-| `HashMap` churn | 831 ms | **330 ms** (~2.5×) |
-| Frame rasterization | CPU (Skia raster) | **GPU (Metal)** |
-| VM start | – | **~350 ms** |
-| App to first frame (Spotify) | – | **~2 s** |
-| Memory, Yandex Music while browsing | – | **~400 MB**, stable |
+| Method calls (`fib`) | 4.3 ms | **0.20 ms** (~21×) |
+| Virtual calls | 11.6 ms | **1.0 ms** (~11×) |
+| Loops over arrays | 4.5 ms | **0.12 ms** (~37×) |
+| `HashMap` | 21.3 ms | **1.1 ms** (~19×) |
+| Sorting | 8.7 ms | **2.6 ms** (~3×) |
+| Building strings | 34.5 ms | **16.6 ms** (~2×) |
+| Main thread, one frame of a scrolling list | 2.0 ms | **1.0 ms** |
+| A small app's first frame | 0.37 s | **0.24 s** |
+
+The first launch after an installation takes longer: about 0.8 to 1 s to the first frame.
+
+Real apps, measured before there was machine code:
+
+| | |
+|---|---|
+| Spotify, first frame | ~2 s |
+| Yandex Music, memory while browsing | ~400 MB, stable |
 
 Android renders at 2 px/pt on 3× screens and iOS scales the result (`ANDROPKG_RENDER_SCALE`
 overrides this).
@@ -175,7 +200,7 @@ ANDROPKG_INTERACTIVE=1 scripts/runner-ios.sh --apk <name>
 #   ^ your own APK: build/apps-ext/<name>.apk (gitignored)
 scripts/runner-sim.sh hello                          # a test app in the iOS Simulator: iOS's own screens
 
-# 5. One Android app as its own iOS app: name, launcher icon, preverified classes
+# 5. One Android app as its own iOS app: name, launcher icon, compiled classes
 scripts/convert-ipa.sh path/to/app.apk -o app.ipa --install
 
 # 6. AndroPkg.ipa and source.json for AltStore, SideStore and other signing tools
@@ -187,6 +212,8 @@ scripts/package-ipa.sh --version 1.0
 
 | Variable | Effect |
 |---|---|
+| `ANDROPKG_NO_AOT=1` | Build and run without machine code: everything interpreted. |
+| `ANDROPKG_AOT=all` | Compile apps whole at any size (over 10 MB of dex code: by their baseline profile). |
 | `ANDROPKG_NO_NTERP=1` | Use ART's C++ switch interpreter instead of nterp. |
 | `ANDROPKG_NO_GPU=1` | Rasterize on the CPU instead of Metal. |
 | `ANDROPKG_NO_RENDER_THREAD=1` | Draw and show frames on the UI thread. |
@@ -213,6 +240,7 @@ scripts/package-ipa.sh --version 1.0
 runtime/        CMake build of ART, libcore, the framework's native side and andropkg's bridges
   art/            Darwin pieces of ART (native stacks, in-process JNI invocation)
   android_runtime/, graphics/, media/, opengl/, webview/   framework JNI on iOS
+  aot/            which framework methods are compiled ahead of time
   compat/         Linux compatibility: futex, epoll, paths, the reference arena
   patches/        changes to AOSP, applied on fetch
 services/       Java: the in-process system services (activities, windows, packages, ...)
@@ -233,15 +261,18 @@ The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In s
 
 - ✅ **M0–M5:** ART on iOS, the framework, interactive apps, NDK, media, WebView, video, and
   installing APKs.
-- ✅ **Speed:** nterp, GPU rendering, 2× render scale.
+- ✅ **Speed:** nterp, a hardware renderer on the GPU with its own thread, 2× render scale, and
+  machine code compiled ahead of time.
 - 🔜 **Next:**
-  - AOT compilation (dex2oat output signed like `.so` files) and a boot image for instant start;
+  - machine code for apps opened on the iPhone itself, and a boot image for instant start;
   - wider app compatibility from a corpus of popular APKs;
   - a replacement for common Google Play Services APIs.
 
 ## Limitations
 
 - **Experimental.** Many apps will hit unimplemented corners.
+- **Machine code comes from the Mac.** APKs opened in AndroPkg on the iPhone are interpreted, on
+  a compiled framework. Compiled third-party apps haven't been tested yet.
 - **No Google Play Services.** Apps that require them won't sign in or will degrade.
 - **No anti-tamper apps.** Apps that issue raw syscalls from encrypted code can't be supported:
   the code can't be rewritten before signing.

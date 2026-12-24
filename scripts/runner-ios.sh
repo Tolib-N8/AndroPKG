@@ -5,6 +5,7 @@
 #                                             third-party APKs, or build/apps-ext/<name>/, a split
 #                                             package from scripts/unpack-bundle.sh) as an Android app
 #   ANDROPKG_DEVICE=<udid> to pick a device
+#   ANDROPKG_NO_AOT=1 builds and runs without machine code (about 25 MB smaller)
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$root/Config/Local.xcconfig" ] || { echo "create Config/Local.xcconfig (see .example)"; exit 1; }
@@ -52,16 +53,16 @@ if [ "${1:-}" = --apk ]; then
   [ -d "$root/build/ios-stage/android-root/test/$2" ] && apk="test/$2"
   envs="\"ANDROPKG_APK\": \"$apk\""
   [ -n "${ANDROPKG_INTERACTIVE:-}" ] || envs="$envs, \"ANDROPKG_AUTOFINISH\": \"1\""
-  # Test hooks (ANDROPKG_TEST_TAP=x,y in window pixels, _TYPE, _SWIPE, _BACK, _BACKGROUND)
-  # are passed through to the app.
-  for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_GPU|NO_RENDER_THREAD|SOFTWARE_VIEWS|REDRAW_ALL|GL_READBACK|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
-    envs="$envs, \"$v\": \"$(printenv "$v")\""
-  done
 else
   main=${1:-Hello}
   dex=${2:-test/$(echo "$main" | tr 'A-Z' 'a-z' | sed 's/test$//').dex}
   envs="\"ANDROPKG_MAIN\": \"$main\", \"ANDROPKG_DEX\": \"$dex\""
 fi
+# Test hooks (ANDROPKG_TEST_TAP=x,y in window pixels, _TYPE, _SWIPE, _BACK, _BACKGROUND)
+# are passed through to the app.
+for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|ARGS|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_AOT|NO_GPU|NO_RENDER_THREAD|SOFTWARE_VIEWS|REDRAW_ALL|GL_READBACK|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
+  envs="$envs, \"$v\": \"$(printenv "$v")\""
+done
 dev=${ANDROPKG_DEVICE:-$(xcrun devicectl list devices 2>/dev/null | LC_ALL=C awk '/physical/ && (/available/ || /connected/) {for(i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) {print $i; exit}}')}
 [ -n "$dev" ] || { echo "no connected device"; exit 1; }
 xcodebuild -project "$root/host-app/AndroPkgRunner.xcodeproj" -scheme AndroPkgRunner -configuration Debug \

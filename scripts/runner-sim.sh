@@ -14,7 +14,7 @@ rt="$root/build/runtime-iossim"
 [ -d "$rt" ] || cmake -S "$root/runtime" -B "$rt" -G Ninja -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=17.4 -DCMAKE_OSX_SYSROOT=iphonesimulator >/dev/null
 ninja -C "$rt" >/dev/null
-ANDROPKG_STAGE_ONLY=$name "$root/scripts/stage-android-root.sh" "$root/build/ios-stage" >/dev/null
+ANDROPKG_PLATFORM=ios-sim ANDROPKG_STAGE_ONLY=$name "$root/scripts/stage-android-root.sh" "$root/build/ios-stage" >/dev/null
 rm -rf "$root/build/ios-stage/Assets.xcassets"; cp -R "$root/host-app/Assets.xcassets" "$root/build/ios-stage/"
 # The runner's project, with the simulator's runtime.
 sed -e 's/^name: AndroPkgRunner$/name: AndroPkgSim/' -e 's#build/runtime-ios/#build/runtime-iossim/#g' "$root/host-app/project.yml" \
@@ -32,7 +32,7 @@ booted=$(xcrun simctl list devices booted | grep -c "$sim" || true)
 xcrun simctl bootstatus "$sim" >/dev/null
 xcrun simctl install "$sim" "$app"
 for g in ${ANDROPKG_SIM_GRANT:-}; do xcrun simctl privacy "$sim" grant "$g" $id; done
-for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_GPU|NO_RENDER_THREAD|SOFTWARE_VIEWS|REDRAW_ALL|GL_READBACK|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
+for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_AOT|NO_GPU|NO_RENDER_THREAD|SOFTWARE_VIEWS|REDRAW_ALL|GL_READBACK|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
   export "SIMCTL_CHILD_$v=$(printenv "$v")"
 done
 [ -n "${ANDROPKG_INTERACTIVE:-}" ] || export SIMCTL_CHILD_ANDROPKG_AUTOFINISH=1

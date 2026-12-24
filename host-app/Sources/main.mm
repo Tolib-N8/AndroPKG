@@ -12,6 +12,7 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 
+#include <sys/resource.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <os/proc.h>
@@ -24,6 +25,7 @@
 
 static NSString* g_status = @"starting ART…";
 static UILabel* g_status_label;  // shown until the first frame
+static CFAbsoluteTime g_run_started;  // when the VM started to start
 static int g_exit_code = 1;
 // The screen the Android display maps to (read on the main thread before ART starts).
 static int g_screen_w = 1080, g_screen_h = 2400, g_screen_dpi = 420;
@@ -227,7 +229,14 @@ static void FrameSink(const void* rgba, int w, int h, int stride, void*) {
   if (frames++ == 0 || getenv("ANDROPKG_TEST_TAP")) {
     NSString* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
     [UIImagePNGRepresentation(image) writeToFile:[caches stringByAppendingPathComponent:@"frame.png"] atomically:YES];
-    if (frames == 1) Log([NSString stringWithFormat:@"first frame %dx%d", w, h]);
+    if (frames == 1) {
+      rusage used = {};
+      getrusage(RUSAGE_SELF, &used);
+      Log([NSString stringWithFormat:@"first frame %dx%d after %.0f ms (%.0f ms of processor time)", w, h,
+                                     (CFAbsoluteTimeGetCurrent() - g_run_started) * 1000,
+                                     (used.ru_utime.tv_sec + used.ru_stime.tv_sec) * 1e3 +
+                                         (used.ru_utime.tv_usec + used.ru_stime.tv_usec) / 1e3]);
+    }
   }
   dispatch_async(dispatch_get_main_queue(), ^{
     if (!g_metal_layer) g_frame_view.image = image;  // with Metal the layer shows the frames
@@ -516,7 +525,7 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
   for (auto& o : opts) vm_opts.push_back({const_cast<char*>(o.c_str()), nullptr});
   JavaVMInitArgs args = {JNI_VERSION_1_6, static_cast<jint>(vm_opts.size()), vm_opts.data(), JNI_FALSE};
 
-  CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+  CFAbsoluteTime t0 = g_run_started = CFAbsoluteTimeGetCurrent();
   JavaVM* vm = nullptr;
   JNIEnv* env = nullptr;
   if (JNI_CreateJavaVM(&vm, &env, &args) != JNI_OK) {
@@ -631,9 +640,14 @@ static void* VMThread(void*) {
       g_extra_vm_options.push_back(std::string("-Dandropkg.nativeLibraryDir=") + native.fileSystemRepresentation);
     }
   } else {
-    // ANDROPKG_DEX / ANDROPKG_MAIN select a plain-Java test (default: test/hello.dex, Hello).
+    // ANDROPKG_DEX / ANDROPKG_MAIN select a plain-Java test (default: test/hello.dex, Hello),
+    // ANDROPKG_ARGS its arguments.
     dex_rel = getenv("ANDROPKG_DEX") ?: "test/hello.dex";
     main_class = getenv("ANDROPKG_MAIN") ?: "Hello";
+    if (const char* args = getenv("ANDROPKG_ARGS")) {
+      for (NSString* arg in [@(args) componentsSeparatedByString:@" "])
+        if (arg.length) main_args.push_back(arg.UTF8String);
+    }
   }
   NSString* dex = [root stringByAppendingPathComponent:@(dex_rel)];
   g_exit_code = RunDex(dex, main_class, main_args);
