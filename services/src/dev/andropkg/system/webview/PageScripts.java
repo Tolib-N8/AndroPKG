@@ -21,6 +21,37 @@ final class PageScripts {
 
     private PageScripts() {}
 
+    /**
+     * The page's side of {@link Messages}: ports whose other ends the app has, and the objects of
+     * WebMessageListeners.
+     */
+    static final String MESSAGES = "(function(){"
+            + "var h=window.webkit&&webkit.messageHandlers&&webkit.messageHandlers.andropkg;if(!h||window.__andropkg)return;"
+            + "var me=Math.random().toString(36).slice(2),held={},objects={},n=0;"
+            + "function text(d){if(typeof d==='string')return['0',d];if(!(d instanceof ArrayBuffer))return null;"
+            + "var b=new Uint8Array(d),s='';for(var i=0;i<b.length;i+=8192)s+=String.fromCharCode.apply(null,b.subarray(i,i+8192));"
+            + "return['1',btoa(s)]}"
+            + "function data(t,d){if(t!==1)return d;var s=atob(d),b=new Uint8Array(s.length);"
+            + "for(var i=0;i<b.length;i++)b[i]=s.charCodeAt(i);return b.buffer}"
+            + "function hold(id,p){held[id]=p;p.onmessage=function(e){tell('port',id,e.data,e.ports)}}"
+            + "function tell(kind,to,d,ports){d=text(d);if(!d)return false;"
+            + "var ids=Array.prototype.map.call(ports||[],function(p){var id=me+'.'+ ++n;hold(id,p);return id});"
+            + "h.postMessage([kind,me,to,d[0],d[1],ids.join()]);return true}"
+            + "function take(ids){return ids.map(function(id){var c=new MessageChannel();hold(id,c.port1);return c.port2})}"
+            + "Object.defineProperty(window,'__andropkg',{value:Object.freeze({"
+            + "page:function(t,d,ids,to){if(to==='*'||to===self.origin)"
+            + "dispatchEvent(new MessageEvent('message',{data:data(t,d),ports:take(ids)}))},"
+            + "post:function(id,t,d,ids){if(held[id])held[id].postMessage(data(t,d),take(ids))},"
+            + "close:function(id){if(held[id])held[id].close();delete held[id]},"
+            + "match:function(rules){var o=self.origin;return rules.some(function(r){var i=r.indexOf('://*.');"
+            + "return r==='*'||r===o||i>0&&o.startsWith(r.slice(0,i+3))&&o.endsWith(r.slice(i+4))})},"
+            + "object:function(name){var o=new EventTarget(),on=null;Object.defineProperties(o,{"
+            + "postMessage:{value:function(d,ports){if(!tell('message',name,d,ports))throw new TypeError('Not a string or an ArrayBuffer')}},"
+            + "onmessage:{get:function(){return on},set:function(f){on=typeof f==='function'?f:null}}});"
+            + "o.addEventListener('message',function(e){if(on)on.call(o,e)});objects[name]=o;window[name]=o},"
+            + "reply:function(to,name,t,d){if(to===me&&objects[name])objects[name].dispatchEvent(new MessageEvent('message',{data:data(t,d)}))}"
+            + "})})})();";
+
     /** Tells of the console's messages, and of the page's size ("andropkg" in wkwebview.mm). */
     static final String PAGE = "(function(){"
             + "var h=window.webkit&&webkit.messageHandlers&&webkit.messageHandlers.andropkg;if(!h)return;"

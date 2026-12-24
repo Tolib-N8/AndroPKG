@@ -520,6 +520,23 @@ for want in "package com.google.android.webview storage=true database=false scri
   grep -qE "\[web\] $want" "$log/web.log" || fail "web: $want" web
 done
 echo "ok   web checks"
+# An app and its pages talk: ports, and what androidx.webkit looks for in the WebView package.
+ANDROPKG_TEST_SCRIPT="wait 9000; exit" run webmessages "\\[webmsg\\] done" $(apk webmessages)
+for want in "given: IllegalStateException Port is already closed or transferred; IllegalStateException Port is already transferred; IllegalStateException Port is already closed or transferred; IllegalStateException Port is already started; IllegalStateException Source port cannot be transferred" \
+    "port: hello anyone origin=[] ports=1 same=true ports=null main=true" "port: page: before 6" \
+    "port: page: Привет 👋 \"q\" \\ | end 21" "port: take this same=true ports=1" "second port: yours: for you" \
+    "port: through your port" "without ports: \"this origin -1\"" "closed: IllegalStateException Port is already closed or transferred; again: nothing" \
+    "app: early on ports" "app: from it: in the port" "features: true true true false" "converted: true" \
+    "compat of a port: from the framework's" "compat port: hello compat" "compat port: bytes:é bytes back" "bytes in the page: \"bytes5\"" \
+    "the first page: through yours: a page's port" "rules: IllegalArgumentException allowedOriginRules https:// is invalid;" \
+    "listener: threw TypeError origin=https://main.test main=true" "listener: from main.test origin=https://main.test main=true ports=1" \
+    "listener: twice origin=https://main.test" "listener: bytes:bytes origin=https://main.test" "listener: port heard a word origin=https://main.test" \
+    "listener: from in.example.com origin=https://in.example.com main=false ports=1" "listener: heard one origin=https://in.example.com main=false" \
+    "a reply for each frame: true" "title: object,undefined,for all0," "then: undefined,undefined,,"; do
+  grep -qF "$want" "$log/webmessages.log" || fail "webmessages: $want" webmessages
+done
+grep -qE "too late|listener:.*else.test|is not there|a page that is gone" "$log/webmessages.log" && fail "webmessages: something that should not be" webmessages
+echo "ok   webmessages checks"
 # What the app draws over a page (the page is seen where the picture is "clear"), whose touches are whose.
 ANDROPKG_TEST_LAYERS=1 ANDROPKG_TEST_SCRIPT="wait 4000; pixel 450,900; pixel 650,1350; pixel 250,1350; web 450,300; tap 450,300; \
 wait 700; web 250,1350; tap 250,1350; wait 500; web 450,900; hold 450,900; wait 400; web 650,1350; tap 650,1350; wait 1200; \

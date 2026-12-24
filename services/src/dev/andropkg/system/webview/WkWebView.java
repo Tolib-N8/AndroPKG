@@ -76,6 +76,7 @@ public final class WkWebView implements InvocationHandler {
     private static native void nativeLoad(long h, String url, String method, String[] headers, byte[] body, int cacheMode);
     private static native void nativeLoadData(long h, byte[] data, String mime, String encoding, String base, boolean errorPage);
     private static native void nativeEvaluate(long h, String script, int callback);
+    private static native void nativeEvaluateIn(long handle, String frame, String script);
     private static native void nativeSetScripts(long h, String[] scripts);
     private static native void nativeCommand(long h, int command, int n);
     private static native long nativeSteps(long h);
@@ -139,6 +140,8 @@ public final class WkWebView implements InvocationHandler {
     private int lastEvaluation;
     private final Placement placement;
     private final PageTouches touches;
+    final Messages messages = new Messages(this);
+    private final Map<Object, String> documentScripts = new LinkedHashMap<>();  // androidx.webkit's
     private boolean focusing;
     private final ViewTreeObserver.OnPreDrawListener preDraw = () -> {
         updateFrame();
@@ -170,7 +173,7 @@ public final class WkWebView implements InvocationHandler {
 
     Context context() { return view.getContext(); }
 
-    private static WkWebView of(WebView view) {
+    static WkWebView of(WebView view) {
         return (WkWebView) Proxy.getInvocationHandler(Hidden.call(view, "getWebViewProvider"));
     }
 
@@ -258,9 +261,9 @@ public final class WkWebView implements InvocationHandler {
                 });
                 return null;
             case "postMessageToMainFrame":
-                evaluate("dispatchEvent(new MessageEvent('message',{data:"
-                        + JSONObject.quote(((android.webkit.WebMessage) a[0]).getData()) + "}))", null);
+                messages.post(((android.webkit.WebMessage) a[0]).getData(), ((android.webkit.WebMessage) a[0]).getPorts(), (Uri) a[1]);
                 return null;
+            case "createWebMessageChannel": return Messages.channel();
             case "destroy": destroy(); return null;
             case "requestFocus":
                 if (!focusing) command(FOCUS, 0);
@@ -327,7 +330,10 @@ public final class WkWebView implements InvocationHandler {
         }
     }
 
-    private WebViewClient client() {
+    WebView view() { return view; }
+    WebChromeClient chrome() { return chrome; }
+
+    WebViewClient client() {
         WebViewClient c = client;
         return c != null ? c : new WebViewClient();
     }
@@ -399,14 +405,30 @@ public final class WkWebView implements InvocationHandler {
     private String[] lastScripts;
     private long lastScriptsHandle;
 
-    private void setScripts() {
+    /** Runs in every document from these origins (all: "*") before its own scripts. */
+    Object addDocumentScript(String script, List<String> rules) {
+        Object key = new Object();
+        documentScripts.put(key, rules.contains("*") ? script
+                : "if(window.__andropkg&&__andropkg.match(" + new org.json.JSONArray(rules) + ")){" + script + "\n}");
+        setScripts();
+        return key;
+    }
+
+    void removeDocumentScript(Object key) {
+        if (documentScripts.remove(key) != null) setScripts();
+    }
+
+    void setScripts() {
         if (handle == 0) return;
         List<String> all = new ArrayList<>();
+        all.add(PageScripts.MESSAGES);
         all.add(PageScripts.PAGE);
         all.add(PageScripts.viewport(settings.getUseWideViewPort(), zoomable(), settings.getTextZoom()));
         synchronized (interfaces) {
             for (Map.Entry<String, Object> e : interfaces.entrySet()) all.add(PageScripts.forInterface(e.getKey(), e.getValue()));
         }
+        messages.addScripts(all);
+        all.addAll(documentScripts.values());
         String[] scripts = all.toArray(new String[0]);
         if (handle == lastScriptsHandle && Arrays.equals(scripts, lastScripts)) return;
         lastScriptsHandle = handle;
@@ -590,7 +612,12 @@ public final class WkWebView implements InvocationHandler {
         nativeLoadData(handle, bytes, type, charset.name(), base, false);
     }
 
-    private void evaluate(String script, ValueCallback<String> callback) {
+    /** In a frame that has sent a message ("": the page itself), if it is still there. */
+    void evaluateIn(String frame, String script) {
+        if (handle != 0) nativeEvaluateIn(handle, frame, script);
+    }
+
+    void evaluate(String script, ValueCallback<String> callback) {
         if (!prepare(false)) return;
         int id = 0;
         if (callback != null) {
@@ -864,6 +891,7 @@ public final class WkWebView implements InvocationHandler {
                 client().onPageStarted(view, started, null);
                 break;
             case COMMITTED:
+                messages.newPage();
                 title = isData(a[0]) ? dataUrl : String.valueOf(a[0]).replaceFirst("^https?://", "");  // (until it has one)
                 client().doUpdateVisitedHistory(view, isData(a[0]) ? dataUrl : a[0], false);
                 client().onPageCommitVisible(view, isData(a[0]) ? dataBase : a[0]);
@@ -929,6 +957,10 @@ public final class WkWebView implements InvocationHandler {
                 break;
             }
             case PAGE:
+                if (a.length == 8 && (a[0].equals("port") || a[0].equals("message"))) {
+                    messages.fromPage(a, n != 0);
+                    break;
+                }
                 if (n == 0 || a.length != 3 || !a[0].equals("size")) break;
                 pageWidth = (int) Double.parseDouble(a[1]);
                 pageHeight = (int) Double.parseDouble(a[2]);

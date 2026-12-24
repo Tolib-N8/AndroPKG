@@ -201,8 +201,10 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   the app answers itself (`shouldInterceptRequest`, also for POST and for every resource), its
   headers and cookies, redirects, downloads, JavaScript dialogs, new windows, passwords,
   certificates, errors with Android's codes, history that can be saved, `wrap_content`, zoom, find
-  in page. Each app has its own cookies and storage. (Missing: web message channels, video that
-  the app itself answers for.)
+  in page. Each app has its own cookies and storage. (Missing: video that the app itself answers
+  for.)
+- ✅ Apps and web pages talk: `postWebMessage`, `createWebMessageChannel`, and through
+  `androidx.webkit` `WebMessageListener`, scripts at the start of documents and messages of bytes.
 - ✅ What an app draws over a web page is seen over it: buttons, menus, dialogs, a dimmed screen.
   The page lies below Android's picture, which has a hole there. Its touches reach Android too, so
   a list or "pull to refresh" around a page scrolls, and listeners of the app's work.

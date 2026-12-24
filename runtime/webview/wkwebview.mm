@@ -215,6 +215,7 @@ enum Load { kByPage, kByApp, kErrorPage };
   andropkg_graphics::WebRect seen;
   std::vector<andropkg_graphics::WebRect> covers;
   dispatch_block_t finish;  // the page has loaded; told once its title is known
+  NSMutableDictionary<NSString*, WKFrameInfo*>* frames;  // those in the page that have sent messages (Messages.java)
   bool gone;
 }
 @end
@@ -410,6 +411,16 @@ static NSHashTable<APWebView*>* gAll;
   }
   NSMutableArray* args = [NSMutableArray array];
   for (id o in m.body) [args addObject:[o description]];
+  if (a.count == 6 && ([a[0] isEqual:@"port"] || [a[0] isEqual:@"message"])) {
+    // Who says so, which the page itself could lie about. Answers go to the same frame.
+    WKSecurityOrigin* o = m.frameInfo.securityOrigin;
+    NSString* origin = o.protocol.length == 0 ? @"null" : [NSString stringWithFormat:@"%@://%@", o.protocol, o.host];
+    if (o.port != 0) origin = [origin stringByAppendingFormat:@":%ld", (long)o.port];
+    NSString* frame = m.frameInfo.isMainFrame ? @"" : [NSString stringWithFormat:@"%@ %@", origin, args[1]];
+    if (!frames) frames = [NSMutableDictionary dictionary];
+    if (frame.length != 0) frames[frame] = m.frameInfo;
+    [args addObjectsFromArray:@[ frame, origin ]];
+  }
   [self send:kPage n:m.frameInfo.isMainFrame args:args];
 }
 
@@ -508,6 +519,7 @@ static NSHashTable<APWebView*>* gAll;
   showsError = [self ofErrorPage:n];
   title = nil;
   retried = false;
+  frames = nil;
   if (!showsError) [self send:kCommitted n:0 args:@[ OrNull(w.URL.absoluteString) ]];
 }
 - (void)webView:(WKWebView*)w didFinishNavigation:(WKNavigation*)n {
@@ -894,6 +906,16 @@ void wk_evaluate(JNIEnv* env, jclass, jlong h, jstring jscript, jint callback) {
   });
 }
 
+void wk_evaluateIn(JNIEnv* env, jclass, jlong h, jstring jframe, jstring jscript) {
+  APWebView* v = Get(h);
+  NSString *frame = NS(env, jframe), *script = NS(env, jscript);
+  Later(^{
+    WKFrameInfo* in = frame.length == 0 ? nil : v->frames[frame];
+    if (frame.length != 0 && !in) return;  // (it was in the last page)
+    [v->web evaluateJavaScript:script inFrame:in inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+  });
+}
+
 // Scripts that run before every page's own.
 void wk_setScripts(JNIEnv* env, jclass, jlong h, jobjectArray jscripts) {
   APWebView* v = Get(h);
@@ -1102,6 +1124,7 @@ extern "C" void andropkg_register_webview(JNIEnv* env, jclass cls) {
       M("nativeLoad", "(JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BI)V", wk_load),
       M("nativeLoadData", "(J[BLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V", wk_loadData),
       M("nativeEvaluate", "(JLjava/lang/String;I)V", wk_evaluate),
+      M("nativeEvaluateIn", "(JLjava/lang/String;Ljava/lang/String;)V", wk_evaluateIn),
       M("nativeSetScripts", "(J[Ljava/lang/String;)V", wk_setScripts),
       M("nativeCommand", "(JII)V", wk_command),
       M("nativeSteps", "(J)J", wk_steps),
