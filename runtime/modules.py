@@ -281,8 +281,9 @@ TARGETS = [
                          "frameworks/native/include"]),
 ]
 
-# ---- ART's ahead-of-time compiler, a tool for the Mac (scripts/fetch-aosp.sh external/vixl) ---
-if PLATFORM == "macos" and os.path.isdir(os.path.join(AOSP, "external/vixl/src")):
+# ---- ART's ahead-of-time compiler (scripts/fetch-aosp.sh external/vixl): tools for the Mac, and a
+# library that compiles apps where they are installed (runtime/aot/compiler.cc) ---
+if os.path.isdir(os.path.join(AOSP, "external/vixl/src")):
     TARGETS += [
         dict(name="libvixl", bp="libvixl", codegen=("arm64",)),
         dict(name="libart-dexlayout", bp="libart-dexlayout", art=True),
@@ -295,6 +296,7 @@ if PLATFORM == "macos" and os.path.isdir(os.path.join(AOSP, "external/vixl/src")
         dict(name="libart-dex2oat", bp="libart-dex2oat", art=True, codegen=("arm64",),
              extra_srcs=["art/dex2oat/linker/arm/relative_patcher_arm_base.cc"]),
         dict(name="dex2oat_main", bp="dex2oat", art=True, codegen=("arm64",)),
-        # Lists of methods (text) -> the profiles dex2oat reads (scripts/aot-boot.sh).
-        dict(name="profman_main", bp="profman", art=True),
     ]
+    if PLATFORM == "macos":
+        # Lists of methods (text) -> the profiles dex2oat reads (scripts/aot-boot.sh).
+        TARGETS.append(dict(name="profman_main", bp="profman", art=True))

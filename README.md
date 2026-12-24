@@ -117,13 +117,15 @@ Some of the less obvious pieces:
     `orr xN, xN, #0x7000000000`, an AArch64 logical immediate. This is how nterp's hand-written
     assembly runs unchanged in spirit.
 - **Machine code without a JIT.**
-  - iOS runs only signed code, so ART's own compiler (dex2oat) works on the Mac, ahead of time.
-    Its ELF output is wrapped into a signed Mach-O library, like an app's `.so` files, and ART
-    loads it through dyld.
+  - iOS runs only signed code, so ART's own compiler (dex2oat) works ahead of time: on the Mac for
+    the framework and converted apps, and inside AndroPkg for apps installed on the iPhone, the
+    first time they open. Its ELF output is wrapped into a signed Mach-O library, like an app's
+    `.so` files, and ART loads it through dyld.
   - Of the framework, only what apps use is compiled, as on a phone: by Android's own profiles and
     one recorded from the test apps. That is 23 MB instead of 146, and no slower.
-  - Apps are compiled whole up to 10 MB of dex code; larger ones by the baseline profile in their
-    APK, if there is one.
+  - Apps are compiled whole up to 10 MB of dex code; an iPhone 16 Pro needs 1.5 s for 8.5 MB.
+    Of larger ones, the methods in the baseline profile of their APK are, and those that the
+    runtime saw running when the app was used.
   - If iOS refuses the machine code, for example because it wasn't signed again, the app still
     runs, interpreted.
 - **nterp on Mach-O.**
@@ -159,6 +161,7 @@ itself is 2 to 7 times faster than ART's portable one:
 | Building strings | 34.5 ms | **16.6 ms** (~2×) |
 | Main thread, one frame of a scrolling list | 2.0 ms | **1.0 ms** |
 | A small app's first frame | 0.37 s | **0.24 s** |
+| D8, Google's dexer (8.5 MB of dex code), on 640 KB of classes | 16.0 s | **1.6 s** (~10×) |
 
 The first launch after an installation takes longer: about 0.8 to 1 s to the first frame.
 
@@ -214,6 +217,7 @@ scripts/package-ipa.sh --version 1.0
 |---|---|
 | `ANDROPKG_NO_AOT=1` | Build and run without machine code: everything interpreted. |
 | `ANDROPKG_AOT=all` | Compile apps whole at any size (over 10 MB of dex code: by their baseline profile). |
+| `ANDROPKG_VM_OPTIONS="-verbose:oat"` | More options for ART (on the iPhone). |
 | `ANDROPKG_NO_NTERP=1` | Use ART's C++ switch interpreter instead of nterp. |
 | `ANDROPKG_NO_GPU=1` | Rasterize on the CPU instead of Metal. |
 | `ANDROPKG_NO_RENDER_THREAD=1` | Draw and show frames on the UI thread. |
@@ -264,15 +268,16 @@ The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In s
 - ✅ **Speed:** nterp, a hardware renderer on the GPU with its own thread, 2× render scale, and
   machine code compiled ahead of time.
 - 🔜 **Next:**
-  - machine code for apps opened on the iPhone itself, and a boot image for instant start;
+  - a boot image for instant start;
   - wider app compatibility from a corpus of popular APKs;
   - a replacement for common Google Play Services APIs.
 
 ## Limitations
 
 - **Experimental.** Many apps will hit unimplemented corners.
-- **Machine code comes from the Mac.** APKs opened in AndroPkg on the iPhone are interpreted, on
-  a compiled framework. Compiled third-party apps haven't been tested yet.
+- **Machine code needs a certificate.** An app opened in AndroPkg on the iPhone is compiled there if
+  the certificate that signed AndroPkg has been imported (a `.p12`, once). Without it, the app is
+  interpreted, on a compiled framework. Few third-party programs have been tried compiled.
 - **No Google Play Services.** Apps that require them won't sign in or will degrade.
 - **No anti-tamper apps.** Apps that issue raw syscalls from encrypted code can't be supported:
   the code can't be rewritten before signing.

@@ -253,9 +253,14 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
     a tool that signs the IPA leaves the machine code out, the app starts all the same, interpreted.
   - ✅ Large apps (more than 10 MB of dex code) by the baseline profile in their APK, not whole
     (`scripts/aot-app.sh`). Without such a profile they stay interpreted.
-  - ⏳ Third-party apps tried with it.
-  - ⏳ Apps compiled where they are installed: those opened in AndroPkg on the iPhone are
-    interpreted, on a compiled framework.
+  - ✅ Apps compiled where they are installed: AndroPkg has the compiler, and uses it the first
+    time an app opens (8.5 MB of dex code: 1.5 s on an iPhone 16 Pro), with the certificate that
+    signs native libraries there. An app is compiled again after an update of its own or of
+    AndroPkg; if the compiler fails on one, it is interpreted.
+  - ✅ Of large apps also the methods that ran: the runtime records what it had to interpret, and
+    the app is compiled again when there is enough of it.
+  - 🔄 Third-party code tried with it: D8, Google's dexer, gives the same output as on a computer,
+    10 times faster than interpreted. ⏳ Third-party apps.
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
 - ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays
   them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and

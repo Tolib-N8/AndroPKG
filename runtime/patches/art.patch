@@ -706,7 +706,7 @@ index f816890..5b7fbe8 100644
    // the program if MR does not match the value stored in the art::Thread
    // object.
 diff --git a/dex2oat/dex2oat.cc b/dex2oat/dex2oat.cc
-index 6c71372..1c8dd95 100644
+index 6c71372..5737d5b 100644
 --- a/dex2oat/dex2oat.cc
 +++ b/dex2oat/dex2oat.cc
 @@ -73,6 +73,7 @@
@@ -717,7 +717,42 @@ index 6c71372..1c8dd95 100644
  #include "dex/descriptors_names.h"
  #include "dex/dex_file-inl.h"
  #include "dex/dex_file_loader.h"
-@@ -1466,6 +1467,49 @@ class Dex2Oat final {
+@@ -222,6 +223,14 @@ static void UsageErrorV(const char* fmt, va_list ap) {
+   LOG(ERROR) << error;
+ }
+ 
++#if defined(ANDROPKG)
++// andropkg: whether the compiler runs in the app (andropkg_dex2oat() at the end of this file). The
++// process goes on afterwards, with another runtime: this one is then brought down in an orderly way.
++static bool gAndropkgInProcess = false;
++#else
++static constexpr bool gAndropkgInProcess = false;
++#endif
++
+ static void UsageError(const char* fmt, ...) {
+   va_list ap;
+   va_start(ap, fmt);
+@@ -556,7 +565,8 @@ class Dex2Oat final {
+     // the runtime.
+     LogCompletionTime();
+ 
+-    if (!kIsDebugBuild && !(kRunningOnMemoryTool && kMemoryToolDetectsLeaks)) {
++    if (!gAndropkgInProcess &&
++        !kIsDebugBuild && !(kRunningOnMemoryTool && kMemoryToolDetectsLeaks)) {
+       // We want to just exit on non-debug builds, not bringing the runtime down
+       // in an orderly fashion. So release the following fields.
+       if (!compiler_options_->GetDumpStats()) {
+@@ -1049,7 +1059,8 @@ class Dex2Oat final {
+     if (android::base::GetProperty("ro.hardware", "") == "microdroid") {
+       android::base::SetAborter(Runtime::Abort);
+     } else {
+-      InitLogging(argv, Runtime::Abort);
++      // (andropkg: in another program's process its name stays the tag of the messages.)
++      InitLogging(gAndropkgInProcess ? nullptr : argv, Runtime::Abort);
+     }
+ 
+     compiler_options_.reset(new CompilerOptions());
+@@ -1466,6 +1477,49 @@ class Dex2Oat final {
      compiler_options_->image_classes_ = std::move(image_classes);
    }
  
@@ -767,7 +802,7 @@ index 6c71372..1c8dd95 100644
    // Set up the environment for compilation. Includes starting the runtime and loading/opening the
    // boot class path.
    dex2oat::ReturnCode Setup() {
-@@ -1561,6 +1605,11 @@ class Dex2Oat final {
+@@ -1561,6 +1615,11 @@ class Dex2Oat final {
        // Note: Runtime acquires ownership of these dex files.
        runtime_options.Set(RuntimeArgumentMap::BootClassPathDexList, &opened_dex_files_);
      }
@@ -779,7 +814,7 @@ index 6c71372..1c8dd95 100644
      if (!CreateRuntime(std::move(runtime_options))) {
        return dex2oat::ReturnCode::kCreateRuntime;
      }
-@@ -1653,8 +1702,18 @@ class Dex2Oat final {
+@@ -1653,8 +1712,18 @@ class Dex2Oat final {
      } else {
        if (CompilerFilter::DependsOnImageChecksum(original_compiler_filter)) {
          TimingLogger::ScopedTiming t3("Loading image checksum", timings_);
@@ -798,7 +833,7 @@ index 6c71372..1c8dd95 100644
          ArrayRef<ImageSpace* const> image_spaces(runtime->GetHeap()->GetBootImageSpaces());
          key_value_store_->Put(
              OatHeader::kBootClassPathChecksumsKey,
-@@ -1961,7 +2020,7 @@ class Dex2Oat final {
+@@ -1961,7 +2030,7 @@ class Dex2Oat final {
      ClassLinker* const class_linker = Runtime::Current()->GetClassLinker();
  
      jobject class_loader = nullptr;
@@ -807,7 +842,21 @@ index 6c71372..1c8dd95 100644
        class_loader =
            class_loader_context_->CreateClassLoader(compiler_options_->GetDexFilesForOatFile());
      }
-@@ -2995,6 +3054,10 @@ class Dex2Oat final {
+@@ -2769,6 +2838,13 @@ class Dex2Oat final {
+ 
+     // Initialize maps for unstarted runtime. This needs to be here, as running clinits needs this
+     // set up.
++#if defined(ANDROPKG)
++    // (The tables of an earlier compilation in this process are of a runtime that is gone.)
++    static bool unstarted_runtime_initialized = false;
++    if (std::exchange(unstarted_runtime_initialized, true)) {
++      interpreter::UnstartedRuntime::Reinitialize();
++    } else  // NOLINT
++#endif
+     interpreter::UnstartedRuntime::Initialize();
+ 
+     Thread* self = Thread::Current();
+@@ -2995,6 +3071,10 @@ class Dex2Oat final {
    std::vector<MemMap> opened_dex_files_maps_;
    std::vector<std::unique_ptr<const DexFile>> opened_dex_files_;
  
@@ -818,11 +867,48 @@ index 6c71372..1c8dd95 100644
    bool avoid_storing_invocation_;
    android::base::unique_fd invocation_file_;
    std::string swap_file_name_;
+@@ -3230,6 +3310,14 @@ static dex2oat::ReturnCode Dex2oat(int argc, char** argv) {
+ }
+ }  // namespace art
+ 
++#if defined(ANDROPKG)
++// andropkg: compiles in this process, which has no runtime at the time (runtime/aot/compiler.cc).
++extern "C" int andropkg_dex2oat(int argc, char** argv) {
++  art::gAndropkgInProcess = true;
++  return static_cast<int>(art::Dex2oat(argc, argv));
++}
++#endif
++
+ int main(int argc, char** argv) {
+   int result = static_cast<int>(art::Dex2oat(argc, argv));
+   // Everything was done, do an explicit exit here to avoid running Runtime destructors that take
 diff --git a/dex2oat/driver/compiler_driver.cc b/dex2oat/driver/compiler_driver.cc
-index 23bbe14..1faa796 100644
+index 23bbe14..2c9a17b 100644
 --- a/dex2oat/driver/compiler_driver.cc
 +++ b/dex2oat/driver/compiler_driver.cc
-@@ -476,7 +476,14 @@ static void CompileMethodQuick(
+@@ -22,6 +22,7 @@
+ #include <malloc.h>  // For mallinfo
+ #endif
+ 
++#include <atomic>
+ #include <string_view>
+ #include <vector>
+ 
+@@ -91,6 +92,13 @@
+ 
+ namespace art {
+ 
++#if defined(ANDROPKG)
++// andropkg: how many classes have been resolved, verified and compiled so far, for the app that waits
++// for the compiler (runtime/aot/compiler.cc).
++std::atomic<uint32_t> gAndropkgClassesDone[3];
++static size_t gAndropkgPhase = 0;
++#endif
++
+ static constexpr bool kTimeCompileMethod = !kIsDebugBuild;
+ 
+ // Print additional info during profile guided compilation.
+@@ -476,7 +484,14 @@ static void CompileMethodQuick(
      if ((access_flags & kAccNative) != 0) {
        // Are we extracting only and have support for generic JNI down calls?
        const CompilerOptions& compiler_options = driver->GetCompilerOptions();
@@ -838,6 +924,46 @@ index 23bbe14..1faa796 100644
            InstructionSetHasGenericJniStub(compiler_options.GetInstructionSet())) {
          // Leaving this empty will trigger the generic JNI version
        } else {
+@@ -559,6 +574,9 @@ static void CompileMethodQuick(
+ void CompilerDriver::Resolve(jobject class_loader,
+                              const std::vector<const DexFile*>& dex_files,
+                              TimingLogger* timings) {
++#if defined(ANDROPKG)
++  gAndropkgPhase = 0;
++#endif
+   // Resolution allocates classes and needs to run single-threaded to be deterministic.
+   bool force_determinism = GetCompilerOptions().IsForceDeterminism();
+   ThreadPool* resolve_thread_pool = force_determinism
+@@ -1511,6 +1529,9 @@ class ParallelCompilationManager {
+         }
+         fn_(index);
+         self->AssertNoPendingException();
++#if defined(ANDROPKG)
++        gAndropkgClassesDone[gAndropkgPhase].fetch_add(1, std::memory_order_relaxed);
++#endif
+       }
+     }
+ 
+@@ -1800,6 +1821,9 @@ bool CompilerDriver::FastVerify(jobject jclass_loader,
+ void CompilerDriver::Verify(jobject jclass_loader,
+                             const std::vector<const DexFile*>& dex_files,
+                             TimingLogger* timings) {
++#if defined(ANDROPKG)
++  gAndropkgPhase = 1;
++#endif
+   if (FastVerify(jclass_loader, dex_files, timings)) {
+     return;
+   }
+@@ -2650,6 +2674,9 @@ static void CompileDexFile(CompilerDriver* driver,
+ void CompilerDriver::Compile(jobject class_loader,
+                              const std::vector<const DexFile*>& dex_files,
+                              TimingLogger* timings) {
++#if defined(ANDROPKG)
++  gAndropkgPhase = 2;
++#endif
+   if (kDebugProfileGuidedCompilation) {
+     const ProfileCompilationInfo* profile_compilation_info =
+         GetCompilerOptions().GetProfileCompilationInfo();
 diff --git a/dex2oat/linker/oat_writer.cc b/dex2oat/linker/oat_writer.cc
 index 63d2a42..ce6242b 100644
 --- a/dex2oat/linker/oat_writer.cc

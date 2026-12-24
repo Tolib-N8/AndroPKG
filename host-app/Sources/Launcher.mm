@@ -9,14 +9,14 @@
 // -Dandropkg.metaDir): Application Support/andropkg/meta/<name>/{label,icon.png}.
 // An APK with native libraries needs them converted and signed: on a computer
 // (android-root/native/<name>, scripts/convert-ipa.sh) or here, the first time it opens, with
-// the signing certificate imported once (Sources/NativeInstaller.swift).
+// the signing certificate imported once (Sources/NativeInstaller.swift). With it, the app's own code
+// is compiled then, too (Sources/Compiler.mm).
 #include <dlfcn.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #import "AndroPkgRunner-Swift.h"
-
-
+#import "Compiler.h"
 #import "Launcher.h"
 
 namespace {
@@ -74,6 +74,7 @@ bool PackageHasNativeLibraries(NSString* path) {
 @property(nonatomic, copy) NSString* path;    // the APK (or a split package's directory)
 @property(nonatomic) BOOL builtIn;
 @property(nonatomic) BOOL needsNative;        // native libraries, not converted on a computer
+@property(nonatomic, readonly) BOOL needsLibraries;  // nor here yet
 @end
 @implementation AndropkgApp
 - (NSString*)metaDir { return [SupportDir(@"meta") stringByAppendingPathComponent:self.name]; }
@@ -83,6 +84,7 @@ bool PackageHasNativeLibraries(NSString* path) {
   return l.length ? l : self.name;
 }
 - (UIImage*)icon { return [UIImage imageWithContentsOfFile:[self.metaDir stringByAppendingPathComponent:@"icon.png"]]; }
+- (BOOL)needsLibraries { return self.needsNative && ![AndropkgNativeInstaller isPreparedWithApp:self.name]; }
 @end
 
 NSString* AndropkgMetaDir(NSString* name) {
@@ -129,7 +131,8 @@ BOOL AndropkgImportApk(NSURL* url, NSString** error) {
   BOOL scoped = [url startAccessingSecurityScopedResource];
   NSString* name = url.lastPathComponent.stringByDeletingPathExtension;
   // A file-system friendly name: it names the app's data directory too.
-  NSCharacterSet* bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\:?*\"<>| "];
+  // (ART: "!" is between an APK and a dex file in it.)
+  NSCharacterSet* bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\:?*\"<>|! "];
   name = [[name componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"_"];
   if (name.length == 0) name = @"app";
   NSString* dest = [[SupportDir(@"apps") stringByAppendingPathComponent:name] stringByAppendingPathExtension:@"apk"];
@@ -147,6 +150,7 @@ BOOL AndropkgImportApk(NSURL* url, NSString** error) {
 @interface AndropkgLauncher : UITableViewController <UIDocumentPickerDelegate>
 @property(nonatomic, copy) void (^open)(NSString* apkPath);
 @property(nonatomic, copy) NSArray<AndropkgApp*>* apps;
+@property(nonatomic) BOOL offersCertificate;  // a last row: how the apps get faster
 @end
 
 static CFAbsoluteTime g_asked_store;  // for the certificate; 0: not asked
@@ -156,7 +160,8 @@ static CFAbsoluteTime g_asked_store;  // for the certificate; 0: not asked
   [super viewDidLoad];
   self.title = @"AndroPkg";
   self.navigationController.navigationBar.prefersLargeTitles = YES;
-  self.tableView.rowHeight = 72;
+  self.tableView.rowHeight = UITableViewAutomaticDimension;
+  self.tableView.estimatedRowHeight = 72;
   self.navigationItem.rightBarButtonItem =
       [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(add)];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reload) name:AndropkgAppsChanged object:nil];
@@ -165,6 +170,8 @@ static CFAbsoluteTime g_asked_store;  // for the certificate; 0: not asked
 }
 - (void)reload {
   self.apps = InstalledApps();
+  self.offersCertificate = !AndropkgNativeInstaller.hasCertificate &&
+      [self.apps indexOfObjectPassingTest:^(AndropkgApp* a, NSUInteger, BOOL*) { return static_cast<BOOL>(!a.builtIn); }] != NSNotFound;
   [self.tableView reloadData];
   if (self.apps.count == 0) {
     UILabel* empty = [UILabel new];
@@ -177,18 +184,28 @@ static CFAbsoluteTime g_asked_store;  // for the certificate; 0: not asked
     self.tableView.backgroundView = nil;
   }
 }
-- (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s { return self.apps.count; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView*)t { return self.offersCertificate ? 2 : 1; }
+- (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s { return s == 0 ? self.apps.count : 1; }
 - (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)ip {
   UITableViewCell* c = [t dequeueReusableCellWithIdentifier:@"app"]
                            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"app"];
-  AndropkgApp* a = self.apps[ip.row];
   UIListContentConfiguration* cfg = c.defaultContentConfiguration;
+  if (ip.section == 1) {
+    cfg.text = @"Ускорить приложения";
+    cfg.secondaryText = @"С сертификатом подписи их код скомпилируется на iPhone";
+    cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+    cfg.image = [UIImage systemImageNamed:@"bolt.fill"];
+    cfg.imageProperties.reservedLayoutSize = CGSizeMake(52, 52);
+    c.contentConfiguration = cfg;
+    c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return c;
+  }
+  AndropkgApp* a = self.apps[ip.row];
   cfg.text = a.label;
-  BOOL pending = a.needsNative && ![AndropkgNativeInstaller isPreparedWithApp:a.name];
-  BOOL noCert = pending && !AndropkgNativeInstaller.hasCertificate;
+  BOOL noCert = a.needsLibraries && !AndropkgNativeInstaller.hasCertificate;
   cfg.secondaryText = noCert ? @"Нативный код: нужен сертификат подписи"
-                      : pending ? @"Нативный код подготовится при первом запуске"
-                                : (a.builtIn ? @"Встроенное" : @"Установлено");
+                      : a.needsLibraries || AndropkgNeedsCompiling(a.path) ? @"Подготовится при запуске"
+                                                                          : (a.builtIn ? @"Встроенное" : @"Установлено");
   cfg.secondaryTextProperties.color = noCert ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;
   UIImage* icon = a.icon;
   if (!icon) icon = [UIImage systemImageNamed:@"app.dashed"];
@@ -223,31 +240,37 @@ static CFAbsoluteTime g_asked_store;  // for the certificate; 0: not asked
 }
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip {
   [t deselectRowAtIndexPath:ip animated:YES];
-  [self openApp:self.apps[ip.row]];
+  if (ip.section == 1) [self askForCertificate:nil];
+  else [self openApp:self.apps[ip.row]];
 }
 - (void)openApp:(AndropkgApp*)a {
-  if (a.needsNative && ![AndropkgNativeInstaller isPreparedWithApp:a.name]) {
-    if (!AndropkgNativeInstaller.hasCertificate) {
-      [self askForCertificate:a.label];
-    } else {
-      [self prepare:a];
-    }
-    return;
+  if (a.needsLibraries && !AndropkgNativeInstaller.hasCertificate) {
+    [self askForCertificate:a.label];
+  } else if (a.needsLibraries || AndropkgNeedsCompiling(a.path)) {
+    [self prepare:a];
+  } else if (self.open) {
+    self.open(a.path);
   }
-  if (self.open) self.open(a.path);
 }
-// The app's native libraries: converted and signed here, then it opens.
+// The app's native libraries, converted and signed here, and its dex code, compiled; then it opens.
 - (void)prepare:(AndropkgApp*)a {
   UIAlertController* progress = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Подготовка «%@»", a.label]
-                                                                    message:@"Конвертация нативных библиотек…"
+                                                                    message:@"Это займёт несколько секунд."
                                                              preferredStyle:UIAlertControllerStyleAlert];
-  [self presentViewController:progress animated:YES completion:nil];
+  [self presentViewController:progress animated:YES completion:^{ [self prepare:a showing:progress]; }];
+}
+- (void)prepare:(AndropkgApp*)a showing:(UIAlertController*)progress {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    NSString* err = [AndropkgNativeInstaller prepareWithApk:a.path app:a.name progress:^(NSString* lib, NSInteger done, NSInteger total) {
+    NSString* err = !a.needsLibraries ? nil : [AndropkgNativeInstaller prepareWithApk:a.path app:a.name progress:^(NSString* lib, NSInteger done, NSInteger total) {
       dispatch_async(dispatch_get_main_queue(), ^{
         progress.message = [NSString stringWithFormat:@"%@\n(%ld из %ld)", lib, (long)done + 1, (long)total];
       });
     }];
+    if (!err && AndropkgNeedsCompiling(a.path)) {
+      AndropkgCompile(a.path, ^(float done) {
+        progress.message = [NSString stringWithFormat:@"Компиляция кода: %d %%", static_cast<int>(done * 100)];
+      });
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
       [progress dismissViewControllerAnimated:YES completion:^{
         if (err) {
@@ -267,15 +290,17 @@ static CFAbsoluteTime g_asked_store;  // for the certificate; 0: not asked
   while (top.presentedViewController) top = top.presentedViewController;
   [top presentViewController:alert animated:YES completion:nil];
 }
+// For the native libraries of the app of this name, or (nil) to make all of them faster.
 - (void)askForCertificate:(NSString*)label {
-  NSString* team = AndropkgNativeInstaller.appTeam ?: @"?";
+  NSString* why = label ? [NSString stringWithFormat:@"В «%@» есть нативные библиотеки. iOS загрузит их, только если они", label]
+                        : @"Скомпилированный код приложений работает в несколько раз быстрее. iOS выполнит его, только если он";
   UIAlertController* alert = [UIAlertController
       alertControllerWithTitle:@"Нужен сертификат подписи"
                        message:[NSString stringWithFormat:
-                                   @"В «%@» есть нативные библиотеки. iOS загрузит их, только если они подписаны тем же "
-                                   @"сертификатом, что и AndroPkg (команда %@).\n\nЭкспортируйте его с закрытым ключом "
-                                   @"(.p12) из «Связки ключей» на Mac и откройте файл в AndroPkg. Это нужно один раз.",
-                                   label, team]
+                                   @"%@ %@ тем же сертификатом, что и AndroPkg (команда %@).\n\nЭкспортируйте его с "
+                                   @"закрытым ключом (.p12) из «Связки ключей» на Mac и откройте файл в AndroPkg. Это "
+                                   @"нужно один раз.",
+                                   why, label ? @"подписаны" : @"подписан", AndropkgNativeInstaller.appTeam ?: @"?"]
                 preferredStyle:UIAlertControllerStyleAlert];
   for (NSArray<NSString*>* store in @[ @[ @"SideStore", @"sidestore" ], @[ @"AltStore", @"altstore-classic" ] ]) {
     if (![UIApplication.sharedApplication canOpenURL:[NSURL URLWithString:[store[1] stringByAppendingString:@"://"]]]) continue;
@@ -334,18 +359,20 @@ static CFAbsoluteTime g_asked_store;  // for the certificate; 0: not asked
   if (err) {
     [self message:@"Сертификат не импортирован" text:err];
   } else {
-    [self message:@"Сертификат импортирован" text:@"Приложения с нативным кодом теперь подготавливаются на телефоне."];
+    [self message:@"Сертификат импортирован" text:@"Код приложений теперь компилируется и подписывается на iPhone, когда они открываются в первый раз."];
     [self reload];
   }
 }
 - (UISwipeActionsConfiguration*)tableView:(UITableView*)t trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath*)ip {
-  AndropkgApp* a = self.apps[ip.row];
-  if (a.builtIn) return nil;
+  AndropkgApp* a = ip.section == 0 ? self.apps[ip.row] : nil;
+  if (!a || a.builtIn) return nil;
   UIContextualAction* del = [UIContextualAction
       contextualActionWithStyle:UIContextualActionStyleDestructive
                           title:@"Удалить"
                         handler:^(UIContextualAction*, UIView*, void (^done)(BOOL)) {
                           NSFileManager* fm = NSFileManager.defaultManager;
+                          AndropkgRemoveCode(a.path);
+                          [fm removeItemAtPath:[AndropkgNativeInstaller nativeDirForApp:a.name] error:nil];
                           [fm removeItemAtPath:a.path error:nil];
                           [fm removeItemAtPath:a.metaDir error:nil];
                           [fm removeItemAtPath:[SupportDir(@"data/app") stringByAppendingPathComponent:a.name] error:nil];

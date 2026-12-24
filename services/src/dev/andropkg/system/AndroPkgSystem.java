@@ -167,11 +167,6 @@ public final class AndroPkgSystem {
                 (Object) new String[] {"seq=1"});
     }
 
-    /**
-     * scripts/convert-ipa.sh: the app's launcher icon as a 1024x1024 PNG, drawn by the framework
-     * itself (adaptive and vector icons included). An adaptive icon is drawn whole, background and
-     * foreground without a mask: iOS applies its own.
-     */
     /** The iOS launcher's name and icon for this app (host-app Launcher.mm), once. */
     private static void writeLauncherMeta(String dir) {
         if (dir == null || new java.io.File(dir, "label").exists()) return;
@@ -203,10 +198,16 @@ public final class AndroPkgSystem {
         return new android.content.res.Resources(am, dm, config);
     }
 
+    /**
+     * The app's launcher icon as a PNG, drawn by the framework itself (adaptive and vector icons
+     * included). An adaptive icon is drawn whole, background and foreground without a mask: iOS
+     * applies its own.
+     */
     private static boolean renderIcon(String out, final int size) {
         try {
             android.content.res.Resources res = appResources();
-            int id = appInfo.icon != 0 ? appInfo.icon : appInfo.logo;
+            int id = appInfo.icon != 0 ? appInfo.icon
+                    : appInfo.logo != 0 ? appInfo.logo : android.R.drawable.sym_def_app_icon;
             android.graphics.drawable.Drawable d = res.getDrawableForDensity(id,
                     android.util.DisplayMetrics.DENSITY_XXXHIGH, null);
             android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(size, size,

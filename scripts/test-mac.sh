@@ -29,7 +29,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
         ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH ANDROPKG_TEST_SPEECH \
-        ANDROPKG_TEST_CONTACTS ANDROPKG_TEST_CALENDAR \
+        ANDROPKG_TEST_CONTACTS ANDROPKG_TEST_CALENDAR ANDROPKG_RAN \
         ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_TEST_LAYERS ANDROPKG_LINK ANDROPKG_NO_GPU
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
@@ -46,6 +46,33 @@ if [ -z "${ANDROPKG_NO_AOT:-}" ]; then  # (scripts/aot-profile.sh runs all of th
   for f in interpreted compiled; do grep "^check " "$log/aot-$f.log" | sort -u >"$log/aot-$f.txt"; done
   cmp -s "$log/aot-interpreted.txt" "$log/aot-compiled.txt" || fail "aot: the results differ" aot-compiled
   echo "ok   aot results"
+  # As on the iPhone: the compiler, then the app, in one process (runtime/aot/compiler.cc).
+  run compile-and-run "WidgetsTest.*onCreate done" --compile "$root/build/apps/widgets.apk" widgets.apk "$log/one.odex" 10000000 \
+    -Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 -cp build/services/services.dex \
+    dev.andropkg.system.AndroPkgSystem "$root/build/apps/widgets.apk" "$root/build/android-root/data/app/widgets"
+  [ -s "$log/one.odex" ] || fail "compile-and-run: no code" compile-and-run
+  # Of a large app (here: any), what its baseline profile names is compiled; without one, nothing.
+  cp build/apps/library.apk "$log/large.apk"
+  ANDROPKG_AOT_LIMIT=1 scripts/aot-app.sh "$log/large.apk" "$log" >"$log/profile.log"
+  grep -q "left to the interpreter: no baseline profile" "$log/profile.log" || fail "no baseline profile" profile
+  hot=$(python3 tests/aot/baseline_profile.py "$log/large.apk")
+  ANDROPKG_AOT_LIMIT=1 scripts/aot-app.sh "$log/large.apk" "$log" >"$log/profile.log"
+  grep -q "compiled in part: ${hot% hot methods} methods of its baseline profile" "$log/profile.log" || fail "baseline profile ($hot)" profile
+  [ -s "$log/oat/arm64/large.odex" ] || fail "baseline profile: no code" profile
+  echo "ok   baseline profile"
+  # And the methods that ran before, which the runtime records (runtime/art/method_profile.cc).
+  dir="$log/used"; ran="$dir/oat/arm64/large.ran"; mkdir -p "$dir/oat/arm64"; cp build/apps/storage.apk "$dir/large.apk"
+  large="-Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 -verbose:oat -cp build/services/services.dex
+    dev.andropkg.system.AndroPkgSystem $dir/large.apk $root/build/android-root/data/app/storage"
+  ANDROPKG_RAN=$ran run used-before "\[storage\] done" $large
+  n=$(($(wc -c <"$ran") / 8))
+  ANDROPKG_RAN=$ran ANDROPKG_AOT_LIMIT=1 scripts/aot-app.sh "$dir/large.apk" "$dir" >"$log/ran.log"
+  [ "$n" -gt 10 ] && grep -q "no baseline profile, $n that ran" "$log/ran.log" || fail "compiled by use ($n methods)" ran
+  ANDROPKG_RAN=$ran run used-after "\[storage\] done" $large
+  grep -q "large.odex is kOatUpToDate" "$log/used-after.log" || fail "used-after: the code was not used" used-after
+  later=$(($(wc -c <"$ran") / 8 - n))
+  [ "$later" -lt 5 ] || fail "used-after: $later more methods were interpreted" used-after
+  echo "ok   compiled by use ($n methods)"
 fi
 run looper "looper done" -cp build/tests/looper/classes.dex LooperTest
 run resources "resources ok" -cp build/tests/resources/classes.dex ResourcesTest

@@ -106,7 +106,9 @@ done
 # 6. Build and sign.
 log "building"
 (cd host-app && xcodegen generate --quiet)
-set -- PRODUCT_NAME="$name" INFOPLIST_FILE="$plist" INFOPLIST_KEY_CFBundleDisplayName="$label"
+# (The app is compiled already: the compiler that AndroPkg has for APKs opened in it stays out.)
+set -- PRODUCT_NAME="$name" INFOPLIST_FILE="$plist" INFOPLIST_KEY_CFBundleDisplayName="$label" \
+  EXCLUDED_SOURCE_FILE_NAMES=libandropkg_compiler.dylib
 [ -z "$bid" ] || set -- "$@" PRODUCT_BUNDLE_IDENTIFIER="$bid"
 [ -z "$icon_settings" ] || set -- "$@" "$icon_settings"
 dest="generic/platform=iOS"

@@ -380,21 +380,34 @@ if(ANDROPKG_PLATFORM STREQUAL "macos")
   add_dependencies(dalvikvm libjavacore_dylib libopenjdk_dylib libicu_jni_dylib libmedia_jni_dylib libsoundpool_dylib andropkg_ndk andropkg_gl)
 endif()
 
-# dex2oat: Android bytecode -> arm64 code on the Mac, ahead of time (iOS runs no code made on the
-# phone). Its own copy of nothing: the runtime it needs is libart.dylib.
+# dex2oat: Android bytecode -> arm64 code, ahead of time (iOS runs no code that is not signed). Its
+# own copy of nothing: the runtime it needs is libart.dylib.
 if(TARGET dex2oat_main)
   foreach(_t libart-compiler libart-dex2oat dex2oat_main)
     target_include_directories(${_t} PRIVATE ${ANDROPKG_ASM_DEFINES_DIR})
     add_dependencies(${_t} andropkg_asm_defines)
   endforeach()
-  add_executable(dex2oat $<TARGET_OBJECTS:dex2oat_main> $<TARGET_OBJECTS:libart-dex2oat>
-                 $<TARGET_OBJECTS:libart-compiler> $<TARGET_OBJECTS:libart-dexlayout>
-                 $<TARGET_OBJECTS:libart-disassembler> $<TARGET_OBJECTS:libvixl>)
-  target_link_libraries(dex2oat PRIVATE andropkg_art z)
-  set_target_properties(dex2oat PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
+  set(_dex2oat $<TARGET_OBJECTS:dex2oat_main> $<TARGET_OBJECTS:libart-dex2oat>
+      $<TARGET_OBJECTS:libart-compiler> $<TARGET_OBJECTS:libart-dexlayout>
+      $<TARGET_OBJECTS:libart-disassembler> $<TARGET_OBJECTS:libvixl>)
 
-  # profman: which methods dex2oat compiles.
-  add_executable(profman $<TARGET_OBJECTS:profman_main>)
-  target_link_libraries(profman PRIVATE andropkg_art z)
-  set_target_properties(profman PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
+  # In the process that asks for it: AndroPkg's launcher, for the apps installed on the iPhone.
+  add_library(andropkg_compiler SHARED ${_dex2oat} ${CMAKE_CURRENT_SOURCE_DIR}/aot/compiler.cc)
+  target_include_directories(andropkg_compiler PRIVATE $<TARGET_PROPERTY:dex2oat_main,INCLUDE_DIRECTORIES>)
+  target_compile_options(andropkg_compiler PRIVATE $<TARGET_PROPERTY:dex2oat_main,COMPILE_OPTIONS>)
+  target_link_libraries(andropkg_compiler PRIVATE andropkg_art z)
+  target_link_options(andropkg_compiler PRIVATE "LINKER:-dead_strip" "LINKER:-exported_symbol,_andropkg_compile*")
+  set_target_properties(andropkg_compiler PROPERTIES LINKER_LANGUAGE CXX INSTALL_NAME_DIR "@rpath"
+                        BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
+
+  if(ANDROPKG_PLATFORM STREQUAL "macos")
+    add_executable(dex2oat ${_dex2oat})
+    target_link_libraries(dex2oat PRIVATE andropkg_art z)
+    set_target_properties(dex2oat PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
+
+    # profman: which methods dex2oat compiles.
+    add_executable(profman $<TARGET_OBJECTS:profman_main>)
+    target_link_libraries(profman PRIVATE andropkg_art z)
+    set_target_properties(profman PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
+  endif()
 endif()
