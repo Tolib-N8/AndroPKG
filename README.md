@@ -176,6 +176,9 @@ ANDROPKG_INTERACTIVE=1 scripts/runner-ios.sh --apk <name>
 
 # 5. One Android app as its own iOS app: name, launcher icon, preverified classes
 scripts/convert-ipa.sh path/to/app.apk -o app.ipa --install
+
+# 6. AndroPkg.ipa and source.json for AltStore, SideStore and other signing tools
+scripts/package-ipa.sh --version 1.0
 ```
 
 <details>

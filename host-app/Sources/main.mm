@@ -757,7 +757,7 @@ static NSString* RunningApp() { return g_running_apk.lastPathComponent; }
   BOOL files = NO;
   for (UIOpenURLContext* c in contexts) {
     if (!c.URL.isFileURL) {
-      OpenLink(c.URL);
+      if (!AndropkgCertificateGiven(c.URL)) OpenLink(c.URL);
       continue;
     }
     files = YES;

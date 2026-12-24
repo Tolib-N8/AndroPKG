@@ -19,7 +19,8 @@ targets:
       - path: ../build/ios-stage/android-root
         type: folder
         buildPhase: resources
-      # The launcher icon of an app converted with scripts/convert-ipa.sh (absent otherwise).
+      # The icon: AndroPkg's own (host-app/Assets.xcassets, drawn as icon.svg), or that of an app
+      # converted with scripts/convert-ipa.sh.
       - path: ../build/ios-stage/Assets.xcassets
         optional: true
     settings:
@@ -28,7 +29,8 @@ targets:
         # dev apps share one bundle id / slot (installing one replaces the other).
         PRODUCT_BUNDLE_IDENTIFIER: $(ANDROPKG_BUNDLE_PREFIX).spikes
         PRODUCT_NAME: AndroPkgRunner
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""  # (convert-ipa.sh passes AppIcon with its catalog)
+        PRODUCT_MODULE_NAME: AndroPkgRunner  # (AndroPkgRunner-Swift.h, whatever the name of the app)
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""  # (the scripts pass AppIcon with its catalog)
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Info-extra.plist
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

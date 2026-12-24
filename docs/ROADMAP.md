@@ -246,4 +246,6 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - 🔄 **App stores inside AndroPkg.** A `PackageInstaller` bridge: an APK (or split APKs) a
   store installs lands in the launcher, and the store sees it as installed. The F-Droid client
   browses, searches and installs on the Mac; RuStore is next.
-- ⏳ Packaging for AltStore/SideStore.
+- ✅ Packaging for AltStore/SideStore (`scripts/package-ipa.sh`): an IPA that these tools sign, with
+  nothing of its builder's in it, and the source they read to install and update it. For apps with
+  native code the launcher asks the store for its certificate. (Not yet tried with the stores.)

@@ -149,6 +149,8 @@ BOOL AndropkgImportApk(NSURL* url, NSString** error) {
 @property(nonatomic, copy) NSArray<AndropkgApp*>* apps;
 @end
 
+static CFAbsoluteTime g_asked_store;  // for the certificate; 0: not asked
+
 @implementation AndropkgLauncher
 - (void)viewDidLoad {
   [super viewDidLoad];
@@ -275,10 +277,29 @@ BOOL AndropkgImportApk(NSURL* url, NSString** error) {
                                    @"(.p12) из «Связки ключей» на Mac и откройте файл в AndroPkg. Это нужно один раз.",
                                    label, team]
                 preferredStyle:UIAlertControllerStyleAlert];
+  for (NSArray<NSString*>* store in @[ @[ @"SideStore", @"sidestore" ], @[ @"AltStore", @"altstore-classic" ] ]) {
+    if (![UIApplication.sharedApplication canOpenURL:[NSURL URLWithString:[store[1] stringByAppendingString:@"://"]]]) continue;
+    [alert addAction:[UIAlertAction actionWithTitle:[@"Взять из " stringByAppendingString:store[0]] style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction*) { [self askStore:store[1] named:store[0]]; }]];
+  }
   [alert addAction:[UIAlertAction actionWithTitle:@"Выбрать файл .p12" style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction*) { [self pickCertificate]; }]];
   [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
   [self presentViewController:alert animated:YES completion:nil];
+}
+// The store that installed AndroPkg has the certificate, and hands it over if the user agrees there:
+// it opens our address with the .p12 (base64) and its password put in (LiveContainer asks this way).
+- (void)askStore:(NSString*)scheme named:(NSString*)name {
+  NSURLComponents* u = [NSURLComponents new];
+  u.scheme = scheme;
+  u.host = @"certificate";
+  NSCharacterSet* plain = NSCharacterSet.alphanumericCharacterSet;
+  u.percentEncodedQuery = [@"callback_template=" stringByAppendingString:
+      [@"andropkg://certificate?cert=$(BASE64_CERT)&password=$(PASSWORD)" stringByAddingPercentEncodingWithAllowedCharacters:plain]];
+  g_asked_store = CFAbsoluteTimeGetCurrent();
+  [UIApplication.sharedApplication openURL:u.URL options:@{} completionHandler:^(BOOL opened) {
+    if (!opened) [self message:[name stringByAppendingString:@" не открылся"] text:@"Выберите файл .p12."];
+  }];
 }
 - (void)pickCertificate {
   UTType* p12 = [UTType typeWithIdentifier:@"com.rsa.pkcs-12"] ?: UTTypeData;
@@ -298,14 +319,7 @@ BOOL AndropkgImportApk(NSURL* url, NSString** error) {
   }];
   __weak UIAlertController* weak = alert;
   [alert addAction:[UIAlertAction actionWithTitle:@"Импортировать" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-    NSString* err = [AndropkgNativeInstaller importCertificate:path password:weak.textFields.firstObject.text ?: @""];
-    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-    if (err) {
-      [self message:@"Сертификат не импортирован" text:err];
-    } else {
-      [self message:@"Сертификат импортирован" text:@"Приложения с нативным кодом теперь подготавливаются на телефоне."];
-      [self reload];
-    }
+    [self importCertificate:path password:weak.textFields.firstObject.text ?: @""];
   }]];
   [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction*) {
     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
@@ -313,6 +327,16 @@ BOOL AndropkgImportApk(NSURL* url, NSString** error) {
   UIViewController* top = self;
   while (top.presentedViewController) top = top.presentedViewController;
   [top presentViewController:alert animated:YES completion:nil];
+}
+- (void)importCertificate:(NSString*)path password:(NSString*)password {
+  NSString* err = [AndropkgNativeInstaller importCertificate:path password:password];
+  [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+  if (err) {
+    [self message:@"Сертификат не импортирован" text:err];
+  } else {
+    [self message:@"Сертификат импортирован" text:@"Приложения с нативным кодом теперь подготавливаются на телефоне."];
+    [self reload];
+  }
 }
 - (UISwipeActionsConfiguration*)tableView:(UITableView*)t trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath*)ip {
   AndropkgApp* a = self.apps[ip.row];
@@ -373,6 +397,32 @@ void AndropkgCertificateOpened(NSURL* url) {
     return;
   }
   dispatch_async(dispatch_get_main_queue(), ^{ [l importCertificate:copy]; });
+}
+
+BOOL AndropkgCertificateGiven(NSURL* url) {
+  if (![url.scheme isEqualToString:@"andropkg"] || ![url.host isEqualToString:@"certificate"]) return NO;
+  // (Only an answer: anyone can open the address.)
+  BOOL asked = g_asked_store > 0 && CFAbsoluteTimeGetCurrent() - g_asked_store < 600;
+  g_asked_store = 0;
+  AndropkgLauncher* l = g_shown_launcher;
+  if (!asked || !l) {
+    NSLog(@"andropkg: a certificate that was not asked for");
+    return YES;
+  }
+  NSString *cert = nil, *password = @"";
+  for (NSURLQueryItem* i in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems) {
+    if ([i.name isEqualToString:@"cert"]) cert = i.value.stringByRemovingPercentEncoding ?: i.value;
+    if ([i.name isEqualToString:@"password"]) password = i.value ?: @"";
+  }
+  NSData* p12 = cert ? [[NSData alloc] initWithBase64EncodedString:[cert stringByReplacingOccurrencesOfString:@" " withString:@"+"]
+                                                        options:NSDataBase64DecodingIgnoreUnknownCharacters] : nil;
+  NSString* copy = [NSTemporaryDirectory() stringByAppendingPathComponent:@"store.p12"];
+  BOOL ok = p12.length && [p12 writeToFile:copy options:NSDataWritingAtomic | NSDataWritingFileProtectionComplete error:nil];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (ok) [l importCertificate:copy password:password];
+    else [l message:@"Сертификат не получен" text:@"Выберите файл .p12."];
+  });
+  return YES;
 }
 
 NSString* AndropkgDeviceNativeDir(NSString* name) { return [AndropkgNativeInstaller nativeDirForApp:name]; }

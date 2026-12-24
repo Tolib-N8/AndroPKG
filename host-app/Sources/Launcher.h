@@ -17,6 +17,9 @@ void AndropkgAddHomeButton(UIView* root);
 extern NSString* const AndropkgScreenTurned;
 // A .p12 opened in AndroPkg: the launcher asks for its password and imports it.
 void AndropkgCertificateOpened(NSURL* url);
+// andropkg://certificate?cert=…&password=…, from the store that signed AndroPkg (SideStore, AltStore),
+// if the launcher has asked it. NO: another address.
+BOOL AndropkgCertificateGiven(NSURL* url);
 // Where the app's native libraries are when converted on the device (may not exist).
 NSString* AndropkgDeviceNativeDir(NSString* name);
 // Takes AndroPkg to the home screen and ends it (the Android app is paused and stopped first).

@@ -98,10 +98,26 @@
 	<true/>
 	<key>GCSupportsControllerUserInteraction</key>
 	<true/>
+	<!-- The answer of SideStore or AltStore with the certificate (Launcher.mm). A converted app has
+	     its own schemes instead (scripts/convert-ipa.sh). -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.andropkg</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>andropkg</string>
+			</array>
+		</dict>
+	</array>
 	<!-- Links to other apps (tg:, whatsapp:, ...): Android apps look whether one opens them, and
 	     iOS answers only for the schemes listed (at most 50). -->
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
+		<!-- (The stores that may have installed AndroPkg: they have its certificate.) -->
+		<string>sidestore</string>
+		<string>altstore-classic</string>
 		<string>tg</string>
 		<string>whatsapp</string>
 		<string>viber</string>

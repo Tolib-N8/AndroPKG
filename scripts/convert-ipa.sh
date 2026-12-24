@@ -82,7 +82,7 @@ ANDROPKG_STAGE_ONLY=$name scripts/stage-android-root.sh build/ios-stage >/dev/nu
 scripts/prepare-native-libs.sh "$root/$dst" "$root/build/ios-stage/android-root/native/$name" ios >/dev/null
 plist="$work/Info.plist"
 cp host-app/Info-extra.plist "$plist"
-/usr/libexec/PlistBuddy -c "Add :AndroPkgAPK string $apk_rel" "$plist"
+/usr/libexec/PlistBuddy -c "Add :AndroPkgAPK string $apk_rel" -c "Delete :CFBundleURLTypes" "$plist"
 # Links that open the app (its intent filters' own schemes), from other iOS apps too.
 schemes=$(LC_ALL=C sed -n 's/.*link scheme \([a-z][a-z0-9+.-]*\)$/\1/p' "$work/icon.log" | grep -vxE 'mailto|tel|sms|smsto|mms|mmsto|geo|market|intent' | sort -u)
 if [ -n "$schemes" ]; then
