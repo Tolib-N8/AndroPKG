@@ -10,6 +10,7 @@
 //   the Storage Access Framework        UIDocumentPickerViewController
 //   tel:, mailto:, maps, settings       openURL
 //   a contact, picked or a new one      CNContactPickerViewController, CNContactViewController
+//   an event, a new one or the user's   EKEventEditViewController, EKEventViewController
 //   a document to print                 UIPrintInteractionController
 //   the package installer, changes to
 //   the media library                   UIAlertController
@@ -18,6 +19,7 @@
 #include <dlfcn.h>
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <ContactsUI/ContactsUI.h>
+#import <EventKitUI/EventKitUI.h>
 #import <PhotosUI/PhotosUI.h>
 #import <QuickLook/QuickLook.h>
 #import <SafariServices/SafariServices.h>
@@ -36,6 +38,7 @@
                                        ASWebAuthenticationPresentationContextProviding, QLPreviewControllerDataSource,
                                        QLPreviewControllerDelegate, UIDocumentPickerDelegate,
                                        CNContactPickerDelegate, CNContactViewControllerDelegate,
+                                       EKEventEditViewDelegate, EKEventViewDelegate,
                                        UIPrintInteractionControllerDelegate>
 @property(nonatomic) int requestId;
 @property(nonatomic) BOOL answered;
@@ -220,6 +223,38 @@ static void Present(AndropkgRequest* request, UIViewController* screen) {
     screen.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose primaryAction:close];
   }
   Present(self, nav);
+}
+
+// ---- the calendar ----
+
+- (void)eventEditViewController:(EKEventEditViewController*)screen didCompleteWithAction:(EKEventEditViewAction)action {
+  NSString* ident = screen.event.eventIdentifier;
+  [screen dismissViewControllerAnimated:YES completion:nil];
+  [self answer:action == EKEventEditViewActionSaved ? @[ ident ?: @"" ] : nil];
+}
+- (void)eventViewController:(EKEventViewController*)screen didCompleteWithAction:(EKEventViewAction)action {
+  [screen.navigationController dismissViewControllerAnimated:YES completion:nil];
+}
+
+// A new event needs no permission: iOS shows this screen outside of the app.
+- (void)showEvent:(NSString*)json edit:(BOOL)edit {
+  auto make = Runtime<void* (*)(const char*)>("andropkg_calendar_event");
+  auto store = Runtime<void* (*)()>("andropkg_calendar_store");
+  EKEvent* event = make && json ? CFBridgingRelease(make(json.UTF8String)) : nil;
+  if (!event || !store) return;
+  if (edit) {
+    EKEventEditViewController* screen = [EKEventEditViewController new];
+    screen.eventStore = (__bridge EKEventStore*)store();
+    screen.event = event;
+    screen.editViewDelegate = self;
+    Present(self, screen);
+  } else {
+    EKEventViewController* screen = [EKEventViewController new];
+    screen.event = event;
+    screen.allowsEditing = YES;
+    screen.delegate = self;
+    Present(self, [[UINavigationController alloc] initWithRootViewController:screen]);
+  }
 }
 
 // ---- printing ----
@@ -554,6 +589,8 @@ static void ShowRequest(int requestId, NSString* kind, NSDictionary<NSString*, N
       screen.allowsEditing = YES;
       [r showContact:screen closable:YES];
     }
+  } else if ([kind isEqualToString:@"new-event"] || [kind isEqualToString:@"show-event"]) {
+    [r showEvent:args[@"json"].firstObject edit:args[@"edit"] != nil || [kind isEqualToString:@"new-event"]];
   } else if ([kind isEqualToString:@"media"]) {
     AskAboutMedia(r, args);
   } else if ([kind isEqualToString:@"install"]) {

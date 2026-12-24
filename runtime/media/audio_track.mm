@@ -38,6 +38,7 @@ void andropkg_bind_nsd(JNIEnv* env, jclass c);  // service_discovery.cc
 void andropkg_bind_bluetooth(JNIEnv* env, jclass c);  // bluetooth.mm
 void andropkg_bind_speech(JNIEnv* env, jclass c);  // speech.mm
 void andropkg_bind_contacts(JNIEnv* env, jclass c);  // contacts.mm
+void andropkg_bind_calendar(JNIEnv* env, jclass c);  // calendar.mm
 
 namespace {
 
@@ -798,6 +799,10 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
   }
   if (jclass p = LoadServicesClass(env, "dev.andropkg.system.ContactsProvider")) {
     andropkg_bind_contacts(env, p);  // (contacts.mm)
+    env->DeleteLocalRef(p);
+  }
+  if (jclass p = LoadServicesClass(env, "dev.andropkg.system.CalendarProvider")) {
+    andropkg_bind_calendar(env, p);  // (calendar.mm)
     env->DeleteLocalRef(p);
   }
   InstallRemoteCommands();

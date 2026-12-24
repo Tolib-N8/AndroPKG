@@ -23,7 +23,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
         ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH ANDROPKG_TEST_SPEECH \
-        ANDROPKG_TEST_CONTACTS \
+        ANDROPKG_TEST_CONTACTS ANDROPKG_TEST_CALENDAR \
         ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_TEST_LAYERS ANDROPKG_LINK ANDROPKG_NO_GPU
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
@@ -513,6 +513,34 @@ for want in "denied: SecurityException" "picked without it: Ada Lovelace" "permi
   grep -qE "\[contacts\] $want" "$log/contacts-ask.log" || fail "contacts: $want" contacts-ask
 done
 echo "ok   contacts checks"
+# CalendarContract on (pretend) calendars of iOS, after iOS has asked: calendars, an event with its
+# reminders and guests, a series and its occurrences, whole days, search; events made, changed and
+# deleted, a series with exceptions, other years, a calendar of the app's own; iOS's screens.
+ANDROPKG_TEST_CALENDAR=ask ANDROPKG_TEST_HOST="new-event=E1|;show-event=;open=" ANDROPKG_TEST_SCRIPT="wait 60000; exit" \
+  run calendar "\[calendar\] done" $(apk calendar)
+for want in "refused: SecurityException$" "asked: 2 0 0$" \
+    "calendars: \[Home iCloud com.apple.caldav 700 1 1; Holidays Subscribed com.apple.subscribed 200 1 0\]$" \
+    "event: Dentist Main St 1 Bring the card Europe/Berlin 0 1 ada@example.com 1 1 Home 1 03-02 09:00 03-02 10:00 ff1badf8 vnd.android.cursor.item/event$" \
+    "reminders: \[30 1; 1440 1\]$" "guests: \[Ada ada@example.com 1 2 Dentist; Bob bob@example.com 3 1 Dentist\]$" \
+    "series: \[FREQ=WEEKLY;COUNT=6;BYDAY=MO,WE P900S null\]$" \
+    "agenda: \[Spring 03-02 00:00, Dentist 03-02 09:00, Стендап 03-02 10:00, Стендап 03-04 10:00, .*, Стендап 03-18 10:00\]$" \
+    "whole days: \[Spring 2461102 2461103 0 1440 1\]$" "minutes: true true 60$" "search: \[Dentist\]\[Dentist\]\[\]$" \
+    "made: 3 Lunch Café dev.andropkg.test.calendar 1 1 Europe/Berlin \[10; 60\] \[Lunch 03-05 11:00\]$" "told: true$" \
+    "changed: 1 1 Long lunch Café 03-05 13:30 \[10\]$" "own things: \[color blue\] 1 \[Eve 1 Long lunch\]$" "removed: 1 \[\] \[\]$" \
+    "new series: FREQ=DAILY;UNTIL=20260405T235959Z.* P5400S null \[Gym 04-01 16:00, Gym 04-03 16:00, Gym 04-04 16:00, Gym 04-05 16:00\]$" \
+    "one less: true \[Gym 04-01 16:00, Gym 04-04 16:00, Gym 04-05 16:00\]$" \
+    "one other: Pool true 04-04 16:00 04-04 18:00 04-04 19:30 \[Gym 04-01 16:00, Pool 04-04 18:00, Gym 04-05 16:00\]$" \
+    "series removed: 1 \[\]$" "whole day made: \[Trip 2461162 2461163\] 1$" "long ago: \[Moon 07-20 20:00\] Moon 1$" "read only: null \[\]$" \
+    "wrong: Event values must include an eventTimezone; Only sync adapters may write to calendars$" \
+    "new calendar: 1 \[Checks Tests LOCAL tests\] Checks ff00ff00 1 \[\]$" "new event's screen: true -1 Dentist$" "closed: true 0 null$" \
+    "event's screen: true 0 null$" "day's screen: true 0 null$"; do
+  grep -qE "\[calendar\] $want" "$log/calendar.log" || fail "calendar: $want" calendar
+done
+for want in '"title":"Concert","location":"Hall","start":1780336800000,"end":1780344000000,"allDay":false' \
+    '"title":"Holiday","start":1780358400000,"end":1780444800000,"allDay":true' 'show-event json={"id":"E1"}' 'open url=calshow:794134800'; do
+  grep -qF "$want" "$log/calendar.log" || fail "calendar: the screen's $want" calendar
+done
+echo "ok   calendar checks"
 # ShortcutManager: the manifest's shortcuts and the app's own, as the quick actions of the icon; one
 # is chosen (its activities, one over the other), and one that is no more. The next launch has them
 # still, and starts with the one chosen.

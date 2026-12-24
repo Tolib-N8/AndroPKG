@@ -220,6 +220,9 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Contacts: `ContactsContract` on iOS's contacts, behind iOS's permission: lists, numbers, who
   calls, search, photos and business cards; contacts that apps make, change and delete; picking
   one, or a number, in iOS's own screen, which needs no permission.
+- ✅ Calendars: `CalendarContract` on iOS's calendars, behind iOS's permission: events, series and
+  their exceptions, reminders, guests, search; events and calendars that apps make, change and
+  delete; a new event, an event or a day in iOS's own screens, which need no permission.
 - ✅ App shortcuts, the manifest's and those that apps make, as quick actions of the icon on iOS's
   home screen.
 - ✅ Printing (`PrintManager`, a `WebView`'s pages) in iOS's own screen, which also saves or shares

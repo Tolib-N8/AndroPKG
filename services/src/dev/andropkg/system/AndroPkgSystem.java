@@ -482,6 +482,7 @@ public final class AndroPkgSystem {
             if (DocumentsImpl.AUTHORITY.equals(name)) return DocumentsImpl.holder();
             if (DownloadsProvider.AUTHORITY.equals(name)) return DownloadsProvider.holder();
             if (ContactsProvider.AUTHORITY.equals(name)) return ContactsProvider.holder();
+            if (CalendarProvider.AUTHORITY.equals(name)) return CalendarProvider.holder();
             Log.w(TAG, "content provider \"" + name + "\" not provided");
             return null;
         }

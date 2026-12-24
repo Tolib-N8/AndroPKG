@@ -10,6 +10,11 @@
 	<!-- Asked when an Android app asks for its CAMERA permission, or opens the camera. -->
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>The Android app wants to use Bluetooth devices around you.</string>
+	<!-- (The first for reading and changing them; the second is for iOS's own screen of a new event.) -->
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>The Android app wants to see and change your calendars.</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>The Android app wants to add events to your calendar.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>The Android app wants to take pictures.</string>
 	<key>NSContactsUsageDescription</key>

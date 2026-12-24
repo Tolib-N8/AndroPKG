@@ -7,17 +7,17 @@ import java.util.List;
 
 /**
  * Android's runtime permissions. Every one is granted, but the camera, the microphone, the location,
- * notifications, Bluetooth and the contacts are iOS's to give (natives: host_permissions.mm): apps ask for them as
- * they do on Android, and iOS asks the user, once; later answers are the same.
+ * notifications, Bluetooth, the contacts and the calendars are iOS's to give (natives: host_permissions.mm):
+ * apps ask for them as they do on Android, and iOS asks the user, once; later answers are the same.
  */
 final class HostPermissions {
     static final String CAMERA = "android.permission.CAMERA", MICROPHONE = "android.permission.RECORD_AUDIO",
             LOCATION = "android.permission.ACCESS_COARSE_LOCATION", PRECISE_LOCATION = "android.permission.ACCESS_FINE_LOCATION",
             NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS", BLUETOOTH = "android.permission.BLUETOOTH_CONNECT",
             SPEECH = "dev.andropkg.permission.SPEECH_RECOGNITION",  // (only iOS has it)
-            CONTACTS = "android.permission.READ_CONTACTS";
+            CONTACTS = "android.permission.READ_CONTACTS", CALENDAR = "android.permission.READ_CALENDAR";
     private static final String[] KINDS =  // andropkg_permissions::Kind
-            {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION, NOTIFICATIONS, BLUETOOTH, SPEECH, CONTACTS};
+            {CAMERA, MICROPHONE, LOCATION, PRECISE_LOCATION, NOTIFICATIONS, BLUETOOTH, SPEECH, CONTACTS, CALENDAR};
 
     private static final List<List<Runnable>> waiting = new ArrayList<>();
     static {
@@ -29,6 +29,7 @@ final class HostPermissions {
         if ("android.permission.ACCESS_BACKGROUND_LOCATION".equals(name)) return 2;
         if ("android.permission.BLUETOOTH_SCAN".equals(name) || "android.permission.BLUETOOTH_ADVERTISE".equals(name)) return 5;
         if ("android.permission.WRITE_CONTACTS".equals(name)) return 7;
+        if ("android.permission.WRITE_CALENDAR".equals(name)) return 8;
         return -1;
     }
 
@@ -51,9 +52,13 @@ final class HostPermissions {
     }
 
     /** iOS lets the app see contacts: all, or those that the user chose. */
-    static boolean contactsAllowed() {
+    static boolean contactsAllowed() { return allowed(7); }
+
+    static boolean calendarAllowed() { return allowed(8); }
+
+    private static boolean allowed(int kind) {
         try {
-            return nativeAllowed(7);
+            return nativeAllowed(kind);
         } catch (UnsatisfiedLinkError e) {
             return false;
         }

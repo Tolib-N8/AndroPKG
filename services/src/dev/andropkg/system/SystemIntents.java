@@ -42,6 +42,7 @@ import java.util.function.BooleanSupplier;
  *   CREATE_DOCUMENT, ..._TREE
  *   tel:, mailto:, sms:, geo:     the iOS app for it
  *   a contact: PICK, INSERT, ...  iOS's contacts (ContactsProvider)
+ *   an event: INSERT, VIEW, ...   iOS's calendar (CalendarProvider)
  *   PrintManager's print dialog   iOS's print screen (PrintManagerImpl)
  *   MediaStore.createDeleteRequest and the like  a question (MediaRequests)
  *   VIEW_DOWNLOADS                shared storage's Download folder, in Files
@@ -87,12 +88,13 @@ final class SystemIntents {
             MAPS = {"com.android.maps", "com.android.maps.MapsActivity", "Maps"},
             LINKS = {"com.android.links", "com.android.links.LinkActivity", "iOS"},
             CONTACTS = {"com.android.contacts", "com.android.contacts.activities.PeopleActivity", "Contacts"},
+            CALENDAR = {"com.android.calendar", "com.android.calendar.AllInOneActivity", "Calendar"},
             PRINTER = {PrintManagerImpl.PACKAGE, PrintManagerImpl.PACKAGE + ".ui.PrintActivity", "iOS"},
             MEDIA = {MediaRequests.PACKAGE, "com.android.providers.media.PermissionActivity", "Media"},
             SPEECH = {Speech.PACKAGE, Speech.PACKAGE + ".SpeechActivity", "iOS"},
             INSTALLER = {"com.android.packageinstaller", "com.android.packageinstaller.InstallStart", "Package installer"};
     private static final List<String[]> APPS =
-            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, PRINTER, MEDIA, SPEECH, INSTALLER);
+            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, CALENDAR, PRINTER, MEDIA, SPEECH, INSTALLER);
 
     private static String[] appFor(Intent intent, String type) {
         String a = intent.getAction();
@@ -136,6 +138,7 @@ final class SystemIntents {
         if (Speech.takes(intent)) app = SPEECH;
         if (MediaRequests.takes(a)) app = MEDIA;
         if (ContactsProvider.takes(intent, type)) app = CONTACTS;
+        if (CalendarProvider.takes(intent, type)) app = CALENDAR;
         // An app may name the activity it found before (queryIntentActivities); another package
         // is an app that is not installed.
         String named = namedPackage(intent);
@@ -261,6 +264,7 @@ final class SystemIntents {
         if (app == SHARE) return share(intent);
         if (app == FILES) return files(intent);
         if (app == CONTACTS) return ContactsProvider.request(intent, type);
+        if (app == CALENDAR) return CalendarProvider.request(intent);
         if (app == MEDIA) return MediaRequests.request(intent);
         if (app == PRINTER) return PrintManagerImpl.INSTANCE.request(intent);
         if (app == VIEWER) {
