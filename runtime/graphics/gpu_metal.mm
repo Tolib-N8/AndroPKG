@@ -159,6 +159,15 @@ void EndFrame(uint32_t* readback) {
   }  // @autoreleasepool
 }
 
+// The same picture with its alpha read as 1, whatever it holds: Skia takes our word for that an image is
+// opaque, but blends it all the same.
+static id<MTLTexture> WithoutAlpha(id<MTLTexture> t) {
+  return [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1)
+                                   slices:NSMakeRange(0, 1)
+                                  swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                                                        MTLTextureSwizzleBlue, MTLTextureSwizzleOne)];
+}
+
 sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer, bool alpha) {
   @autoreleasepool {
   std::lock_guard<std::recursive_mutex> g(Mutex());
@@ -175,12 +184,56 @@ sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer, bool alpha) {
     return nullptr;
   }
   GrMtlTextureInfo info;
-  info.fTexture.retain((__bridge GrMTLHandle)CVMetalTextureGetTexture(tex));
+  id<MTLTexture> texture = CVMetalTextureGetTexture(tex);
+  if (!alpha) texture = WithoutAlpha(texture) ?: texture;
+  info.fTexture.retain((__bridge GrMTLHandle)texture);
   GrBackendTexture backend(w, h, GrMipmapped::kNo, info);
   // The CVMetalTexture (and the pixel buffer it keeps) lives until Skia is done with the image.
   return SkImage::MakeFromTexture(s.context.get(), backend, kTopLeft_GrSurfaceOrigin, kBGRA_8888_SkColorType,
                                   alpha ? kPremul_SkAlphaType : kOpaque_SkAlphaType, nullptr,
                                   [](void* t) { CFRelease(static_cast<CVMetalTextureRef>(t)); }, tex);
+  }  // @autoreleasepool
+}
+
+sk_sp<SkImage> ImageFromSurface(void* io_surface, bool alpha) {
+  @autoreleasepool {
+  std::lock_guard<std::recursive_mutex> g(Mutex());
+  State& s = S();
+  auto surface = static_cast<IOSurfaceRef>(io_surface);
+  if (!s.context || surface == nullptr) return nullptr;
+  MTLPixelFormat format;
+  SkColorType color;
+  switch (IOSurfaceGetPixelFormat(surface)) {
+    case kCVPixelFormatType_32RGBA: format = MTLPixelFormatRGBA8Unorm; color = kRGBA_8888_SkColorType; break;
+    case kCVPixelFormatType_32BGRA: format = MTLPixelFormatBGRA8Unorm; color = kBGRA_8888_SkColorType; break;
+    case kCVPixelFormatType_64RGBAHalf: format = MTLPixelFormatRGBA16Float; color = kRGBA_F16_SkColorType; break;
+    case 'AB30': format = MTLPixelFormatRGB10A2Unorm; color = kRGBA_1010102_SkColorType; break;
+    default: return nullptr;
+  }
+  int w = (int)IOSurfaceGetWidth(surface), h = (int)IOSurfaceGetHeight(surface);
+  MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+  d.usage = MTLTextureUsageShaderRead;
+  id<MTLTexture> texture = [s.device newTextureWithDescriptor:d iosurface:surface plane:0];
+  if (texture != nil && !alpha) texture = WithoutAlpha(texture);
+  if (texture == nil) return nullptr;
+  GrMtlTextureInfo info;
+  info.fTexture.retain((__bridge GrMTLHandle)texture);
+  GrBackendTexture backend(w, h, GrMipmapped::kNo, info);
+  if (!backend.isValid()) return nullptr;
+  // (The texture keeps the surface.)
+  return SkImage::MakeFromTexture(s.context.get(), backend, kTopLeft_GrSurfaceOrigin, color,
+                                  alpha ? kPremul_SkAlphaType : kOpaque_SkAlphaType, nullptr);
+  }  // @autoreleasepool
+}
+
+void WhenDone(std::function<void()> fn) {
+  @autoreleasepool {
+  State& s = S();
+  if (!s.context) return fn();
+  id<MTLCommandBuffer> last = [s.queue commandBuffer];
+  if (last == nil) return fn();
+  [last addCompletedHandler:^(id<MTLCommandBuffer>) { fn(); }];
+  [last commit];
   }  // @autoreleasepool
 }
 

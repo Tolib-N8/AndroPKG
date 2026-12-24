@@ -153,6 +153,7 @@ TARGETS = [
          andropkg_srcs=[f"{ANDROPKG}/runtime/graphics/gpu_unavailable.cc",
                         f"{ANDROPKG}/runtime/graphics/hwui_jni_pending.cc",
                         f"{ANDROPKG}/runtime/graphics/window_jni.cc",
+                        f"{ANDROPKG}/runtime/graphics/surface_control.cc",
                         f"{ANDROPKG}/runtime/graphics/ime.cc",
                         f"{ANDROPKG}/runtime/graphics/ndk_graphics.cc",
                         f"{ANDROPKG}/runtime/graphics/hardware_buffer.cc",

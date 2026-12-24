@@ -5,8 +5,8 @@
 //    Surface.lockCanvas() points the Java Canvas at it (software rendering, as on a device
 //    with hardware acceleration off); unlockCanvasAndPost() hands the frame to the host
 //    (iOS: a CALayer; macOS dev loop: an optional PNG, ANDROPKG_FRAME_PNG).
-//  * SurfaceControl.Transaction, SurfaceSession, InputChannel/InputEventReceiver: accepted
-//    and ignored — composition is the host's job, input arrives in M3.
+//  * SurfaceControl's layers (layers.h; surface_control.cc has its natives) are composed here
+//    with the windows, as SurfaceFlinger does.
 #define LOG_TAG "andropkg"
 #include <android/graphics/canvas.h>
 #include <android_runtime/AndroidRuntime.h>
@@ -14,9 +14,11 @@
 #include <jni.h>
 #include <log/log.h>
 #include <nativehelper/JNIHelp.h>
+#include <poll.h>
 #include <time.h>
 #include <utils/Looper.h>
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 
 #include <algorithm>
@@ -33,6 +35,7 @@
 #include "android_os_MessageQueue.h"
 #include "gpu_metal.h"
 #include "ime.h"
+#include "layers.h"
 #include "GraphicsJNI.h"
 #include "hardware_buffer.h"
 #include <android/hardware_buffer_jni.h>
@@ -46,6 +49,7 @@
 #include "include/core/SkImage.h"
 #include "include/core/SkImageInfo.h"
 #include "include/core/SkPixmap.h"
+#include "include/core/SkRRect.h"
 #include "include/core/SkStream.h"
 #include "include/encode/SkPngEncoder.h"
 
@@ -228,6 +232,10 @@ void Present(const void* rgba, int w, int h, int stride) {
 
 // ---- windows ---------------------------------------------------------------------------
 
+}  // namespace
+
+namespace andropkg_graphics {
+
 struct WindowSurface {
   std::mutex lock;
   int width = 0, height = 0;   // the size the next frame is drawn at
@@ -294,6 +302,41 @@ struct WindowSurface {
   }
 };
 
+// android.graphics.SurfaceTexture: a consumer with its own buffer (WindowSurface, the producer
+// side a Surface(SurfaceTexture) draws into: lockCanvas, MediaCodec, the camera, the NDK). Each
+// new frame is reported through onFrameAvailable. TextureView draws the latest one (tv_draw);
+// updateTexImage makes it the image of a GL texture (runtime/opengl/external.mm). There is no
+// queue: a frame not taken before the next one is lost.
+struct Texture {
+  WindowSurface* surface = nullptr;
+  jobject weakSelf = nullptr;  // (global) WeakReference<SurfaceTexture>, for postEventFromNative
+  std::atomic<int> refs{1};    // Java's, and each ASurfaceTexture's
+  std::mutex lock;             // the rest; before WindowSurface::lock
+  bool released = false;
+  bool attached = false;  // to a GL context: to `context` once that is known
+  uint32_t name = 0;      // its texture there
+  void* context = nullptr;
+  uint64_t frame = 0;     // the one the texture shows (WindowSurface::frames)
+  int64_t timestampNs = 0;
+  float matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  // What the texture shows, and showed before (the GPU may still read it).
+  CVPixelBufferRef buffer = nullptr, previous = nullptr;
+  void SetBuffer(CVPixelBufferRef pb) {  // (takes the reference)
+    if (previous) CVPixelBufferRelease(previous);
+    previous = buffer;
+    buffer = pb;
+  }
+};
+
+}  // namespace andropkg_graphics
+
+namespace {
+
+using andropkg_graphics::Layer;
+using andropkg_graphics::Texture;
+using andropkg_graphics::Transaction;
+using andropkg_graphics::WindowSurface;
+
 // GPU images taken out of surfaces: let go of under the GPU's lock, as Skia's cache is not
 // thread-safe. That lock goes before a surface's (and a Texture's): declare this before taking them.
 struct Dropped {
@@ -333,61 +376,10 @@ void DrawPlaced(SkCanvas* canvas, const sk_sp<SkImage>& image, const WindowSurfa
   canvas->restore();
 }
 
-// android.graphics.SurfaceTexture: a consumer with its own buffer (WindowSurface, the producer
-// side a Surface(SurfaceTexture) draws into: lockCanvas, MediaCodec, the camera, the NDK). Each
-// new frame is reported through onFrameAvailable. TextureView draws the latest one (tv_draw);
-// updateTexImage makes it the image of a GL texture (runtime/opengl/external.mm). There is no
-// queue: a frame not taken before the next one is lost.
-struct Texture {
-  WindowSurface* surface = nullptr;
-  jobject weakSelf = nullptr;  // (global) WeakReference<SurfaceTexture>, for postEventFromNative
-  std::atomic<int> refs{1};    // Java's, and each ASurfaceTexture's
-  std::mutex lock;             // the rest; before WindowSurface::lock
-  bool released = false;
-  bool attached = false;  // to a GL context: to `context` once that is known
-  uint32_t name = 0;      // its texture there
-  void* context = nullptr;
-  uint64_t frame = 0;     // the one the texture shows (WindowSurface::frames)
-  int64_t timestampNs = 0;
-  float matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-  // What the texture shows, and showed before (the GPU may still read it).
-  CVPixelBufferRef buffer = nullptr, previous = nullptr;
-  void SetBuffer(CVPixelBufferRef pb) {  // (takes the reference)
-    if (previous) CVPixelBufferRelease(previous);
-    previous = buffer;
-    buffer = pb;
-  }
-};
 std::mutex gTextureLock;  // Texture lifetime vs producers notifying it
 
-struct Layer {  // SurfaceControl
-  std::string name;
-  int width, height;
-  WindowSurface* surface = nullptr;
-  // Hierarchy and geometry (SurfaceControl.Transaction; applied as set): a SurfaceView's layers
-  // are children of its window's layer, composed below (z < 0) or above it.
-  Layer* parent = nullptr;
-  float x = 0, y = 0, scaleX = 1, scaleY = 1, alpha = 1;
-  int z = 0;
-  bool relativeZ = false;  // z set relative to (the window's) layer: it orders the subtree
-  bool hidden = false;
-  bool cropped = false;
-  SkIRect crop = SkIRect::MakeEmpty();  // in the layer's own coordinates
-  int destW = 0, destH = 0;            // setDestinationFrame / setGeometry: buffer scaled to this
-  bool opaque = false;
-  WindowSurface* Surface() {
-    if (!surface) {
-      surface = new WindowSurface;
-      surface->width = width;
-      surface->height = height;
-      surface->opaque = opaque || parent == nullptr;
-    }
-    return surface;
-  }
-};
-
 std::mutex gWmLock;             // the window manager's state (windows, layers); before any WindowSurface::lock
-std::set<Layer*> gLayers;        // every SurfaceControl (for the composition of child layers)
+std::set<Layer*> gLayers;        // all there are
 
 struct Bbq {  // BLASTBufferQueue
   std::string name;
@@ -410,90 +402,14 @@ struct {
   jfieldID rectLeft, rectTop, rectRight, rectBottom;
 } gJni;
 
-// SurfaceControl
-void EnsureWmNatives(JNIEnv* env);
-
-jlong sc_create(JNIEnv* env, jclass, jobject /*session*/, jstring name, jint w, jint h, jint /*format*/,
-                jint flags, jlong parent, jobject /*metadata*/) {
-  EnsureWmNatives(env);
-  auto* layer = new Layer;
-  if (name) {
-    const char* s = env->GetStringUTFChars(name, nullptr);
-    layer->name = s;
-    env->ReleaseStringUTFChars(name, s);
-  }
-  layer->width = w;
-  layer->height = h;
-  layer->parent = Ptr<Layer>(parent);
-  layer->hidden = (flags & 0x4) != 0;  // SurfaceControl.HIDDEN
-  layer->opaque = (flags & 0x400) != 0;  // SurfaceControl.OPAQUE
-  {
-    std::lock_guard<std::mutex> g(gWmLock);
-    gLayers.insert(layer);
-  }
-  return reinterpret_cast<jlong>(layer);
+// The calling thread draws a frame (lockCanvas) and holds that surface's lock, and the GPU's; the
+// window manager's is taken before those. Transactions applied meanwhile show with that frame.
+thread_local bool tDrawing = false;
+thread_local std::vector<std::unique_ptr<Transaction>> tDeferred;
+void Drew() {
+  tDrawing = false;
+  for (auto& t : std::exchange(tDeferred, {})) andropkg_graphics::Apply(t.get(), /*compose=*/false);
 }
-
-// SurfaceControl.Transaction: applied when set (no batching; the app sees no difference).
-#define TX_LAYER(sc) \
-  Layer* l = Ptr<Layer>(sc); \
-  if (l == nullptr) return; \
-  std::lock_guard<std::mutex> g(gWmLock)
-void tx_setPosition(JNIEnv*, jclass, jlong, jlong sc, jfloat x, jfloat y) { TX_LAYER(sc); l->x = x; l->y = y; }
-void tx_setLayer(JNIEnv*, jclass, jlong, jlong sc, jint z) {
-  TX_LAYER(sc);
-  l->z = z;
-  l->relativeZ = false;
-}
-// SurfaceView: z relative to its window's layer (-2: below the window, seen through its hole).
-void tx_setRelativeLayer(JNIEnv*, jclass, jlong, jlong sc, jlong rel, jint z) {
-  TX_LAYER(sc);
-  l->z = z;
-  l->relativeZ = rel != 0;
-}
-void tx_reparent(JNIEnv*, jclass, jlong, jlong sc, jlong parent) { TX_LAYER(sc); l->parent = Ptr<Layer>(parent); }
-void tx_setFlags(JNIEnv*, jclass, jlong, jlong sc, jint flags, jint mask) {
-  TX_LAYER(sc);
-  if (mask & 0x1) l->hidden = (flags & 0x1) != 0;  // SURFACE_HIDDEN
-  if (mask & 0x2) {                                // SURFACE_OPAQUE
-    l->opaque = (flags & 0x2) != 0;
-    if (l->surface) l->surface->opaque = l->opaque || l->parent == nullptr;
-  }
-}
-void tx_setAlpha(JNIEnv*, jclass, jlong, jlong sc, jfloat a) { TX_LAYER(sc); l->alpha = a; }
-void tx_setWindowCrop(JNIEnv*, jclass, jlong, jlong sc, jint left, jint top, jint right, jint bottom) {
-  TX_LAYER(sc);
-  l->cropped = right > left && bottom > top;
-  l->crop = SkIRect::MakeLTRB(left, top, right, bottom);
-}
-void tx_setMatrix(JNIEnv*, jclass, jlong, jlong sc, jfloat dsdx, jfloat, jfloat, jfloat dsdy) {
-  TX_LAYER(sc);
-  l->scaleX = dsdx;
-  l->scaleY = dsdy;
-}
-void tx_setScale(JNIEnv*, jclass, jlong, jlong sc, jfloat sx, jfloat sy) { TX_LAYER(sc); l->scaleX = sx; l->scaleY = sy; }
-void tx_setDestinationFrame(JNIEnv*, jclass, jlong, jlong sc, jint left, jint top, jint right, jint bottom) {
-  TX_LAYER(sc);
-  l->x = left;
-  l->y = top;
-  l->destW = right - left;
-  l->destH = bottom - top;
-}
-void tx_setGeometry(JNIEnv* env, jclass, jlong, jlong sc, jobject /*sourceCrop*/, jobject dest, jlong) {
-  if (dest == nullptr) return;
-  int left = env->GetIntField(dest, gJni.rectLeft), top = env->GetIntField(dest, gJni.rectTop);
-  int right = env->GetIntField(dest, gJni.rectRight), bottom = env->GetIntField(dest, gJni.rectBottom);
-  TX_LAYER(sc);
-  l->x = left;
-  l->y = top;
-  l->destW = right - left;
-  l->destH = bottom - top;
-}
-void tx_noop(JNIEnv*, jclass, jlong, jboolean) {}  // nativeApplyTransaction: already applied
-jlong sc_copy(JNIEnv*, jclass, jlong ptr) { return ptr; }
-jlong sc_getHandle(JNIEnv*, jclass, jlong ptr) { return ptr; }
-jint sc_getLayerId(JNIEnv*, jclass, jlong ptr) { return static_cast<jint>(ptr & 0x7fffffff); }
-jlong sc_createTransaction(JNIEnv*, jclass) { return reinterpret_cast<jlong>(new char[1]); }
 
 // BLASTBufferQueue
 jlong bbq_create(JNIEnv* env, jclass, jstring name, jboolean) {
@@ -512,6 +428,7 @@ void bbq_update(JNIEnv*, jclass, jlong ptr, jlong sc, jlong w, jlong h, jint /*f
   WindowSurface* s = Ptr<Bbq>(ptr)->surface;
   if (sc != 0) {
     auto* l = Ptr<Layer>(sc);
+    std::lock_guard<std::mutex> g(gWmLock);
     l->surface = s;  // the window's frames come from this queue
     s->opaque = l->opaque || l->parent == nullptr;
   }
@@ -520,6 +437,7 @@ void bbq_update(JNIEnv*, jclass, jlong ptr, jlong sc, jlong w, jlong h, jint /*f
   s->height = static_cast<int>(h);
 }
 jboolean bbq_isSameSurfaceControl(JNIEnv*, jclass, jlong, jlong) { return JNI_TRUE; }
+void bbq_mergeWithNext(JNIEnv*, jclass, jlong, jlong t, jlong) { andropkg_graphics::Apply(Ptr<Transaction>(t), false); }
 
 // Surface
 jboolean s_isValid(JNIEnv*, jclass, jlong ptr) { return ptr != 0; }
@@ -542,6 +460,7 @@ jlong s_lockCanvas(JNIEnv* env, jclass, jlong ptr, jobject canvasObj, jobject di
     jniThrowException(env, "java/lang/IllegalArgumentException", "surface has no size");
     return 0;
   }
+  tDrawing = true;
   // (An ImageReader and OpenGL want the pixels in memory.)
   if (andropkg_gpu::Enabled() && !s->isConsumer && !s->toGl) {
     // Held until unlockCanvasAndPost (same thread).
@@ -621,6 +540,7 @@ void s_unlockCanvasAndPost(JNIEnv* env, jclass, jlong ptr, jobject canvasObj) {
     s->lock.unlock();
     // Before composing: PostFrame takes the window manager's lock, then the GPU's.
     andropkg_gpu::Mutex().unlock();
+    Drew();
     PostFrame(s);
     return;
   }
@@ -632,6 +552,7 @@ void s_unlockCanvasAndPost(JNIEnv* env, jclass, jlong ptr, jobject canvasObj) {
     s->Drawn();
     s->lock.unlock();
   }
+  Drew();
   PostFrame(s);
 }
 
@@ -1511,6 +1432,7 @@ constexpr int kFlagDimBehind = 0x2, kFlagNotFocusable = 0x8, kFlagNotTouchable =
 struct HostWindow {
   int id = 0;
   Layer* layer = nullptr;
+  andropkg_graphics::LayerRef held;    // (it)
   InputReceiver* receiver = nullptr;
   int fx = 0, fy = 0, fw = 0, fh = 0;  // frame (input, window coordinates' origin)
   int sx = 0, sy = 0;                  // surface origin (frame minus surface insets)
@@ -1606,80 +1528,102 @@ void UpdateFocusLocked() {
   }
 }
 
-// A window's child layers with content (SurfaceView), each with its place relative to the window
-// surface and the z of its top-level ancestor under the window.
+// The layers with a picture or a color in a window, bottom first: a SurfaceView's, and those that
+// apps make with SurfaceControl.
 struct ChildLayer {
-  Layer* layer;
-  float x, y, scaleX, scaleY, alpha;
-  int z, depth;
-  bool cropped;
-  SkRect clip;  // in window-surface coordinates
+  std::vector<Layer*> path;  // from the one in the window's layer down to it
+  float alpha;
+  bool below;  // the window's own picture
 };
-std::vector<ChildLayer> ChildLayersLocked(Layer* window) {
-  std::vector<ChildLayer> out;
-  for (Layer* l : gLayers) {
-    if (l == window || l->surface == nullptr || l->surface->frames == 0) continue;
-    float x = 0, y = 0, sx = 1, sy = 1, alpha = 1;
-    int z = 0, depth = 0;
-    bool shown = true, cropped = false, zFixed = false;
-    SkRect clip = SkRect::MakeEmpty();
-    Layer* p = l;
-    for (; p != nullptr && p != window; p = p->parent, depth++) {
-      shown &= !p->hidden;
-      alpha *= p->alpha;
-      // a crop is in the layer's coordinates: intersect in the child's frame, then move up
-      if (p->cropped) {
-        SkRect c = SkRect::Make(p->crop);
-        clip = cropped ? (clip.intersect(c) ? clip : SkRect::MakeEmpty()) : c;
-        cropped = true;
-      }
-      // Into the parent's coordinates. (SurfaceView.setFixedSize: the buffer's layer has the fixed
-      // size, its parent scales that to the view.)
-      x = x * p->scaleX + p->x;
-      y = y * p->scaleY + p->y;
-      sx *= p->scaleX;
-      sy *= p->scaleY;
-      if (cropped) {
-        clip = SkRect::MakeLTRB(clip.fLeft * p->scaleX + p->x, clip.fTop * p->scaleY + p->y,
-                                clip.fRight * p->scaleX + p->x, clip.fBottom * p->scaleY + p->y);
-      }
-      if (!zFixed) {  // the z of the ancestor right under the window, unless one is relative
-        z = p->z;
-        zFixed = p->relativeZ;
-      }
-      if (depth > 32) break;
+class LayerTree {
+ public:
+  explicit LayerTree(Layer* window) : window_(window) {
+    for (Layer* l : gLayers) {
+      Layer* on = l->relativeTo ? l->relativeTo : l->parent;
+      if (on != nullptr && l != window) over_[on].push_back(l);
     }
-    if (p != window || !shown || alpha <= 0) continue;
-    out.push_back({l, x, y, sx, sy, alpha, z, depth, cropped, clip});
+    Visit(window, 0);
   }
-  std::sort(out.begin(), out.end(), [](const ChildLayer& a, const ChildLayer& b) {
-    return a.z != b.z ? a.z < b.z : a.depth < b.depth;
-  });
-  return out;
-}
+  std::vector<ChildLayer> Take() { return std::move(out_); }
 
-void DrawChildLocked(SkCanvas* canvas, const ChildLayer& c, int ox, int oy) {
-  WindowSurface* s = c.layer->surface;
-  std::lock_guard<std::mutex> g(s->lock);
-  sk_sp<SkImage> image = s->gpuFrame;  // drawn through the GPU (Surface.lockCanvas)
-  if (!image) {
-    if (s->drawnW <= 0 || s->pixels.size() < static_cast<size_t>(s->drawnW) * s->drawnH) return;
-    SkBitmap bm;
-    bm.installPixels(SkImageInfo::Make(s->drawnW, s->drawnH, kRGBA_8888_SkColorType, kPremul_SkAlphaType),
-                     s->pixels.data(), static_cast<size_t>(s->drawnW) * 4);
-    bm.setImmutable();
-    image = bm.asImage();
+ private:
+  void Visit(Layer* l, int depth) {
+    auto it = over_.find(l);
+    if (it == over_.end() || depth > 32) return Add(l);
+    std::vector<Layer*> kids = std::move(it->second);
+    std::sort(kids.begin(), kids.end(), [](Layer* a, Layer* b) { return a->z != b->z ? a->z < b->z : a->id < b->id; });
+    size_t i = 0;
+    for (; i < kids.size() && kids[i]->z < 0; i++) Visit(kids[i], depth + 1);
+    Add(l);
+    for (; i < kids.size(); i++) Visit(kids[i], depth + 1);
   }
-  float w = (c.layer->destW > 0 ? c.layer->destW : s->drawnW) * c.scaleX;
-  float h = (c.layer->destH > 0 ? c.layer->destH : s->drawnH) * c.scaleY;
+  void Add(Layer* l) {
+    if (l == window_) {
+      below_ = false;
+      return;
+    }
+    if ((l->surface == nullptr || l->surface->frames == 0) && l->color.fA <= 0) return;
+    ChildLayer c{{}, 1, below_};
+    for (Layer* p = l; p != window_; p = p->parent) {
+      if (p == nullptr || p->hidden || c.path.size() > 32) return;
+      c.alpha *= p->alpha;
+      c.path.push_back(p);
+    }
+    if (c.alpha <= 0) return;
+    std::reverse(c.path.begin(), c.path.end());
+    out_.push_back(std::move(c));
+  }
+
+  Layer* window_;
+  std::map<Layer*, std::vector<Layer*>> over_;
+  std::vector<ChildLayer> out_;
+  bool below_ = true;
+};
+
+// `window`: its picture's place on the display.
+void DrawChildLocked(SkCanvas* canvas, const ChildLayer& c, const SkRect& window) {
   canvas->save();
-  canvas->translate(ox, oy);
-  if (c.cropped) canvas->clipRect(c.clip);
-  SkPaint paint;
-  paint.setAlphaf(c.alpha);
-  WindowSurface::Placement p = s->placement;
-  if (p.device) p.rotation = (p.rotation + (p.mirror ? 90 : 270) * gShown.rotation) % 360;
-  DrawPlaced(canvas, image, p, SkRect::MakeXYWH(c.x, c.y, w, h), &paint);
+  canvas->translate(window.fLeft, window.fTop);
+  canvas->clipRect(SkRect::MakeWH(window.width(), window.height()));
+  for (Layer* p : c.path) {
+    canvas->translate(p->x, p->y);
+    if (p->matrix[0] != 1 || p->matrix[1] != 0 || p->matrix[2] != 0 || p->matrix[3] != 1) {
+      canvas->concat(SkMatrix::MakeAll(p->matrix[0], p->matrix[1], 0, p->matrix[2], p->matrix[3], 0, 0, 0, 1));
+    }
+    if (p->cropped || (p->cornerRadius > 0 && p->placed)) {
+      SkRect bounds = SkRect::Make(p->cropped ? p->crop : p->destination);
+      if (p->cornerRadius > 0) canvas->clipRRect(SkRRect::MakeRectXY(bounds, p->cornerRadius, p->cornerRadius), true);
+      else canvas->clipRect(bounds);
+    }
+    if (p->placed && p != c.path.back()) canvas->translate(p->destination.fLeft, p->destination.fTop);
+  }
+  Layer* l = c.path.back();
+  if (l->color.fA > 0) {
+    SkColor4f color = l->color;
+    color.fA *= c.alpha;
+    canvas->drawColor(color);
+  }
+  WindowSurface* s = l->surface;
+  if (s != nullptr && s->frames > 0) {
+    std::lock_guard<std::mutex> g(s->lock);
+    sk_sp<SkImage> image = s->gpuFrame;  // drawn through the GPU (Surface.lockCanvas)
+    if (!image && s->drawnW > 0 && s->pixels.size() >= static_cast<size_t>(s->drawnW) * s->drawnH) {
+      SkBitmap bm;
+      bm.installPixels(SkImageInfo::Make(s->drawnW, s->drawnH, kRGBA_8888_SkColorType, kPremul_SkAlphaType),
+                       s->pixels.data(), static_cast<size_t>(s->drawnW) * 4);
+      bm.setImmutable();
+      image = bm.asImage();
+    }
+    if (image) {
+      SkPaint paint;
+      paint.setAlphaf(c.alpha);
+      WindowSurface::Placement p = s->placement;
+      if (p.device) p.rotation = (p.rotation + (p.mirror ? 90 : 270) * gShown.rotation) % 360;
+      SkISize size = p.src.isEmpty() ? SkISize::Make(s->drawnW, s->drawnH) : p.src.roundOut().size();
+      if (l->buffer && p.rotation % 180 != 0) size = {size.fHeight, size.fWidth};
+      DrawPlaced(canvas, image, p, l->placed ? SkRect::Make(l->destination) : SkRect::Make(size), &paint);
+    }
+  }
   canvas->restore();
 }
 
@@ -1720,7 +1664,10 @@ void HostTurned() {
   ComposeLocked();
 }
 
+uint64_t gComposed = 0;
+
 void ComposeLocked() {
+  gComposed++;
   if (gTurning) {
     if (DrawnForTurnLocked()) ShowTurnedLocked();
     return;
@@ -1736,7 +1683,7 @@ void ComposeLocked() {
   std::map<HostWindow*, std::vector<ChildLayer>> children;
   bool anyChildren = false;
   for (HostWindow* w : drawn) {
-    children[w] = ChildLayersLocked(w->layer);
+    children[w] = LayerTree(w->layer).Take();
     anyChildren |= !children[w].empty();
   }
   if (andropkg_gpu::Enabled()) {
@@ -1753,8 +1700,9 @@ void ComposeLocked() {
         if (w->dim > 0) canvas->drawColor(SkColorSetARGB(static_cast<U8CPU>(w->dim * 255), 0, 0, 0));
         ClearWebsLocked(canvas, w);
         const std::vector<ChildLayer>& kids = children[w];
+    const SkRect at = SkRect::MakeXYWH(w->sx, w->sy, w->layer->surface->drawnW, w->layer->surface->drawnH);
         for (const ChildLayer& c : kids) {
-          if (c.z < 0) DrawChildLocked(canvas, c, w->sx, w->sy);
+          if (c.below) DrawChildLocked(canvas, c, at);
         }
         WindowSurface* s = w->layer->surface;
         {
@@ -1772,7 +1720,7 @@ void ComposeLocked() {
           }
         }
         for (const ChildLayer& c : kids) {
-          if (c.z >= 0) DrawChildLocked(canvas, c, w->sx, w->sy);
+          if (!c.below) DrawChildLocked(canvas, c, at);
         }
       }
       if (readback) gScreen.assign(static_cast<size_t>(gDisplayW) * gDisplayH, 0);
@@ -1796,8 +1744,9 @@ void ComposeLocked() {
     if (w->dim > 0) canvas->drawColor(SkColorSetARGB(static_cast<U8CPU>(w->dim * 255), 0, 0, 0));
     ClearWebsLocked(canvas.get(), w);
     const std::vector<ChildLayer>& kids = children[w];
+    const SkRect at = SkRect::MakeXYWH(w->sx, w->sy, w->layer->surface->drawnW, w->layer->surface->drawnH);
     for (const ChildLayer& c : kids) {  // below the window: seen through the hole it punches
-      if (c.z < 0) DrawChildLocked(canvas.get(), c, w->sx, w->sy);
+      if (c.below) DrawChildLocked(canvas.get(), c, at);
     }
     {
       WindowSurface* s = w->layer->surface;
@@ -1811,11 +1760,244 @@ void ComposeLocked() {
       }
     }
     for (const ChildLayer& c : kids) {
-      if (c.z >= 0) DrawChildLocked(canvas.get(), c, w->sx, w->sy);
+      if (!c.below) DrawChildLocked(canvas.get(), c, at);
     }
   }
   Present(gScreen.data(), gDisplayW, gDisplayH, gDisplayW * 4);
 }
+
+// ---- layers and transactions (layers.h) ----------------------------------------------------
+
+// What was drawn into a surface that no layer shows any more: a window's buffers are large. (The
+// surface itself stays: whoever draws into it may outlive the layer.)
+void Empty(WindowSurface* s) {
+  std::lock_guard<std::recursive_mutex> gpu(andropkg_gpu::Mutex());
+  std::lock_guard<std::mutex> g(s->lock);
+  s->gpuFrame.reset();
+  s->videoImage.reset();
+  s->gpu.reset();
+  s->SetVideoBuffer(nullptr);
+  std::vector<uint32_t>().swap(s->pixels);
+  s->drawnW = s->drawnH = 0;
+  s->frames = 0;
+}
+
+// Takes `l`, which nobody holds and nothing shows, out, with those that were only in it.
+void RemoveLocked(Layer* l, std::vector<Layer*>* dead) {
+  gLayers.erase(l);
+  dead->push_back(l);
+  for (Layer* c : std::vector<Layer*>(gLayers.begin(), gLayers.end())) {
+    if (gLayers.count(c) == 0) continue;
+    if (l->surface != nullptr && c->surface == l->surface) l->surface = nullptr;  // (still in use)
+    if (c->relativeTo == l) c->relativeTo = nullptr;
+    if (c->parent != l) continue;
+    c->parent = nullptr;
+    if (c->refs == 0) RemoveLocked(c, dead);
+  }
+}
+
+// The buffer that a transaction gave the layer becomes its surface's frame. (gWmLock)
+void ShowBufferLocked(Layer* l, Dropped* dropped) {
+  l->bufferChanged = false;
+  WindowSurface* s = l->Surface();
+  AHardwareBuffer_Desc d = {};
+  sk_sp<SkImage> image;
+  std::vector<uint32_t> pixels;
+  if (l->buffer) {
+    AHardwareBuffer_describe(l->buffer, &d);
+    bool alpha = !l->opaque && d.format != AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM &&
+                 d.format != AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM;
+    image = andropkg_gpu::ImageFromSurface(andropkg_hardware_buffer_surface(l->buffer), alpha);
+    if (!image) {
+      pixels.resize(static_cast<size_t>(d.width) * d.height);
+      if (!andropkg_hardware_buffer_read_rgba(l->buffer, pixels.data(), d.width * size_t{4})) d.width = d.height = 0;
+      if (!alpha) {
+        for (uint32_t& p : pixels) p |= 0xFF000000u;
+      }
+    }
+  }
+  std::lock_guard<std::mutex> g(s->lock);
+  dropped->Take(s);
+  s->Drawn();
+  s->gpuFrame = std::move(image);
+  s->pixels = std::move(pixels);
+  s->drawnW = static_cast<int>(d.width);
+  s->drawnH = static_cast<int>(d.height);
+  if (d.width == 0) s->frames = 0;
+  if (!l->source.isEmpty()) s->placement.src = SkRect::Make(l->source);
+  // Flips, then a quarter turn, as Android has them; here a turn, then a horizontal flip.
+  constexpr int kFlipH = 1, kFlipV = 2, kTurn90 = 4;
+  bool h = l->transform & kFlipH, v = l->transform & kFlipV;
+  int turn = l->transform & kTurn90 ? 90 : 0;
+  s->placement.mirror = h != v;
+  s->placement.rotation = ((h != v ? -turn : turn) + (v ? 180 : 0) + 360) % 360;
+}
+
+// Shows what has changed with the window's frame that is on its way, or without it.
+void ComposeSoonLocked() {
+  uint64_t at = gComposed;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC),
+                 dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                   std::lock_guard<std::mutex> g(gWmLock);
+                   if (gComposed == at) ComposeLocked();
+                 });
+}
+
+}  // namespace
+
+namespace andropkg_graphics {
+
+WindowSurface* Layer::Surface() {
+  if (!surface) {
+    surface = new WindowSurface;
+    surface->width = width;
+    surface->height = height;
+    surface->opaque = opaque || parent == nullptr;
+  }
+  return surface;
+}
+
+LayerRef::LayerRef(Layer* l) : l_(l) {
+  if (l) Acquire(l);
+}
+LayerRef::~LayerRef() {
+  if (l_) Release(l_);
+}
+
+Layer* NewLayer(const char* name, Layer* parent, int width, int height) {
+  auto* l = new Layer;
+  l->name = name;
+  l->width = width;
+  l->height = height;
+  l->parent = parent;
+  std::lock_guard<std::mutex> g(gWmLock);
+  static uint64_t next = 0;
+  l->id = ++next;
+  gLayers.insert(l);
+  return l;
+}
+
+Layer* NewLayerOn(void* window, const char* name) {
+  LayerRef parent;
+  {
+    std::lock_guard<std::mutex> g(gWmLock);
+    for (Layer* l : gLayers) {
+      if (l->surface == window) parent = LayerRef(l);
+    }
+  }
+  return parent.get() ? NewLayer(name, parent.get(), 0, 0) : nullptr;
+}
+
+void Resize(Layer* l, int width, int height) {
+  std::lock_guard<std::mutex> g(gWmLock);
+  l->width = width;
+  l->height = height;
+  WindowSurface* s = l->Surface();
+  std::lock_guard<std::mutex> sg(s->lock);
+  s->width = width;
+  s->height = height;
+}
+
+void Acquire(Layer* l) { l->refs++; }
+
+static dispatch_queue_t Listeners() {
+  static dispatch_queue_t queue = dispatch_queue_create("andropkg.transactions", DISPATCH_QUEUE_SERIAL);
+  return queue;
+}
+
+void Release(Layer* l) {
+  if (tDrawing) {  // (this thread has the GPU: whoever has the window manager may wait for it)
+    dispatch_async(Listeners(), ^{ Release(l); });
+    return;
+  }
+  if (--l->refs > 0) return;
+  std::vector<Layer*> dead;
+  {
+    std::lock_guard<std::mutex> g(gWmLock);
+    if (gLayers.count(l) != 0 && l->refs == 0 && l->parent == nullptr) RemoveLocked(l, &dead);
+  }
+  for (Layer* d : dead) {
+    if (d->surface) Empty(d->surface);
+    if (d->buffer) AHardwareBuffer_release(d->buffer);
+    if (d->onRelease) d->released.push_back(std::move(d->onRelease));
+    for (auto& f : d->released) {
+      andropkg_gpu::WhenDone([f = std::move(f)] { dispatch_async(Listeners(), ^{ f(); }); });
+    }
+    delete d;
+  }
+}
+
+void Transaction::Merge(Transaction* other) {
+  auto move = [](auto* to, auto* from) {
+    to->insert(to->end(), std::make_move_iterator(from->begin()), std::make_move_iterator(from->end()));
+    from->clear();
+  };
+  move(&changes, &other->changes);
+  move(&fences, &other->fences);
+  move(&committed, &other->committed);
+  move(&completed, &other->completed);
+  presentTime = std::max(presentTime, std::exchange(other->presentTime, 0));
+}
+
+void Transaction::Clear() {
+  for (int fd : std::exchange(fences, {})) close(fd);
+  changes.clear();
+  committed.clear();
+  completed.clear();
+  presentTime = 0;
+}
+
+void Apply(Transaction* t, bool compose) {
+  auto now = std::make_shared<Transaction>();
+  now->Merge(t);
+  if (now->changes.empty() && now->committed.empty() && now->completed.empty()) return;
+  if (tDrawing) {
+    tDeferred.push_back(std::make_unique<Transaction>());
+    tDeferred.back()->Merge(now.get());
+    return;
+  }
+  for (int fd : now->fences) {
+    pollfd p = {fd, POLLIN, 0};
+    if (poll(&p, 1, 3000) == 0) ALOGW("a surface transaction's fence did not signal");
+  }
+  auto stats = std::make_shared<TransactionStats>();
+  std::vector<std::function<void()>> released;
+  {
+    Dropped dropped;
+    std::lock_guard<std::mutex> g(gWmLock);
+    bool changed = false;
+    for (auto& c : now->changes) {
+      Layer* l = c.layer.get();
+      changed |= c.make(l);
+      if (std::find(stats->layers.begin(), stats->layers.end(), l) == stats->layers.end()) stats->layers.push_back(l);
+    }
+    for (Layer* l : stats->layers) {
+      if (l->surface) l->surface->opaque = l->opaque || l->parent == nullptr;
+      if (l->bufferChanged) ShowBufferLocked(l, &dropped);
+      for (auto& f : std::exchange(l->released, {})) released.push_back(std::move(f));
+    }
+    if (changed && compose) ComposeLocked();
+    else if (changed) ComposeSoonLocked();
+    stats->latchTime = systemTime(SYSTEM_TIME_MONOTONIC);
+  }
+  // (`now` keeps the layers for them.)
+  if (!now->committed.empty()) {
+    dispatch_async(Listeners(), ^{
+      for (auto& f : now->committed) f(*stats);
+    });
+  }
+  if (now->completed.empty() && released.empty()) return;
+  andropkg_gpu::WhenDone([now, stats, released = std::move(released)] {
+    dispatch_async(Listeners(), ^{
+      for (auto& f : now->completed) f(*stats);
+      for (auto& f : released) f();
+    });
+  });
+}
+
+}  // namespace andropkg_graphics
+
+namespace {
 
 void NotifyTexture(WindowSurface* s);
 
@@ -1867,12 +2049,16 @@ void PostFrame(WindowSurface* s) {
 // WindowManagerImpl.nativeSetWindow(...): a window's frame, surface, z-order and flags.
 void wm_setWindow(JNIEnv*, jclass, jint id, jlong sc, jint fx, jint fy, jint fw, jint fh, jint sx, jint sy,
                   jint sw, jint sh, jint z, jint flags, jfloat dim, jboolean visible) {
+  andropkg_graphics::LayerRef before;  // (let go of without the lock)
   std::lock_guard<std::mutex> g(gWmLock);
   HostWindow& w = gWindows[id];
   w.id = id;
   bool wasShown = w.placed && w.visible;
   if (sc != 0) {
-    w.layer = Ptr<Layer>(sc);
+    if (w.layer != Ptr<Layer>(sc)) {
+      w.layer = Ptr<Layer>(sc);
+      before = std::exchange(w.held, andropkg_graphics::LayerRef(w.layer));
+    }
     w.layer->width = sw;
     w.layer->height = sh;
     WindowSurface* s = w.layer->Surface();
@@ -1917,24 +2103,29 @@ void wm_displayDrawn(JNIEnv*, jclass) {
 jint wm_deviceRotation(JNIEnv*, jclass) { return gDeviceRotation.load(); }
 
 void wm_removeWindow(JNIEnv*, jclass, jint id) {
+  andropkg_graphics::LayerRef before;
   std::lock_guard<std::mutex> g(gWmLock);
   auto it = gWindows.find(id);
   if (it == gWindows.end()) return;
   bool wasShown = it->second.placed && it->second.visible;
   if (it->second.receiver) gOrphanReceivers.erase(
       std::remove(gOrphanReceivers.begin(), gOrphanReceivers.end(), it->second.receiver), gOrphanReceivers.end());
+  before = std::move(it->second.held);
   gWindows.erase(it);
   if (gTouchTarget == id) gTouchTarget = -1;
   UpdateFocusLocked();
   if (wasShown) ComposeLocked();
 }
 
-std::atomic<bool> gWmNativesRegistered{false};
 extern "C" void andropkg_media_bind_services(JNIEnv* env);  // runtime/media/audio_track.mm
 extern "C" void andropkg_register_webview(JNIEnv* env, jclass cls);  // runtime/webview/wkwebview.mm
 
-void EnsureWmNatives(JNIEnv* env) {
-  if (gWmNativesRegistered.load()) return;
+}  // namespace
+
+void andropkg_graphics::RegisterWindowManager(void* jniEnv) {
+  static std::atomic<bool> done{false};
+  if (done.load()) return;
+  auto* env = static_cast<JNIEnv*>(jniEnv);
   andropkg_media_bind_services(env);  // MediaSession -> host Now Playing
   InitIme(env);
   jclass c = LoadServicesClass(env, "dev.andropkg.system.WindowManagerImpl");
@@ -1947,7 +2138,7 @@ void EnsureWmNatives(JNIEnv* env) {
       {"nativeDeviceRotation", "()I", reinterpret_cast<void*>(wm_deviceRotation)},
   };
   if (env->RegisterNatives(c, kMethods, sizeof kMethods / sizeof *kMethods) == JNI_OK) {
-    gWmNativesRegistered = true;
+    done = true;
   } else {
     env->ExceptionClear();
   }
@@ -1958,6 +2149,8 @@ void EnsureWmNatives(JNIEnv* env) {
     env->DeleteLocalRef(wk);
   }
 }
+
+namespace {
 
 jlong ier_init(JNIEnv* env, jclass, jobject receiverWeak, jobject inputChannel, jobject messageQueue) {
   android::sp<android::MessageQueue> mq = android::android_os_MessageQueue_getMessageQueue(env, messageQueue);
@@ -3470,35 +3663,12 @@ int register_andropkg_window(JNIEnv* env) {
     return -1;
   }
 
-  static const JNINativeMethod kSurfaceControl[] = {
-      M("nativeCreate", "(Landroid/view/SurfaceSession;Ljava/lang/String;IIIIJLandroid/os/Parcel;)J", sc_create),
-      M("nativeGetNativeSurfaceControlFinalizer", "()J", NoopFinalizerPtr),
-      M("nativeCopyFromSurfaceControl", "(J)J", sc_copy),
-      M("nativeCreateTransaction", "()J", sc_createTransaction),
-      M("nativeGetNativeTransactionFinalizer", "()J", NoopFinalizerPtr),
-      M("nativeGetHandle", "(J)J", sc_getHandle),
-      M("nativeGetLayerId", "(J)I", sc_getLayerId),
-      M("nativeSetPosition", "(JJFF)V", tx_setPosition),
-      M("nativeSetLayer", "(JJI)V", tx_setLayer),
-      M("nativeSetRelativeLayer", "(JJJI)V", tx_setRelativeLayer),
-      M("nativeReparent", "(JJJ)V", tx_reparent),
-      M("nativeSetFlags", "(JJII)V", tx_setFlags),
-      M("nativeSetAlpha", "(JJF)V", tx_setAlpha),
-      M("nativeSetWindowCrop", "(JJIIII)V", tx_setWindowCrop),
-      M("nativeSetMatrix", "(JJFFFF)V", tx_setMatrix),
-      M("nativeSetScale", "(JJFF)V", tx_setScale),
-      M("nativeSetDestinationFrame", "(JJIIII)V", tx_setDestinationFrame),
-      M("nativeSetGeometry", "(JJLandroid/graphics/Rect;Landroid/graphics/Rect;J)V", tx_setGeometry),
-      M("nativeApplyTransaction", "(JZ)V", tx_noop),
-  };
-  static const JNINativeMethod kSurfaceSession[] = {
-      M("nativeCreate", "()J", sc_createTransaction),
-  };
   static const JNINativeMethod kBlast[] = {
       M("nativeCreate", "(Ljava/lang/String;Z)J", bbq_create),
       M("nativeGetSurface", "(JZ)Landroid/view/Surface;", bbq_getSurface),
       M("nativeUpdate", "(JJJJI)V", bbq_update),
       M("nativeIsSameSurfaceControl", "(JJ)Z", bbq_isSameSurfaceControl),
+      M("nativeMergeWithNextTransaction", "(JJJ)V", bbq_mergeWithNext),
   };
   static const JNINativeMethod kSurface[] = {
       M("nativeIsValid", "(J)Z", s_isValid),
@@ -3520,8 +3690,7 @@ int register_andropkg_window(JNIEnv* env) {
       M("nativeGetLatestVsyncEventData", "(J)Landroid/view/DisplayEventReceiver$VsyncEventData;",
         der_getLatestVsyncEventData),
   };
-  REGISTER("android/view/SurfaceControl", kSurfaceControl);
-  REGISTER("android/view/SurfaceSession", kSurfaceSession);
+  if (andropkg_graphics::RegisterSurfaceControl(env) != 0) return -1;
   REGISTER("android/graphics/BLASTBufferQueue", kBlast);
   REGISTER("android/view/Surface", kSurface);
   RegisterSurfaceTexture(env);

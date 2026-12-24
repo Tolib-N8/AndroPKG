@@ -459,7 +459,10 @@ final class WindowManagerImpl {
             if (w == null) return;
             updateBars();
             screenChanged();
-            if (w.sc != null) nativeRemoveWindow(w.id);
+            if (w.sc != null) {
+                nativeRemoveWindow(w.id);
+                w.sc.release();  // (its pictures go when its ViewRootImpl has let go of it too)
+            }
             Log.i(TAG, "window removed: " + w.attrs.getTitle());
             if (DEBUG) Log.i(TAG, "removed from", new Throwable());
         }

@@ -67,6 +67,9 @@ These questions decided whether the approach could work at all.
 
 ## ✅ M5: Media, web and delivery
 
+- ✅ Layers of an app's own: `SurfaceControl` with transactions that show at once, and
+  `ASurfaceControl`: buffers, places, crops, order, colors, callbacks, buffers that come back, times
+  to come. Closed windows give their GPU memory back.
 - ✅ `MediaCodec` audio decoders (AAC, MP3, Opus, Vorbis), `MediaExtractor` and `MediaPlayer`.
   ExoPlayer/Media3 play.
 - ✅ **Video:** H.264 and HEVC through VideoToolbox, shown on `SurfaceView`, `TextureView`

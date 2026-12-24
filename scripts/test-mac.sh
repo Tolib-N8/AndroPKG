@@ -633,5 +633,30 @@ for want in "list: 0 n=2 [0: 0 facing=1 orientation=90 jpeg=1,4032x3024 yuv=15,1
 done
 grep -q "unimplemented NDK function" "$log/ndkcamera.log" && fail "ndkcamera: unimplemented function called" ndkcamera
 echo "ok   ndkcamera checks"
+# An app's own layers (SurfaceControl, the NDK's ASurfaceControl): buffers, places, order, what is let go
+# of, callbacks, times to come; and windows that come and go, which leave no memory behind.
+scripts/prepare-native-libs.sh build/apps/layers.apk build/android-root/data/app/layers/lib macos >/dev/null
+looks="100,60=(2020a0|1f1fa0) 100,140=404040 300,60=ff0000 300,140=00ff00 450,100=00ff00 560,100=ff0000 700,60=ffff00 700,140=0000ff
+  840,40=ffff00 900,100=0000ff 960,100=404040 100,300=ff0000 300,260=00ff00 300,340=404040 440,260=00ff00 480,260=ff0000
+  540,240=00ff00 540,280=ff0000 500,350=ffff00 700,300=0000ff 900,300=00ff00 100,500=00ffff 200,1200=0000ff"
+pixels=""
+for at in $looks; do pixels="$pixels pixel ${at%=*};"; done
+for how in layers layers-cpu; do
+  if [ $how = layers-cpu ]; then export ANDROPKG_NO_GPU=1; fi
+  ANDROPKG_LOG_MEMORY=1 ANDROPKG_TEST_SCRIPT="wait 3000;$pixels tap 540,1800; wait 9000; exit" run $how "\[layers\] done" $(apk layers)
+  unset ANDROPKG_NO_GPU
+  for want in "view at 0,0 1000x1000" "canvas: 160x160 valid=true true" "buffer: committed=true" "released: 0 1" \
+      "transactions: valid=false true" "native: committed=1 completed=1 controls=5 known=1 latched=1 again=1" \
+      "later: waits=1 in time=1 early=0 both=2 in turn=1" "from java: 1" "on draw: true" "window: true"; do
+    grep -qF "$want" "$log/$how.log" || fail "$how: $want" $how
+  done
+  for at in $looks; do
+    grep -qE "pixel ${at%=*} = ${at#*=}" "$log/$how.log" || fail "$how: pixel $at" $how
+  done
+  grep -q "unimplemented NDK function" "$log/$how.log" && fail "$how: unimplemented function called" $how
+done
+last=$(grep -oE "device [0-9]+ MB" "$log/layers.log" | tail -1 | grep -oE "[0-9]+")
+[ -n "$last" ] && [ "$last" -lt 200 ] || fail "layers: closed windows keep GPU memory ($last MB)" layers
+echo "ok   layers checks ($last MB)"
 # Host lifecycle: iOS background/foreground pauses+stops and restarts+resumes the activity.
 ANDROPKG_TEST_BACKGROUND=1 run background "HelloTest.*onRestart" $(apk hello)
