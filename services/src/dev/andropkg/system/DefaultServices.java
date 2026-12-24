@@ -64,7 +64,6 @@ final class DefaultServices {
         {"keystore", "android.security.IKeyChainService"},
         {"launcherapps", "android.content.pm.ILauncherApps"},
         {"role", "android.app.role.IRoleManager"},
-        {"print", "android.print.IPrintManager"},
         {"slice", "android.app.slice.ISliceManager"},
         {"crossprofileapps", "android.content.pm.ICrossProfileApps"},
         {"storagestats", "android.app.usage.IStorageStatsManager"},

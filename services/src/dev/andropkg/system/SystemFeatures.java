@@ -12,7 +12,7 @@ final class SystemFeatures {
         "android.hardware.ram.normal", "android.hardware.screen.landscape", "android.hardware.screen.portrait",
         "android.hardware.touchscreen", "android.hardware.touchscreen.multitouch",
         "android.hardware.touchscreen.multitouch.distinct", "android.hardware.touchscreen.multitouch.jazzhand",
-        "android.hardware.wifi", "android.software.input_methods", "android.software.secure_lock_screen",
+        "android.hardware.wifi", "android.software.input_methods", "android.software.print", "android.software.secure_lock_screen",
         "android.software.webview",
     };
     private static final String[] CAMERA = {

@@ -13,10 +13,16 @@ import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.Message;
+import android.os.ParcelFileDescriptor;
+import android.print.PageRange;
+import android.print.PrintAttributes;
+import android.print.PrintDocumentAdapter;
+import android.print.PrintDocumentInfo;
 import android.security.NetworkSecurityPolicy;
 import android.util.Base64;
 import android.util.Log;
@@ -73,6 +79,7 @@ public final class WkWebView implements InvocationHandler {
     private static native boolean nativeTouched(long h);
     private static native void nativeUntouch(long h);
     private static native int[] nativePicture(long h, int w, int hgt);
+    private static native byte[] nativePdf(long h, float width, float height, float left, float top, float right, float bottom);
     private static native void nativeLoad(long h, String url, String method, String[] headers, byte[] body, int cacheMode);
     private static native void nativeLoadData(long h, byte[] data, String mime, String encoding, String base, boolean errorPage);
     private static native void nativeEvaluate(long h, String script, int callback);
@@ -255,6 +262,7 @@ public final class WkWebView implements InvocationHandler {
             case "insertVisualStateCallback":
                 evaluate("1", r -> ((WebView.VisualStateCallback) a[1]).onComplete((long) a[0]));
                 return null;
+            case "createPrintDocumentAdapter": return new Printed((String) a[0]);
             case "documentHasImages":
                 evaluate("document.images.length>0", r -> {
                     ((Message) a[0]).arg1 = "true".equals(r) ? 1 : 0;
@@ -316,6 +324,42 @@ public final class WkWebView implements InvocationHandler {
             case "hashCode": return System.identityHashCode(proxy);
             case "equals": return proxy == a[0];
             default: return superOrDefault(m, a);
+        }
+    }
+
+    /** The page for the print manager. (The number of pages is not known before it is written; nor in Chromium.) */
+    private final class Printed extends PrintDocumentAdapter {
+        private final String name;
+        private PrintAttributes attributes;
+
+        Printed(String name) { this.name = name; }
+
+        private float points(int mils) { return mils / 1000f * 72; }
+
+        @Override public void onLayout(PrintAttributes before, PrintAttributes now, CancellationSignal cancel,
+                LayoutResultCallback callback, Bundle extras) {
+            attributes = now;
+            callback.onLayoutFinished(new PrintDocumentInfo.Builder(name).build(), !now.equals(before));
+        }
+
+        @Override public void onWrite(PageRange[] pages, ParcelFileDescriptor to, CancellationSignal cancel,
+                WriteResultCallback callback) {
+            final long h = handle;
+            PrintAttributes.MediaSize paper = attributes.getMediaSize();
+            PrintAttributes.Margins m = attributes.getMinMargins();
+            new Thread(() -> {
+                byte[] pdf = h == 0 || destroyed ? null : nativePdf(h, points(paper.getWidthMils()), points(paper.getHeightMils()),
+                        points(m.getLeftMils()), points(m.getTopMils()), points(m.getRightMils()), points(m.getBottomMils()));
+                try {
+                    if (pdf == null) throw new java.io.IOException("no PDF of the page");
+                    // (The caller closes the file.)
+                    new java.io.FileOutputStream(to.getFileDescriptor()).write(pdf);
+                    callback.onWriteFinished(new PageRange[] {PageRange.ALL_PAGES});
+                } catch (java.io.IOException e) {
+                    Log.w(TAG, "print", e);
+                    callback.onWriteFailed(null);
+                }
+            }, "webview-print").start();
         }
     }
 

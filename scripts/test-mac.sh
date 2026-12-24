@@ -53,7 +53,8 @@ ANDROPKG_DEBUG_IME=1 ANDROPKG_TEST_TAP=400,680 ANDROPKG_TEST_TYPE="typed" \
   run ime "ime: keyboard shown" $(apk widgets)
 # SQLite (CursorWindow), SharedPreferences, files, HTTP over loopback (okhttp + sockets).
 run storage "\[storage\] done" $(apk storage)
-for want in "sqlite 1 rows: alpha;гамма;" "prefs name=andropkg" "http 200 body=hello" "roundtrip=true ec=true"; do
+for want in "sqlite 1 rows: alpha;гамма;" "prefs name=andropkg" "http 200 body=hello" "roundtrip=true ec=true" \
+    "paths true true /storage/emulated/0/Download /storage/emulated/0 /system/framework true"; do
   grep -q "$want" "$log/storage.log" || fail "storage: $want" storage
 done
 echo "ok   storage checks"
@@ -530,6 +531,37 @@ ANDROPKG_LINK="andropkg-shortcut:two" ANDROPKG_TEST_SCRIPT="wait 1500; exit" run
 grep -q "\[shortcuts\] main" "$log/shortcuts-chosen.log" && fail "shortcuts: the main activity came first" shortcuts-chosen
 ANDROPKG_TEST_SCRIPT="wait 1500; exit" run shortcuts-again "\[shortcuts\] kept: ntwo .MainActivity Intent" $(apk shortcuts)
 echo "ok   shortcuts checks"
+# PDFs: written with Skia, read with CoreGraphics (placed, clipped, turned; broken and locked ones).
+# Documents printed: laid out for the paper asked for or the country's, shown by the host once made
+# (printed, closed, and one that the app cannot lay out); a web page's; an activity for a result
+# through its IntentSender.
+ANDROPKG_TEST_HOST="print=printed||printed" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run print "\[print\] done" $(apk print)
+layout="layout (8270x11690|8500x11000) 300dpi 200 color 2 preview false"
+for want in "written: 2 pages, %PDF- small=true$" "read: 2 pages, 0:595x842, 1:400x300, scaled=true$" \
+    "shown: red ffff0000 magenta ffff00ff white ffffffff gradient true text true below 0; second ffffff00 ffffffff ffffff00$" \
+    "placed: ffff0000 ffff0000 ffffffff; ffffff00 ffffffff; ffffff00 0$" "turned page: 80x160 ffff0000 ffff0000 0 scaled=false$" \
+    "not a PDF: IOException$" "locked: SecurityException$" "feature: true true$" \
+    "printed: true Report; start; layout 8270x5830 300dpi 200 color 1 preview false; write true; finish; completed=true$" \
+    "canceled: start; $layout; write true; finish; canceled=true$" "failed: start; $layout; finish; failed=true; jobs 3 same=true$" \
+    "web page: finish; (595x841|612x792) more=true blue=true margin ffffffff; completed=true$" "sender: result 5 -1 yes$"; do
+  grep -qE "\[print\] $want" "$log/print.log" || fail "print: $want" print
+done
+grep -q "host request print file=.*[.]pdf name=Report output=gray landscape=1" "$log/print.log" || fail "print: what the host was told" print
+echo "ok   print checks"
+# The media library: pending items, the trash, favorites, the questions before changes (each kind
+# answered yes, and a deletion refused first), many items at once, scans, thumbnails and covers.
+ANDROPKG_TEST_HOST="media=yes|yes|yes|yes|yes||yes" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run library "\[library\] done" $(apk library)
+for want in "pending: \[\] 1 a.png; 1 \[a.png\] 0 64 48$" "observed: yes$" "many: \[a.png b.png c.png\] 2 a renamed$" \
+    "renamed: 1 \[a.png b.png d.png\] truefalse$" "not an item: refused$" "write: -1 true$" \
+    "trash: -1 true \[d.png\] \[a.png b.png\] \[a.png b.png d.png\] [.]trashed-N-a.png 1 image/png 64 30 days$" \
+    "restored: -1 true \[a.png b.png d.png\] \[\] true 0 null$" "favorite: -1 true \[e.png\] 1 0; -1 true \[\]$" \
+    "not deleted: 0 false \[a.png d.png e.png\]$" "deleted: -1 true \[d.png\] gone \[d.png\] true$" "scanned: f.png \[d.png f.png\]$" \
+    "picture: 32x24 true$" "video: 106x80 true true$" \
+    "cover: Library tone Library album Library artist 80x80 true 80x80 true 80x80 true$" "cleaned: 2 \[\] 0 true$"; do
+  grep -q "\[library\] $want" "$log/library.log" || fail "library: $want" library
+done
+grep -q "host request media what=delete kind=image count=2 app=Library" "$log/library.log" || fail "library: what the user is asked" library
+echo "ok   library checks"
 # Bluetooth LE with pretend devices: scans (all, first match, batches, an intent), discovery, a bond,
 # a connection with everything a GATT client does, a device that hangs up; a later launch knows the
 # device and stays with it (autoConnect). The app as a device: it advertises a service of its own,

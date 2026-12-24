@@ -113,8 +113,23 @@ final class PendingIntents {
         return s == null ? -96 /* START_CANCELED */ : send(s, code, fillIn, finishedReceiver);
     }
 
+    /** Activity.startIntentSenderForResult: as the activity itself would start it. Returns what startActivity does. */
+    int start(Object target, Intent fillIn, IBinder resultTo, String resultWho, int requestCode, int flagsMask, int flags) {
+        Sender s = find(target);
+        if (s != null && s.key.type == TYPE_ACTIVITY && flagsMask != 0) {
+            fillIn = fillIn == null ? new Intent() : new Intent(fillIn);
+            fillIn.addFlags(flags & flagsMask);
+        }
+        return s == null ? -96 : send(s, 0, fillIn, null, resultTo, resultWho, requestCode);
+    }
+
     int send(Sender s, int code, Intent fillIn, Object finishedReceiver) {
+        return send(s, code, fillIn, finishedReceiver, null, null, -1);
+    }
+
+    private int send(Sender s, int code, Intent fillIn, Object finishedReceiver, IBinder resultTo, String resultWho, int requestCode) {
         if (s.canceled) return -96;
+        int started = 0;
         Intent intent = new Intent(s.intents[s.intents.length - 1]);
         if (fillIn != null && (s.flags & FLAG_IMMUTABLE) == 0) intent.fillIn(fillIn, 0);
         if ((s.flags & FLAG_ONE_SHOT) != 0) cancel(s.iface);
@@ -125,8 +140,10 @@ final class PendingIntents {
                 return 0;
             case TYPE_ACTIVITY:
                 for (int i = 0; i < s.intents.length; i++) {
-                    Intent a = i == s.intents.length - 1 ? intent : s.intents[i];
-                    AndroPkgSystem.startActivity(new Intent(a), a.getType(), null, null, -1);
+                    boolean last = i == s.intents.length - 1;
+                    Intent a = last ? intent : s.intents[i];
+                    started = AndroPkgSystem.startActivity(new Intent(a), a.getType(), last ? resultTo : null,
+                            last ? resultWho : null, last ? requestCode : -1);
                 }
                 break;
             case TYPE_SERVICE:
@@ -139,7 +156,7 @@ final class PendingIntents {
         if (finishedReceiver != null) {
             Hidden.call(finishedReceiver, "performReceive", intent, 0, null, null, false, false, 0);
         }
-        return 0;
+        return resultTo == null ? 0 : started;
     }
 
     synchronized void cancel(Object target) {

@@ -36,6 +36,19 @@ typedef NSImage APImage;
 @end
 #endif
 
+#if TARGET_OS_IPHONE
+// Paper that no printer has told of.
+@interface AndropkgPaper : UIPrintPageRenderer {
+ @public
+  CGRect whole, inside;
+}
+@end
+@implementation AndropkgPaper
+- (CGRect)paperRect { return whole; }
+- (CGRect)printableRect { return inside; }
+@end
+#endif
+
 // WebKit's own methods, used where they are there.
 @interface NSObject (AndropkgWebKitPrivate)
 - (void)_loadAlternateHTMLString:(NSString*)html baseURL:(NSURL*)base forUnreachableURL:(NSURL*)url;
@@ -841,6 +854,80 @@ jintArray wk_picture(JNIEnv* env, jclass, jlong h, jint w, jint hgt) {
   return a;
 }
 
+// The page as a PDF for paper of `size` points with these margins (left, top, right, bottom).
+#if TARGET_OS_IPHONE
+void MakePdf(APWebView* v, CGSize size, CGRect inside, void (^done)(NSData*)) {
+  AndropkgPaper* paper = [AndropkgPaper new];
+  paper->whole = {CGPointZero, size};
+  paper->inside = inside;
+  [paper addPrintFormatter:v->web.viewPrintFormatter startingAtPageAtIndex:0];
+  NSMutableData* pdf = [NSMutableData data];
+  UIGraphicsBeginPDFContextToData(pdf, paper->whole, nil);
+  NSInteger n = paper.numberOfPages;
+  [paper prepareForDrawingPages:NSMakeRange(0, static_cast<NSUInteger>(n))];
+  for (NSInteger i = 0; i < n; i++) {
+    UIGraphicsBeginPDFPage();
+    [paper drawPageAtIndex:i inRect:UIGraphicsGetPDFContextBounds()];
+  }
+  UIGraphicsEndPDFContext();
+  done(n > 0 ? pdf : nil);
+}
+#else
+// (WebKit's one long page, cut.)
+void MakePdf(APWebView* v, CGSize size, CGRect inside, void (^done)(NSData*)) {
+  [v->web createPDFWithConfiguration:[WKPDFConfiguration new] completionHandler:^(NSData* all, NSError*) {
+    CGDataProviderRef from = all ? CGDataProviderCreateWithCFData((__bridge CFDataRef)all) : nullptr;
+    CGPDFDocumentRef document = from ? CGPDFDocumentCreateWithProvider(from) : nullptr;
+    CGPDFPageRef page = document ? CGPDFDocumentGetPage(document, 1) : nullptr;
+    NSMutableData* pdf = [NSMutableData data];
+    if (page) {
+      CGSize is = CGPDFPageGetBoxRect(page, kCGPDFMediaBox).size;
+      CGFloat scale = inside.size.width / is.width, high = is.height * scale;
+      CGDataConsumerRef to = CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)pdf);
+      CGRect paper = {CGPointZero, size};
+      CGContextRef c = CGPDFContextCreate(to, &paper, nullptr);
+      for (CGFloat y = 0; y < high; y += inside.size.height) {
+        CGPDFContextBeginPage(c, nullptr);
+        CGFloat bottom = size.height - CGRectGetMaxY(inside);
+        CGContextClipToRect(c, CGRectMake(inside.origin.x, bottom, inside.size.width, inside.size.height));
+        CGContextTranslateCTM(c, inside.origin.x, bottom + inside.size.height - high + y);
+        CGContextScaleCTM(c, scale, scale);
+        CGContextDrawPDFPage(c, page);
+        CGPDFContextEndPage(c);
+      }
+      CGPDFContextClose(c);
+      CGContextRelease(c);
+      CGDataConsumerRelease(to);
+    }
+    CGPDFDocumentRelease(document);
+    CGDataProviderRelease(from);
+    done(page ? pdf : nil);
+  }];
+}
+#endif
+
+// nativePdf(width, height, left, top, right, bottom): waits for WebKit, so not on the UI thread; null if it cannot.
+jbyteArray wk_pdf(JNIEnv* env, jclass, jlong h, jfloat w, jfloat hgt, jfloat left, jfloat top, jfloat right, jfloat bottom) {
+  if (NSThread.isMainThread) return nullptr;
+  APWebView* v = Get(h);
+  CGRect inside = CGRectMake(left, top, w - left - right, hgt - top - bottom);
+  if (inside.size.width < 1 || inside.size.height < 1) return nullptr;
+  __block NSData* pdf = nil;
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  Later(^{
+    if (v->gone) return (void)dispatch_semaphore_signal(done);
+    MakePdf(v, CGSizeMake(w, hgt), inside, ^(NSData* made) {
+      pdf = made;
+      dispatch_semaphore_signal(done);
+    });
+  });
+  dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+  if (!pdf) return nullptr;
+  jbyteArray a = env->NewByteArray(static_cast<jsize>(pdf.length));
+  if (a) env->SetByteArrayRegion(a, 0, static_cast<jsize>(pdf.length), static_cast<const jbyte*>(pdf.bytes));
+  return a;
+}
+
 // nativeLoad(url, method, headers, body, cache mode)
 void wk_load(JNIEnv* env, jclass, jlong h, jstring jurl, jstring jmethod, jobjectArray jheaders, jbyteArray jbody, jint cache) {
   APWebView* v = Get(h);
@@ -1121,6 +1208,7 @@ extern "C" void andropkg_register_webview(JNIEnv* env, jclass cls) {
       M("nativeTouched", "(J)Z", wk_touched),
       M("nativeUntouch", "(J)V", wk_untouch),
       M("nativePicture", "(JII)[I", wk_picture),
+      M("nativePdf", "(JFFFFFF)[B", wk_pdf),
       M("nativeLoad", "(JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BI)V", wk_load),
       M("nativeLoadData", "(J[BLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V", wk_loadData),
       M("nativeEvaluate", "(JLjava/lang/String;I)V", wk_evaluate),

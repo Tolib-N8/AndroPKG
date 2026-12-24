@@ -17,6 +17,8 @@ class TranslatedUtfChars {
     translated_ = raw ? andropkg_translate_path(raw, buf_, sizeof buf_) : nullptr;
   }
   const char* c_str() const { return translated_; }
+  /// As the app gave it.
+  const char* original() const { return chars_.c_str(); }
   size_t size() const { return translated_ ? strlen(translated_) : 0; }
   const char& operator[](size_t n) const { return translated_[n]; }
 

@@ -20,6 +20,12 @@ def _skia_ganesh_srcs():
     return ["external/skia/" + x for x in out]
 
 
+def _skia_pdf_srcs():
+    """Skia's PDF backend (PdfDocument), also Android-only in Android.bp."""
+    pdf = os.path.join(AOSP, "external/skia/src/pdf")
+    return [f"external/skia/src/pdf/{x}" for x in sorted(os.listdir(pdf)) if x.endswith(".cpp") and "None" not in x]
+
+
 # Soong's global defaults that matter for this code base.
 GLOBAL_CFLAGS = [
     "-D__STDC_FORMAT_MACROS", "-D__STDC_CONSTANT_MACROS", "-D_FILE_OFFSET_BITS=64",
@@ -130,13 +136,19 @@ TARGETS = [
     dict(name="libwuffs", bp="libwuffs_mirror_release_c"),
     dict(name="libsfntly", bp="libsfntly"),
     dict(name="libft2", bp="libft2"),
-    dict(name="libharfbuzz_ng", bp="libharfbuzz_ng"),
+    # (With the subsetter: PDFs get only the glyphs they show.)
+    dict(name="libharfbuzz_ng", bp="libharfbuzz_ng",
+         extra_srcs=["external/harfbuzz_ng/src/" + x for x in (
+             "graph/gsubgpos-context.cc", "hb-number.cc", "hb-ot-cff1-table.cc", "hb-ot-cff2-table.cc",
+             "hb-static.cc", "hb-subset-cff-common.cc", "hb-subset-cff1.cc", "hb-subset-cff2.cc",
+             "hb-subset-input.cc", "hb-subset-plan.cc", "hb-subset-repacker.cc", "hb-subset.cc")]),
     # RAW (dng_sdk/piex) decoding is left out: not portable to Darwin's int64_t, rarely used.
     dict(name="libskia", bp="libskia", remove_cflags=["-DSK_CODEC_DECODES_RAW"],
-         exclude_srcs=["external/skia/src/codec/SkRawCodec.cpp"],
+         exclude_srcs=["external/skia/src/codec/SkRawCodec.cpp", "external/skia/src/pdf/SkDocument_PDF_None.cpp"],
          # Ganesh (GPU) as Android builds it, minus GL/Vulkan/AHardwareBuffer; the Metal backend's
          # Objective-C++ sources are the andropkg_skia_metal target (runtime/CMakeLists.txt).
-         extra_srcs=_skia_ganesh_srcs(),
+         extra_srcs=_skia_ganesh_srcs() + _skia_pdf_srcs(), cflags=["-DSK_PDF_USE_HARFBUZZ_SUBSET"],
+         extra_includes=["external/harfbuzz_ng/src"],
          andropkg_srcs=[f"{ANDROPKG}/runtime/graphics/skia_raw_disabled.cc"]),
     dict(name="libminikin", bp="libminikin"),
     dict(name="libmodpb64", bp="libmodpb64"),
@@ -157,12 +169,14 @@ TARGETS = [
                      "frameworks/base/libs/hwui/jni/AnimatedImageDrawable.cpp",
                      "frameworks/base/libs/hwui/jni/BitmapRegionDecoder.cpp",
                      "frameworks/base/libs/hwui/jni/Movie.cpp",
-                     "frameworks/base/libs/hwui/jni/MovieImpl.cpp"],
+                     "frameworks/base/libs/hwui/jni/MovieImpl.cpp",
+                     "frameworks/base/libs/hwui/jni/pdf/PdfDocument.cpp"],
          andropkg_srcs=[f"{ANDROPKG}/runtime/graphics/gpu_unavailable.cc",
                         f"{ANDROPKG}/runtime/graphics/hwui_jni_pending.cc",
                         f"{ANDROPKG}/runtime/graphics/window_jni.cc",
                         f"{ANDROPKG}/runtime/graphics/canvas_context.cc",
                         f"{ANDROPKG}/runtime/graphics/gif_movie.cc",
+                        f"{ANDROPKG}/runtime/graphics/pdf_renderer.cc",
                         f"{ANDROPKG}/runtime/graphics/surface_control.cc",
                         f"{ANDROPKG}/runtime/graphics/ime.cc",
                         f"{ANDROPKG}/runtime/graphics/ndk_graphics.cc",

@@ -403,6 +403,7 @@ public final class AndroPkgSystem {
         services.put("audio", LocalService.create("android.media.IAudioService", new AudioServiceImpl()));
         services.put("speech_recognition", LocalService.create("android.speech.IRecognitionServiceManager", new Speech.Recognizers()));
         services.put("shortcut", LocalService.create("android.content.pm.IShortcutService", Shortcuts.INSTANCE));
+        services.put("print", LocalService.create("android.print.IPrintManager", PrintManagerImpl.INSTANCE));
         services.put("texttospeech", LocalService.create("android.speech.tts.ITextToSpeechManager", new Speech.Voices()));
         services.put("uri_grants", LocalService.create("android.app.IUriGrantsManager", new DocumentsImpl.UriGrants()));
         services.put("media.camera", LocalService.create("android.hardware.ICameraService", CameraServiceImpl.INSTANCE));
@@ -699,6 +700,12 @@ public final class AndroPkgSystem {
                 String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flags,
                 Object profilerInfo, Bundle options) {
             return AndroPkgSystem.startActivity(intent, resolvedType, resultTo, resultWho, requestCode);
+        }
+
+        public int startActivityIntentSender(Object caller, Object target, IBinder whitelistToken, Intent fillIn,
+                String resolvedType, IBinder resultTo, String resultWho, int requestCode, int flagsMask, int flagsValues,
+                Bundle options) {
+            return senders.start(target, fillIn, resultTo, resultWho, requestCode, flagsMask, flagsValues);
         }
 
         // startActivities(IApplicationThread caller, String callingPackage, String callingFeatureId,

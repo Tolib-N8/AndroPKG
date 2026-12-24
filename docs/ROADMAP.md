@@ -222,6 +222,11 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   one, or a number, in iOS's own screen, which needs no permission.
 - ✅ App shortcuts, the manifest's and those that apps make, as quick actions of the icon on iOS's
   home screen.
+- ✅ Printing (`PrintManager`, a `WebView`'s pages) in iOS's own screen, which also saves or shares
+  the PDF; PDFs written (`PdfDocument`) and shown (`PdfRenderer`, on CoreGraphics).
+- ✅ The media library for gallery and music apps: items being written, the trash, favorites, the
+  questions before an app changes or deletes something (`MediaStore.createDeleteRequest` ...),
+  scans, thumbnails and album covers.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
 ## ⏳ M6: Performance, phase 2

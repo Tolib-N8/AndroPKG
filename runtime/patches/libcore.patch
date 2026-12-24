@@ -15,7 +15,7 @@ index 1a13029..e75d25d 100644
  static const int BLOCKED_THREAD_SIGNAL = __SIGRTMIN + 2;
  #endif
 diff --git a/luni/src/main/native/libcore_io_Linux.cpp b/luni/src/main/native/libcore_io_Linux.cpp
-index 43a6b1a..846ca72 100644
+index 43a6b1a..7979c4c 100644
 --- a/luni/src/main/native/libcore_io_Linux.cpp
 +++ b/luni/src/main/native/libcore_io_Linux.cpp
 @@ -77,6 +77,12 @@
@@ -86,7 +86,18 @@ index 43a6b1a..846ca72 100644
  }
  
  static jint Linux_getuid(JNIEnv*, jobject) {
-@@ -2665,8 +2702,12 @@ static jstring Linux_strerror(JNIEnv* env, jobject, jint errnum) {
+@@ -2158,6 +2195,10 @@ static jstring Linux_realpath(JNIEnv* env, jobject, jstring javaPath) {
+         return NULL;
+     }
+ 
++#ifdef ANDROPKG
++    char android_path[PATH_MAX];
++    return env->NewStringUTF(andropkg_android_path(path.original(), real_path.get(), android_path, sizeof(android_path)));
++#endif
+     return env->NewStringUTF(real_path.get());
+ }
+ 
+@@ -2665,8 +2706,12 @@ static jstring Linux_strerror(JNIEnv* env, jobject, jint errnum) {
        return env->NewStringUTF(android::base::StringPrintf("Unknown error %d", errnum).c_str());
      }
      return env->NewStringUTF(buffer);
@@ -99,7 +110,7 @@ index 43a6b1a..846ca72 100644
      return env->NewStringUTF(message);
  #endif
  }
-@@ -2716,6 +2757,15 @@ static jobject Linux_uname(JNIEnv* env, jobject) {
+@@ -2716,6 +2761,15 @@ static jobject Linux_uname(JNIEnv* env, jobject) {
      if (TEMP_FAILURE_RETRY(uname(&buf)) == -1) {
          return NULL; // Can't happen.
      }
@@ -269,8 +280,25 @@ index 8fdb6a0..868b6cf 100644
      kill(pid, SIGTERM);
  }
  
+diff --git a/ojluni/src/main/native/UnixFileSystem_md.c b/ojluni/src/main/native/UnixFileSystem_md.c
+index 6f432fd..de3374c 100644
+--- a/ojluni/src/main/native/UnixFileSystem_md.c
++++ b/ojluni/src/main/native/UnixFileSystem_md.c
+@@ -113,7 +113,11 @@ Java_java_io_UnixFileSystem_canonicalize0(JNIEnv *env, jobject this,
+                          canonicalPath, PATH_MAX) < 0) {
+             JNU_ThrowIOExceptionWithLastError(env, "Bad pathname");
+         } else {
+-#ifdef MACOSX
++#ifdef ANDROPKG
++            char androidPath[PATH_MAX];
++            rv = JNU_NewStringPlatform(env, andropkg_android_path(ANDROPKG_PATH_ORIG(path), canonicalPath,
++                                                                  androidPath, sizeof androidPath));
++#elif defined(MACOSX)
+             rv = newStringPlatform(env, canonicalPath);
+ #else
+             rv = JNU_NewStringPlatform(env, canonicalPath);
 diff --git a/ojluni/src/main/native/UnixNativeDispatcher.c b/ojluni/src/main/native/UnixNativeDispatcher.c
-index 6710e13..5844762 100644
+index 6710e13..01ff2c1 100644
 --- a/ojluni/src/main/native/UnixNativeDispatcher.c
 +++ b/ojluni/src/main/native/UnixNativeDispatcher.c
 @@ -23,6 +23,9 @@
@@ -529,7 +557,7 @@ index 6710e13..5844762 100644
  
      /* EINTR not listed as a possible error */
      int n = readlink(path, target, sizeof(target));
-@@ -923,6 +1022,10 @@ Java_sun_nio_fs_UnixNativeDispatcher_realpath0(JNIEnv* env, jclass this,
+@@ -923,15 +1022,26 @@ Java_sun_nio_fs_UnixNativeDispatcher_realpath0(JNIEnv* env, jclass this,
      jbyteArray result = NULL;
      char resolved[PATH_MAX+1];
      const char* path = (const char*)jlong_to_ptr(pathAddress);
@@ -540,7 +568,25 @@ index 6710e13..5844762 100644
  
      /* EINTR not listed as a possible error */
      if (realpath(path, resolved) == NULL) {
-@@ -943,6 +1046,10 @@ Java_sun_nio_fs_UnixNativeDispatcher_access0(JNIEnv* env, jclass this,
+         throwUnixException(env, errno);
+     } else {
+-        jsize len = (jsize)strlen(resolved);
++#if defined(__APPLE__)
++        char androidPath[PATH_MAX+1];
++        const char* answer = andropkg_android_path((const char*)jlong_to_ptr(pathAddress), resolved,
++                                                   androidPath, sizeof androidPath);  /* andropkg */
++#else
++        const char* answer = resolved;
++#endif
++        jsize len = (jsize)strlen(answer);
+         result = (*env)->NewByteArray(env, len);
+         if (result != NULL) {
+-            (*env)->SetByteArrayRegion(env, result, 0, len, (jbyte*)resolved);
++            (*env)->SetByteArrayRegion(env, result, 0, len, (const jbyte*)answer);
+         }
+     }
+     return result;
+@@ -943,6 +1053,10 @@ Java_sun_nio_fs_UnixNativeDispatcher_access0(JNIEnv* env, jclass this,
  {
      int err;
      const char* path = (const char*)jlong_to_ptr(pathAddress);
@@ -551,7 +597,7 @@ index 6710e13..5844762 100644
  
      RESTARTABLE(access(path, (int)amode), err);
      if (err == -1) {
-@@ -954,6 +1061,10 @@ JNIEXPORT jboolean JNICALL
+@@ -954,6 +1068,10 @@ JNIEXPORT jboolean JNICALL
  Java_sun_nio_fs_UnixNativeDispatcher_exists0(JNIEnv* env, jclass this, jlong pathAddress) {
      int err;
      const char* path = (const char*)jlong_to_ptr(pathAddress);
@@ -562,7 +608,7 @@ index 6710e13..5844762 100644
      RESTARTABLE(access(path, F_OK), err);
      return (err == 0) ? JNI_TRUE : JNI_FALSE;
  }
-@@ -965,6 +1076,10 @@ Java_sun_nio_fs_UnixNativeDispatcher_statvfs0(JNIEnv* env, jclass this,
+@@ -965,6 +1083,10 @@ Java_sun_nio_fs_UnixNativeDispatcher_statvfs0(JNIEnv* env, jclass this,
      int err;
      struct statvfs64 buf;
      const char* path = (const char*)jlong_to_ptr(pathAddress);
@@ -573,7 +619,7 @@ index 6710e13..5844762 100644
  
  
      RESTARTABLE(statvfs64(path, &buf), err);
-@@ -996,6 +1111,10 @@ Java_sun_nio_fs_UnixNativeDispatcher_pathconf0(JNIEnv* env, jclass this,
+@@ -996,6 +1118,10 @@ Java_sun_nio_fs_UnixNativeDispatcher_pathconf0(JNIEnv* env, jclass this,
  {
      long err;
      const char* path = (const char*)jlong_to_ptr(pathAddress);
@@ -584,7 +630,7 @@ index 6710e13..5844762 100644
  
      err = pathconf(path, (int)name);
      if (err == -1) {
-@@ -1023,6 +1142,10 @@ Java_sun_nio_fs_UnixNativeDispatcher_mknod0(JNIEnv* env, jclass this,
+@@ -1023,6 +1149,10 @@ Java_sun_nio_fs_UnixNativeDispatcher_mknod0(JNIEnv* env, jclass this,
  {
      int err;
      const char* path = (const char*)jlong_to_ptr(pathAddress);

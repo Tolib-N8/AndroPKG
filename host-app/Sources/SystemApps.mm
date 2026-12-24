@@ -10,7 +10,9 @@
 //   the Storage Access Framework        UIDocumentPickerViewController
 //   tel:, mailto:, maps, settings       openURL
 //   a contact, picked or a new one      CNContactPickerViewController, CNContactViewController
-//   the package installer               UIAlertController
+//   a document to print                 UIPrintInteractionController
+//   the package installer, changes to
+//   the media library                   UIAlertController
 //
 // Every request is answered exactly once: the Android activity that asked stays paused until then.
 #include <dlfcn.h>
@@ -33,11 +35,13 @@
                                        UINavigationControllerDelegate, SFSafariViewControllerDelegate,
                                        ASWebAuthenticationPresentationContextProviding, QLPreviewControllerDataSource,
                                        QLPreviewControllerDelegate, UIDocumentPickerDelegate,
-                                       CNContactPickerDelegate, CNContactViewControllerDelegate>
+                                       CNContactPickerDelegate, CNContactViewControllerDelegate,
+                                       UIPrintInteractionControllerDelegate>
 @property(nonatomic) int requestId;
 @property(nonatomic) BOOL answered;
 @property(nonatomic, strong) NSURL* file;                         // the one previewed
 @property(nonatomic, strong) ASWebAuthenticationSession* session;
+@property(nonatomic) CGSize page;                                 // the printed document's, in points
 @end
 
 static UIWindow* HostWindow() {
@@ -218,6 +222,41 @@ static void Present(AndropkgRequest* request, UIViewController* screen) {
   Present(self, nav);
 }
 
+// ---- printing ----
+
+// The PDF was laid out for the paper that the app knows: the printer's closest to it.
+- (UIPrintPaper*)printInteractionController:(UIPrintInteractionController*)controller choosePaper:(NSArray<UIPrintPaper*>*)papers {
+  return [UIPrintPaper bestPaperForPageSize:self.page withPapersFromArray:papers];
+}
+
+- (void)print:(NSURL*)file info:(UIPrintInfo*)info {
+  CGPDFDocumentRef pdf = CGPDFDocumentCreateWithURL((__bridge CFURLRef)file);
+  if (CGPDFPageRef first = pdf ? CGPDFDocumentGetPage(pdf, 1) : nullptr) self.page = CGPDFPageGetBoxRect(first, kCGPDFMediaBox).size;
+  CGPDFDocumentRelease(pdf);
+  if (!UIPrintInteractionController.isPrintingAvailable || ![UIPrintInteractionController canPrintURL:file]) {
+    NSLog(@"andropkg: iOS cannot print %@", file.lastPathComponent);
+    [self answer:@[ @"unavailable" ]];
+    return;
+  }
+  WhenIdle(^(UIViewController* top) {
+    UIPrintInteractionController* screen = UIPrintInteractionController.sharedPrintController;
+    screen.printInfo = info;
+    screen.printingItem = file;
+    screen.delegate = self;
+    UIPrintInteractionCompletionHandler done = ^(UIPrintInteractionController* c, BOOL completed, NSError* error) {
+      c.delegate = nil;
+      c.printingItem = nil;
+      [self answer:completed ? @[ @"printed" ] : error ? @[ error.localizedDescription ?: @"error" ] : nil];
+    };
+    BOOL shown = top.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad
+        ? [screen presentFromRect:CGRectMake(CGRectGetMidX(top.view.bounds), CGRectGetMidY(top.view.bounds), 1, 1)
+                           inView:top.view animated:YES completionHandler:done]
+        : [screen presentAnimated:YES completionHandler:done];
+    if (!shown) [self answer:@[ @"not shown" ]];
+    else TestDismiss(@"print", ^{ [screen dismissAnimated:YES]; });
+  });
+}
+
 // ---- web pages ----
 
 - (void)safariViewControllerDidFinish:(SFSafariViewController*)controller {
@@ -396,6 +435,35 @@ static void Ask(AndropkgRequest* r, NSString* title, NSString* text, NSString* y
   Present(r, a);
 }
 
+// MediaRequests' question: "Разрешить «X» удалить эти 3 фото?"
+static void AskAboutMedia(AndropkgRequest* r, NSDictionary<NSString*, NSArray<NSString*>*>* args) {
+  NSString* what = args[@"what"].firstObject ?: @"";
+  NSString* kind = args[@"kind"].firstObject;
+  NSInteger n = args[@"count"].firstObject.integerValue;
+  // "это фото", "3 файла", "5 файлов", "21 файл" (accusative)
+  NSArray<NSString*>* words = @{
+    @"image" : @[ @"это фото", @"фото", @"фото", @"фото" ],
+    @"video" : @[ @"это видео", @"видео", @"видео", @"видео" ],
+    @"audio" : @[ @"эту аудиозапись", @"аудиозапись", @"аудиозаписи", @"аудиозаписей" ],
+  }[kind ?: @""] ?: @[ @"этот файл", @"файл", @"файла", @"файлов" ];
+  BOOL teen = n % 100 / 10 == 1;
+  int form = !teen && n % 10 == 1 ? 1 : !teen && n % 10 >= 2 && n % 10 <= 4 ? 2 : 3;
+  NSString* items = n == 1 ? words[0] : [NSString stringWithFormat:@"%ld %@", (long)n, words[form]];
+  NSString* format = @{
+    @"write" : @"изменить %@",
+    @"trash" : @"переместить %@ в корзину",
+    @"restore" : @"восстановить %@ из корзины",
+    @"favorite" : @"добавить %@ в избранное",
+    @"not-favorite" : @"убрать %@ из избранного",
+    @"delete" : @"удалить %@",
+  }[what] ?: @"изменить %@";
+  NSString* act = [format stringByReplacingOccurrencesOfString:@"%@" withString:items];
+  BOOL removes = [what isEqualToString:@"delete"];
+  Ask(r, [NSString stringWithFormat:@"Разрешить «%@» %@?", args[@"app"].firstObject ?: @"приложению", act],
+      removes ? @"Это нельзя отменить." : nil, removes ? @"Удалить" : @"Разрешить",
+      removes ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault, @"Не разрешать");
+}
+
 static void ShowRequest(int requestId, NSString* kind, NSDictionary<NSString*, NSArray<NSString*>*>* args) {
   AndropkgRequest* r = Request(requestId);
   NSString* link = args[@"url"].firstObject;
@@ -440,6 +508,16 @@ static void ShowRequest(int requestId, NSString* kind, NSDictionary<NSString*, N
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     [NSFileManager.defaultManager createFileAtPath:file contents:NSData.data attributes:nil];
     [r pickDocuments:[[UIDocumentPickerViewController alloc] initForExportingURLs:@[ [NSURL fileURLWithPath:file] ] asCopy:NO]];
+  } else if ([kind isEqualToString:@"print"] && args[@"file"]) {
+    UIPrintInfo* info = [UIPrintInfo printInfo];
+    info.jobName = args[@"name"].firstObject ?: @"";
+    NSString *output = args[@"output"].firstObject, *duplex = args[@"duplex"].firstObject;
+    info.outputType = [output isEqualToString:@"gray"] ? UIPrintInfoOutputGrayscale
+        : [output isEqualToString:@"photo"] ? UIPrintInfoOutputPhoto : UIPrintInfoOutputGeneral;
+    info.duplex = [duplex isEqualToString:@"long"] ? UIPrintInfoDuplexLongEdge
+        : [duplex isEqualToString:@"short"] ? UIPrintInfoDuplexShortEdge : UIPrintInfoDuplexNone;
+    info.orientation = args[@"landscape"] ? UIPrintInfoOrientationLandscape : UIPrintInfoOrientationPortrait;
+    [r print:[NSURL fileURLWithPath:args[@"file"].firstObject] info:info];
   } else if ([kind isEqualToString:@"pick-contact"]) {
     CNContactPickerViewController* picker = [CNContactPickerViewController new];
     NSString* key = @{@"phones" : CNContactPhoneNumbersKey, @"emails" : CNContactEmailAddressesKey,
@@ -476,6 +554,8 @@ static void ShowRequest(int requestId, NSString* kind, NSDictionary<NSString*, N
       screen.allowsEditing = YES;
       [r showContact:screen closable:YES];
     }
+  } else if ([kind isEqualToString:@"media"]) {
+    AskAboutMedia(r, args);
   } else if ([kind isEqualToString:@"install"]) {
     BOOL update = args[@"update"] != nil;
     NSString* version = args[@"version"].firstObject;

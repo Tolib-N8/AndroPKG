@@ -1,5 +1,6 @@
 #include "andropkg/paths.h"
 
+#include <limits.h>
 #include <mach/mach.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,4 +165,43 @@ extern "C" const char* andropkg_translate_path(const char* path, char* buf, size
     }
   }
   return path;
+}
+
+// `path` below the directory `host` (or what that one resolves to): the rest of it, else null.
+static const char* Below(const char* path, const char* host) {
+  size_t n = strlen(host);
+  while (n > 1 && host[n - 1] == '/') n--;
+  if (n > 1 && Under(path, host, n)) return path + n;
+  char real[PATH_MAX];
+  if (realpath(host, real) == nullptr) return nullptr;
+  n = strlen(real);
+  return n > 1 && Under(path, real, n) ? path + n : nullptr;
+}
+
+extern "C" const char* andropkg_android_path(const char* asked, const char* host, char* buf, size_t len) {
+  const char* root = getenv("ANDROPKG_ANDROID_ROOT");
+  if (asked == nullptr || host == nullptr || root == nullptr || *root == '\0') return host;
+  char translated[PATH_MAX];
+  if (andropkg_translate_path(asked, translated, sizeof translated) == asked) return host;  // asked by its host path
+  int n = -1;
+  const char* pkg = getenv("ANDROPKG_APP_DATA_PKG");
+  const char* data = getenv("ANDROPKG_APP_DATA_HOST");
+  const char* storage = getenv("ANDROPKG_STORAGE_DIR");
+  if (pkg != nullptr && data != nullptr && *pkg != '\0') {
+    if (const char* rest = Below(host, data)) {
+      const char* user = strncmp(asked, "/data/data/", 11) == 0 ? "/data/data/" : "/data/user/0/";  // (as asked)
+      n = snprintf(buf, len, "%s%s%s", user, pkg, rest);
+    } else {
+      char protected_data[PATH_MAX];
+      snprintf(protected_data, sizeof protected_data, "%s_de", data);
+      if (const char* de = Below(host, protected_data)) n = snprintf(buf, len, "/data/user_de/0/%s%s", pkg, de);
+    }
+  }
+  if (n < 0 && storage != nullptr && *storage != '\0') {
+    if (const char* rest = Below(host, storage)) n = snprintf(buf, len, "/storage/emulated/0%s", rest);
+  }
+  if (n < 0) {
+    if (const char* rest = Below(host, root)) n = snprintf(buf, len, "%s", *rest ? rest : "/");
+  }
+  return n > 0 && static_cast<size_t>(n) < len ? buf : host;
 }

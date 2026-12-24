@@ -27,6 +27,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BooleanSupplier;
 
 /**
  * Intents for Android's system apps, none of which are here: iOS has its own, which the host
@@ -41,6 +42,8 @@ import java.util.concurrent.Executors;
  *   CREATE_DOCUMENT, ..._TREE
  *   tel:, mailto:, sms:, geo:     the iOS app for it
  *   a contact: PICK, INSERT, ...  iOS's contacts (ContactsProvider)
+ *   PrintManager's print dialog   iOS's print screen (PrintManagerImpl)
+ *   MediaStore.createDeleteRequest and the like  a question (MediaRequests)
  *   VIEW_DOWNLOADS                shared storage's Download folder, in Files
  *
  * Photos and the camera are PhotoPicker's, packages PackageInstallerScreen's. ActivityStack pauses the activity that asks and
@@ -55,6 +58,7 @@ final class SystemIntents {
         final List<String> args = new ArrayList<>();     // "key=value"
         final List<Uri> files = new ArrayList<>();       // copied out for the host first ("file=<path>")
         String fileType;                                 // their MIME type, if the intent tells
+        BooleanSupplier before;                          // runs first, on a thread of its own; false: nothing to show
         Answer answer = a -> null;
 
         Request(String kind) { this.kind = kind; }
@@ -83,10 +87,12 @@ final class SystemIntents {
             MAPS = {"com.android.maps", "com.android.maps.MapsActivity", "Maps"},
             LINKS = {"com.android.links", "com.android.links.LinkActivity", "iOS"},
             CONTACTS = {"com.android.contacts", "com.android.contacts.activities.PeopleActivity", "Contacts"},
+            PRINTER = {PrintManagerImpl.PACKAGE, PrintManagerImpl.PACKAGE + ".ui.PrintActivity", "iOS"},
+            MEDIA = {MediaRequests.PACKAGE, "com.android.providers.media.PermissionActivity", "Media"},
             SPEECH = {Speech.PACKAGE, Speech.PACKAGE + ".SpeechActivity", "iOS"},
             INSTALLER = {"com.android.packageinstaller", "com.android.packageinstaller.InstallStart", "Package installer"};
     private static final List<String[]> APPS =
-            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, SPEECH, INSTALLER);
+            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, PRINTER, MEDIA, SPEECH, INSTALLER);
 
     private static String[] appFor(Intent intent, String type) {
         String a = intent.getAction();
@@ -112,6 +118,9 @@ final class SystemIntents {
             case Intent.ACTION_WEB_SEARCH:
                 app = BROWSER;
                 break;
+            case PrintManagerImpl.ACTION:
+                app = PRINTER;
+                break;
             case Intent.ACTION_DIAL:
             case Intent.ACTION_CALL:
                 app = scheme.equals("tel") || scheme.isEmpty() ? DIALER : null;
@@ -125,6 +134,7 @@ final class SystemIntents {
         }
         if (PackageInstallerScreen.takes(intent, type)) app = INSTALLER;
         if (Speech.takes(intent)) app = SPEECH;
+        if (MediaRequests.takes(a)) app = MEDIA;
         if (ContactsProvider.takes(intent, type)) app = CONTACTS;
         // An app may name the activity it found before (queryIntentActivities); another package
         // is an app that is not installed.
@@ -251,6 +261,8 @@ final class SystemIntents {
         if (app == SHARE) return share(intent);
         if (app == FILES) return files(intent);
         if (app == CONTACTS) return ContactsProvider.request(intent, type);
+        if (app == MEDIA) return MediaRequests.request(intent);
+        if (app == PRINTER) return PrintManagerImpl.INSTANCE.request(intent);
         if (app == VIEWER) {
             Request r = new Request("preview");
             r.files.add(intent.getData());
@@ -635,13 +647,28 @@ final class SystemIntents {
                     result -> PhotoPicker.deliver(id, result == Device.AUTH_OK ? new String[] {"ok"} : null));
             return;
         }
+        if (r.before != null) {
+            Thread t = new Thread(() -> {
+                boolean go = false;
+                try {
+                    go = r.before.getAsBoolean();
+                } catch (RuntimeException e) {
+                    Log.e(TAG, r.kind, e);
+                }
+                if (go) send(id, r);
+                else HostBridge.onMediaPicked(id, null);
+            }, r.kind);
+            t.setDaemon(true);
+            t.start();
+            return;
+        }
         if (r.files.isEmpty()) {
             send(id, r);
             return;
         }
         // Read off the main thread, as another process would (the app's provider may need it).
         worker.execute(() -> {
-            File dir = new File(System.getenv("TMPDIR") != null ? System.getenv("TMPDIR") : "/tmp", "andropkg-shared");
+            File dir = hostDir("andropkg-shared");
             delete(dir);  // the last ones: whoever got them has read them by now
             int copied = 0;
             for (Uri u : r.files) {
@@ -660,6 +687,11 @@ final class SystemIntents {
             Log.w(TAG, r.kind + ": not supported by this host");
             HostBridge.onMediaPicked(id, null);  // as if closed
         }
+    }
+
+    /** For files that iOS reads: a path of its own. */
+    static File hostDir(String name) {
+        return new File(System.getenv("TMPDIR") != null ? System.getenv("TMPDIR") : "/tmp", name);
     }
 
     static Application app() {

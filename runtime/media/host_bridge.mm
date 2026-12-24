@@ -10,6 +10,7 @@
 //                                            logged with its arguments; documents get their bookmarks;
 //                                            for "signin", the pages that the browser would go to.
 //                                            "<kind>@<ms>=..." answers after a while;
+//                                            "<kind>=<first>|<second>|...": one after another;
 //                                            "can-open=<scheme>,...": the schemes iOS has apps for
 #include <dlfcn.h>
 #import <Foundation/Foundation.h>
@@ -98,7 +99,16 @@ NSArray<NSString*>* TestAnswer(NSString* kind, int* delay_ms = nullptr) {
     NSArray<NSString*>* key = [[entry substringToIndex:eq.location] componentsSeparatedByString:@"@"];
     if (![key[0] isEqualToString:kind]) continue;
     if (delay_ms && key.count > 1) *delay_ms = key[1].intValue;
-    return [[entry substringFromIndex:eq.location + 1] componentsSeparatedByString:@","];
+    NSArray<NSString*>* turns = [[entry substringFromIndex:eq.location + 1] componentsSeparatedByString:@"|"];
+    static NSMutableDictionary<NSString*, NSNumber*>* asked = [NSMutableDictionary dictionary];
+    NSUInteger turn = 0;
+    if (turns.count > 1) {
+      @synchronized(asked) {
+        turn = MIN(asked[kind].unsignedIntegerValue, turns.count - 1);
+        asked[kind] = @(turn + 1);
+      }
+    }
+    return turns[turn].length || turns.count == 1 ? [turns[turn] componentsSeparatedByString:@","] : @[];
   }
   return @[];
 }
