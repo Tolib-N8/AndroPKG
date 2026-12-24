@@ -223,7 +223,10 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and
   animated vectors, hardware layers, animated images, frame callbacks and metrics. Drawing a
   scrolled list costs the main thread less than half of what it did.
-- ⏳ **A render thread.** Frames are still played on the UI thread; Android does it on another one.
+- ✅ **A render thread.** The UI thread only brings the lists up to date; a frame is drawn, composed
+  and shown on another one, as on Android, while the views go on with the next. (On the Mac, where
+  each frame is also copied back for the tests: 1.5 ms of the UI thread instead of 6.) Ripples,
+  spinners, animated vectors and images go on by themselves while the app's thread is busy.
 - ✅ **An encoder side.** `MediaCodec` encoders: H.264 and HEVC (VideoToolbox) from buffers,
   images or a Surface, AAC and Opus. Frames drawn with OpenGL get there without a copy in memory.
 

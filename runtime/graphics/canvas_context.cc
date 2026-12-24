@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <utility>
 
 #include "FrameInfo.h"
 #include "LightingInfo.h"
@@ -20,6 +21,7 @@
 #include "pipeline/skia/RenderNodeDrawable.h"
 #include "pipeline/skia/SkiaDisplayList.h"
 #include "pipeline/skia/SkiaLayer.h"
+#include "src/core/SkImagePriv.h"
 
 namespace android::uirenderer::renderthread {
 
@@ -57,8 +59,23 @@ void CanvasContext::removeRenderNode(RenderNode* node) {
 
 void CanvasContext::stopDrawing() { mAnimations->pauseAnimators(); }
 
+bool CanvasContext::pinImages(std::vector<SkImage*>& images) {
+    if (!mTarget.gpu) return true;  // (they are drawn at once)
+    for (SkImage* image : images) {
+        if (!SkImage_pinAsTexture(image, mTarget.gpu)) return mPinned = false;
+        mPinnedImages.push_back(sk_ref_sp(image));
+        mPinnedOn = mTarget.gpu;
+    }
+    return true;
+}
+
+void CanvasContext::unpinImages() {
+    for (auto& image : std::exchange(mPinnedImages, {})) SkImage_unpinAsTexture(image.get(), mPinnedOn);
+}
+
 void CanvasContext::destroyHardwareResources() {
     stopDrawing();
+    unpinImages();
     mLayers.clear();
     for (auto& node : mNodes) node->destroyHardwareResources();
 }
@@ -84,6 +101,10 @@ int CanvasContext::sync(TreeInfo::TraversalMode mode, const int64_t* frameInfo, 
                                                RenderThread::timeLord().frameIntervalNanos());
     }
     mTarget = target;
+    if (mode == TreeInfo::MODE_FULL) {
+        unpinImages();
+        mPinned = true;
+    }
     TreeInfo tree(mode, *this);
     tree.damageAccumulator = &mDamage;
     tree.layerUpdateQueue = &mLayers;
@@ -101,15 +122,12 @@ int CanvasContext::sync(TreeInfo::TraversalMode mode, const int64_t* frameInfo, 
     } else if (mStopped) {
         result |= kStopped | kDropped;
     }
-    // Animations that run without the app's views (ripples, vector drawables) have their next
-    // step in the next frame of the window.
     // (A picture whose time has passed has a delay below zero, which isn't "none".)
     const nsecs_t delay = tree.out.animatedImageDelay;
     mNextFrameDelay = delay == TreeInfo::Out::kNoAnimatedImageDelay ? -1 : std::max<nsecs_t>(delay, 0);
-    if (tree.out.hasAnimations) {
-        result |= kUiRedraw;
-        mNextFrameDelay = -1;
-    }
+    mAnimates = tree.out.hasAnimations;
+    if (mAnimates) mNextFrameDelay = -1;
+    if (tree.out.requiresUiRedraw) result |= kUiRedraw;  // (it has a listener in Java)
     return result;
 }
 

@@ -188,6 +188,7 @@ scripts/package-ipa.sh --version 1.0
 |---|---|
 | `ANDROPKG_NO_NTERP=1` | Use ART's C++ switch interpreter instead of nterp. |
 | `ANDROPKG_NO_GPU=1` | Rasterize on the CPU instead of Metal. |
+| `ANDROPKG_NO_RENDER_THREAD=1` | Draw and show frames on the UI thread. |
 | `ANDROPKG_SOFTWARE_VIEWS=1` | Let views draw every frame anew instead of recording display lists. |
 | `ANDROPKG_REDRAW_ALL=1` | Draw whole windows, not only what changed. |
 | `ANDROPKG_RENDER_SCALE=3` | Render at native resolution. |

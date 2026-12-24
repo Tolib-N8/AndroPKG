@@ -52,6 +52,8 @@ import android.widget.TextView;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -414,6 +416,70 @@ public class MainActivity extends Activity {
                 Thread.sleep(20);
             }
             return d.getIntrinsicWidth() > 0 ? seen + " ends=" + ends + " running=" + d.isRunning() : "no size";
+        });
+        step("busy", () -> {  // what goes on by itself does so while the app's thread has no time for it
+            View turning = new View(this), playing = new View(this);
+            AnimatedImageDrawable gif = (AnimatedImageDrawable) ImageDecoder.decodeDrawable(
+                    ImageDecoder.createSource(ByteBuffer.wrap(Base64.decode(GIF, 0))));
+            CountDownLatch end = new CountDownLatch(1);
+            ui(() -> {
+                turning.setBackgroundResource(R.drawable.sliding);
+                playing.setBackground(gif);
+                add(turning, 0, 0, 400, 400);
+                add(playing, 400, 0, 200, 200);
+            });
+            frames(2);
+            String before = hex(100, 200) + "," + hex(500, 100);
+            ui(() -> {
+                AnimatedVectorDrawable d = (AnimatedVectorDrawable) turning.getBackground();
+                d.registerAnimationCallback(new Animatable2.AnimationCallback() {
+                    @Override public void onAnimationEnd(Drawable x) { end.countDown(); }
+                });
+                d.start();
+                gif.start();
+            });
+            frames(2);
+            ui.post(() -> SystemClock.sleep(900));
+            Thread.sleep(600);
+            android.os.HandlerThread other = new android.os.HandlerThread("copies");
+            other.start();
+            Bitmap b = Bitmap.createBitmap(600, 400, Bitmap.Config.ARGB_8888);
+            CountDownLatch copied = new CountDownLatch(1);
+            PixelCopy.request(getWindow(), new Rect(0, 0, 600, 400), b, r -> copied.countDown(), new Handler(other.getLooper()));
+            copied.await(3, TimeUnit.SECONDS);
+            boolean busy = end.getCount() == 1;
+            boolean ended = end.await(3, TimeUnit.SECONDS);
+            ui(gif::stop);
+            return before + " meanwhile " + Integer.toHexString(b.getPixel(100, 200)) + ","
+                    + Integer.toHexString(b.getPixel(500, 100)) + " busy=" + busy + " ended=" + ended;
+        });
+        step("storm", () -> {  // windows, layers and spinners that come and go while frames are being drawn
+            java.util.Random random = new java.util.Random(7);
+            List<android.app.Dialog> open = new ArrayList<>();
+            int rounds = 0;
+            for (long end = SystemClock.uptimeMillis() + 4000; SystemClock.uptimeMillis() < end; rounds++) {
+                ui(() -> {
+                    if (root.getChildCount() > 6) root.removeViewAt(random.nextInt(root.getChildCount()));
+                    android.widget.ProgressBar p = new android.widget.ProgressBar(this);
+                    p.setLayerType(random.nextInt(3), null);
+                    add(p, random.nextInt(500), random.nextInt(900), 100 + random.nextInt(200), 100 + random.nextInt(200));
+                    View any = root.getChildAt(random.nextInt(root.getChildCount()));
+                    any.setLayerType(random.nextInt(3), null);
+                    any.animate().alpha(random.nextFloat()).rotationBy(90).setDuration(100).withLayer();
+                    if (open.size() > 2 || (!open.isEmpty() && random.nextBoolean())) {
+                        open.remove(random.nextInt(open.size())).dismiss();
+                    } else {
+                        android.app.Dialog d = new android.app.Dialog(this);
+                        d.setContentView(new android.widget.ProgressBar(this), new android.view.ViewGroup.LayoutParams(300, 300));
+                        d.show();
+                        open.add(d);
+                    }
+                });
+                Thread.sleep(random.nextInt(25));
+            }
+            ui(() -> { for (android.app.Dialog d : open) d.dismiss(); root.removeAllViews(); });
+            frames(5);
+            return "rounds>50=" + (rounds > 50) + " then " + hex(200, 200);
         });
         step("movie", () -> {
             byte[] gif = Base64.decode(GIF, 0);

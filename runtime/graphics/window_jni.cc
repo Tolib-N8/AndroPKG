@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <set>
 #include <thread>
@@ -416,6 +418,118 @@ void Drew() {
   tDrawing = false;
   for (auto& t : std::exchange(tDeferred, {})) andropkg_graphics::Apply(t.get(), /*compose=*/false);
 }
+
+// The render thread. The thread that has the views brings the tree up to date (CanvasContext::sync);
+// a window's frame is then drawn, composed and shown here, while the views go on with the next.
+std::atomic<bool> gHostVisible{true};
+
+class RenderThread {
+ public:
+  static RenderThread& Get() {
+    static auto* t = new RenderThread;
+    return *t;
+  }
+  static bool Here() { return tHere; }
+  void Post(std::function<void(JNIEnv*)> job) {
+    std::lock_guard<std::mutex> g(lock_);
+    if (!started_) Start();
+    jobs_.push_back(std::move(job));
+    posted_++;
+    changed_.notify_all();
+  }
+  // At a time of the monotonic clock's (ns). What is posted goes first; Finish() does not wait for it.
+  void PostAt(int64_t when, std::function<void(JNIEnv*)> job) {
+    std::lock_guard<std::mutex> g(lock_);
+    if (!started_) Start();
+    timed_.emplace(when, std::move(job));
+    changed_.notify_all();
+  }
+  // A frame that is posted has transactions to be shown with it; and then they were applied. Others
+  // (of the same layers, maybe) are to come after them, but not to wait for good.
+  void HasTransactions(int more) {
+    std::lock_guard<std::mutex> g(lock_);
+    withTransactions_ += more;
+    changed_.notify_all();
+  }
+  void AfterTransactions() {
+    if (Here() || !started_) return;
+    std::unique_lock<std::mutex> g(lock_);
+    changed_.wait_for(g, std::chrono::milliseconds(200), [this] { return withTransactions_ == 0; });
+  }
+  // Until all that has been posted so far is done, callbacks too.
+  void Finish() {
+    if (Here()) return;
+    std::unique_lock<std::mutex> g(lock_);
+    changed_.wait(g, [this, all = posted_] { return done_ >= all; });
+  }
+
+ private:
+  void Start() {
+    started_ = true;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 << 20);  // (as deep as the tree of views is)
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    pthread_t thread;
+    auto run = [](void* t) -> void* {
+      static_cast<RenderThread*>(t)->Run();
+      return nullptr;
+    };
+    int error = pthread_create(&thread, &attr, run, this);
+    LOG_ALWAYS_FATAL_IF(error != 0, "no render thread (%d)", error);
+    pthread_detach(thread);
+    pthread_attr_destroy(&attr);
+  }
+  void Run() {
+    pthread_setname_np("RenderThread");
+    tHere = true;
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs args = {JNI_VERSION_1_6, "RenderThread", nullptr};
+    android::AndroidRuntime::getJavaVM()->AttachCurrentThreadAsDaemon(&env, &args);
+    for (;;) {
+      std::function<void(JNIEnv*)> job;
+      bool posted = true;
+      for (std::unique_lock<std::mutex> g(lock_); !job;) {
+        int64_t left = timed_.empty() ? 0 : timed_.begin()->first - systemTime(SYSTEM_TIME_MONOTONIC);
+        if (!jobs_.empty()) {
+          job = std::move(jobs_.front());
+          jobs_.pop_front();
+        } else if (timed_.empty()) {
+          changed_.wait(g);
+        } else if (left > 0) {
+          changed_.wait_for(g, std::chrono::nanoseconds(left));
+        } else {
+          job = std::move(timed_.begin()->second);
+          timed_.erase(timed_.begin());
+          posted = false;
+        }
+      }
+      env->PushLocalFrame(16);
+      job(env);
+      if (env->ExceptionCheck()) {  // of a callback: there is nobody to catch it
+        ALOGE("andropkg: a frame's callback threw");
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+      }
+      env->PopLocalFrame(nullptr);
+      job = nullptr;
+      if (!posted) continue;
+      std::lock_guard<std::mutex> g(lock_);
+      done_++;
+      changed_.notify_all();
+    }
+  }
+
+  static thread_local bool tHere;
+  std::mutex lock_;
+  std::condition_variable changed_;
+  std::deque<std::function<void(JNIEnv*)>> jobs_;
+  std::multimap<int64_t, std::function<void(JNIEnv*)>> timed_;
+  uint64_t posted_ = 0, done_ = 0;
+  int withTransactions_ = 0;
+  std::atomic<bool> started_{false};
+};
+thread_local bool RenderThread::tHere = false;
 
 // BLASTBufferQueue
 jlong bbq_create(JNIEnv* env, jclass, jstring name, jboolean) {
@@ -1973,6 +2087,7 @@ void Apply(Transaction* t, bool compose) {
     tDeferred.back()->Merge(now.get());
     return;
   }
+  RenderThread::Get().AfterTransactions();
   for (int fd : now->fences) {
     pollfd p = {fd, POLLIN, 0};
     if (poll(&p, 1, 3000) == 0) ALOGW("a surface transaction's fence did not signal");
@@ -2470,6 +2585,7 @@ void PostHostEvent(const TouchEvent& e) {
 }
 
 void SetHostVisible(bool visible) {
+  gHostVisible = visible;
   TouchEvent e;
   e.kind = TouchEvent::kVisibility;
   e.action = visible ? 1 : 0;
@@ -2890,8 +3006,8 @@ extern "C" void objc_autoreleasePoolPop(void* pool);
 namespace {
 // HardwareRenderer: windows, whose views record what they draw into RenderNodes (ThreadedRenderer),
 // and those who have a renderer of their own: Surface.lockHardwareCanvas (games, video overlays,
-// screen recorders), blurs rendered into an ImageReader, the text Magnifier. A frame is drawn on
-// the calling thread, with the GPU where there is one (canvas_context.cc).
+// screen recorders), blurs rendered into an ImageReader, the text Magnifier. A window's frames are
+// drawn by the render thread; others, and those without a GPU, on the calling one (canvas_context.cc).
 using android::uirenderer::FrameInfoIndex;
 using android::uirenderer::RenderNode;
 using android::uirenderer::RootRenderNode;
@@ -2909,6 +3025,8 @@ jlong hr_createRootRenderNode(JNIEnv*, jclass) {
   return reinterpret_cast<jlong>(node);
 }
 
+struct Frame;
+
 struct RendererProxy {
   explicit RendererProxy(RootRenderNode* root) : context(root) {}
   CanvasContext context;
@@ -2916,7 +3034,9 @@ struct RendererProxy {
   bool weak = false;
   jobject frame = nullptr, committed = nullptr, completed = nullptr;  // (global) the next frame's callbacks
   bool force = false;  // the next frame is drawn even if nothing changed
-  uint32_t generation = 0;  // of frames: an animated image's next one is off when another came first
+  // Of the frames that the views ask for: one of the render thread's own is off when such a one comes.
+  std::atomic<uint32_t> generation{0};
+  void Off() { generation++; }      // (with the GPU: such a frame may be being drawn)
   // The surface as the last frame left it: what others drew since is drawn over.
   WindowSurface* last = nullptr;
   uint64_t lastFrames = 0;
@@ -2924,9 +3044,17 @@ struct RendererProxy {
   bool onGpu = false;
   // What changed with each of the last frames (Buffers::Last): the back buffer lacks some of it.
   std::deque<std::pair<uint64_t, SkIRect>> damage;
+  std::shared_ptr<Frame> drawing;  // the last one, which may be the render thread's still
+  void Drawn();                    // until it isn't: what a frame reads is free to be changed
 };
 using RendererRef = std::shared_ptr<RendererProxy>;  // (what Java holds is a pointer to one)
 RendererProxy* Renderer(jlong proxy) { return Ptr<RendererRef>(proxy)->get(); }
+// For what a frame being drawn has in use.
+RendererProxy* Resting(jlong proxy) {
+  RendererProxy* p = Renderer(proxy);
+  p->Drawn();
+  return p;
+}
 struct {
   jfieldID surfaceNative;  // Surface.mNativeObject
   jmethodID onFrame, onCommit, onComplete, accept;
@@ -2997,24 +3125,29 @@ jlong hr_createProxy(JNIEnv*, jclass, jboolean, jlong root) {
   return reinterpret_cast<jlong>(new RendererRef(std::make_shared<RendererProxy>(Ptr<RootRenderNode>(root))));
 }
 void hr_setSurface(JNIEnv* env, jclass, jlong proxy, jobject surface, jboolean discard) {
-  auto* p = Renderer(proxy);
+  auto* p = Resting(proxy);
+  Drawing d;
+  p->Off();
   DropSurface(env, p);
   if (!surface) return;
   p->weak = discard;  // (a Surface's own renderer, of lockHardwareCanvas: it would keep itself alive)
   p->surface = p->weak ? env->NewWeakGlobalRef(surface) : env->NewGlobalRef(surface);
 }
 void hr_destroy(JNIEnv* env, jclass, jlong proxy, jlong root) {
-  DropSurface(env, Renderer(proxy));
+  RendererProxy* p = Resting(proxy);
   Drawing d;
-  Renderer(proxy)->context.destroy();
+  p->Off();
+  DropSurface(env, p);
+  p->context.destroy();
   if (root) Ptr<RootRenderNode>(root)->destroy();
 }
 void hr_deleteProxy(JNIEnv* env, jclass, jlong proxy) {
   auto* ref = Ptr<RendererRef>(proxy);
-  RendererProxy* p = ref->get();
+  RendererProxy* p = Resting(proxy);
+  Drawing d;
+  p->Off();
   DropSurface(env, p);
   for (jobject* r : {&p->frame, &p->committed, &p->completed}) SetRef(env, r, nullptr);
-  Drawing d;
   delete ref;
 }
 void hr_setFrameCallback(JNIEnv* env, jclass, jlong proxy, jobject callback) { SetRef(env, &Renderer(proxy)->frame, callback); }
@@ -3115,20 +3248,129 @@ class NextFrame : public android::MessageHandler {
   const uint32_t generation_;
 };
 
+// A frame that is synced: drawn, shown and told of, by the render thread or by who asked for it.
+struct Frame {
+  RendererRef renderer;  // (until it is drawn)
+  WindowSurface* surface = nullptr;
+  bool onGpu = false, dropped = false, later = false, drawn = false;
+  int64_t times[static_cast<int>(FrameInfoIndex::NumIndexes)] = {};
+  std::vector<std::unique_ptr<Transaction>> transactions;  // made meanwhile: they show with it
+  jobject consumer = nullptr, committed = nullptr, completed = nullptr;  // who hears of it (global references)
+  std::vector<android::sp<android::uirenderer::FrameMetricsObserver>> observers;
+
+  void Stamp(FrameInfoIndex i) { times[static_cast<int>(i)] = systemTime(SYSTEM_TIME_MONOTONIC); }
+
+  // Whoever comes first, with the GPU: one who has it and waits for a frame draws that itself.
+  void Draw() {
+    Drawing d;
+    {
+      std::lock_guard<std::mutex> g(lock_);
+      if (begun_) return;
+      begun_ = true;
+    }
+    Stamp(FrameInfoIndex::IssueDrawCommandsStart);
+    if (surface && !dropped) drawn = DrawInto(renderer.get(), surface, onGpu);
+    Stamp(FrameInfoIndex::SwapBuffers);
+    renderer.reset();
+    std::lock_guard<std::mutex> g(lock_);
+    done_ = true;
+    changed_.notify_all();
+  }
+  void Wait() {
+    if (tDrawing || RenderThread::Here()) return Draw();
+    std::unique_lock<std::mutex> g(lock_);
+    changed_.wait(g, [this] { return done_; });
+  }
+  void Show(JNIEnv* env) {
+    if (!transactions.empty()) {
+      for (auto& t : std::exchange(transactions, {})) andropkg_graphics::Apply(t.get(), /*compose=*/false);
+      if (later) RenderThread::Get().HasTransactions(-1);
+    }
+    if (drawn) PostFrame(surface);
+    for (auto i : {FrameInfoIndex::SwapBuffersCompleted, FrameInfoIndex::FrameCompleted, FrameInfoIndex::GpuCompleted,
+                   FrameInfoIndex::CommandSubmissionCompleted, FrameInfoIndex::DisplayPresentTime}) {
+      Stamp(i);
+    }
+    if (consumer) {
+      jobject transaction = NewTransaction(env);
+      CallBack(env, &consumer, gRenderer.accept, transaction);
+      env->DeleteLocalRef(transaction);
+    }
+    CallBack(env, &committed, gRenderer.onCommit, jboolean(drawn));
+    CallBack(env, &completed, gRenderer.onComplete);
+    if (drawn) {
+      for (auto& o : observers) o->notify(times);
+    }
+  }
+
+ private:
+  std::mutex lock_;
+  std::condition_variable changed_;
+  bool begun_ = false, done_ = false;
+};
+void RendererProxy::Drawn() {
+  if (auto frame = std::exchange(drawing, nullptr)) frame->Wait();
+}
+
+// The render thread's own next frame: what moves without the views (ripples, spinners) is a step
+// further, at the next vsync but after the views', if they draw then; or an animated image has its
+// next picture, `delay` ns from now. It is off when the views have asked for one meanwhile.
+void DrawOwnFrame(JNIEnv* env, const std::weak_ptr<RendererProxy>& renderer, WindowSurface* s, uint32_t generation);
+void PostOwnFrame(const RendererRef& p, WindowSurface* s, uint32_t generation, nsecs_t delay) {
+  const nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
+  const nsecs_t vsync = ((now - kVsyncPeriod / 4) / kVsyncPeriod + 1) * kVsyncPeriod + kVsyncPeriod / 4;
+  auto draw = [p = std::weak_ptr(p), s, generation](JNIEnv* env) { DrawOwnFrame(env, p, s, generation); };
+  RenderThread::Get().PostAt(std::max(vsync, now + delay), draw);
+}
+void DrawOwnFrame(JNIEnv* env, const std::weak_ptr<RendererProxy>& renderer, WindowSurface* s, uint32_t generation) {
+  Frame frame;
+  {
+    Drawing d;
+    RendererRef p = renderer.lock();  // (its last reference may be this one: let go of with the GPU)
+    if (!p || p->generation != generation) return;
+    // In the background there is no GPU to draw with, and nobody who looks.
+    if (!gHostVisible) return PostOwnFrame(p, s, generation, 250 * 1000000LL);
+    CanvasContext::Target target;
+    target.gpu = andropkg_gpu::Context();
+    {
+      std::lock_guard<std::mutex> g(s->lock);
+      target.width = s->width;
+      target.height = s->height;
+      target.frameNumber = static_cast<int64_t>(s->frames) + 1;
+    }
+    if (target.width != p->width || target.height != p->height) return;  // the views draw for its new size
+    frame.renderer = p;
+    frame.surface = s;
+    frame.onGpu = true;
+    if (p->context.sync(TreeInfo::MODE_RT_ONLY, nullptr, target) & CanvasContext::kDropped) return;  // (stopped)
+    frame.Draw();
+    const nsecs_t delay = p->context.nextFrameDelay();
+    if (p->context.animates() || delay >= 0) PostOwnFrame(p, s, generation, std::max<nsecs_t>(delay, 0));
+    frame.transactions = std::exchange(tDeferred, {});
+  }
+  frame.Show(env);
+}
+
 // `info`: the frame's times (FrameInfo.java); null: nothing was recorded, only animations go on.
 jint DrawFrame(JNIEnv* env, const RendererRef& ref, const int64_t* info) {
   RendererProxy* p = ref.get();
-  p->generation++;
-  int64_t times[static_cast<int>(FrameInfoIndex::NumIndexes)] = {};
-  auto stamp = [&times](FrameInfoIndex i) { times[static_cast<int>(i)] = systemTime(SYSTEM_TIME_MONOTONIC); };
-  if (info) std::copy_n(info, android::uirenderer::UI_THREAD_FRAME_INFO_SIZE, times);
-  stamp(FrameInfoIndex::SyncQueued);
+  const uint32_t generation = ++p->generation;
+  auto frame = std::make_shared<Frame>();
+  if (info) std::copy_n(info, android::uirenderer::UI_THREAD_FRAME_INFO_SIZE, frame->times);
+  frame->Stamp(FrameInfoIndex::SyncQueued);
+  p->Drawn();
+  frame->renderer = ref;
   jobject surface = p->surface ? env->NewLocalRef(p->surface) : nullptr;
   WindowSurface* s = surface ? Ptr<WindowSurface>(env->GetLongField(surface, gRenderer.surfaceNative)) : nullptr;
+  env->DeleteLocalRef(surface);
+  frame->surface = s;
   // (An ImageReader and OpenGL want the pixels in memory.)
-  bool onGpu = andropkg_gpu::Enabled() && (!s || (!s->isConsumer && !s->toGl));
+  frame->onGpu = andropkg_gpu::Enabled() && (!s || (!s->isConsumer && !s->toGl));
+  // Not for those who draw on a thread of their own, or look at the picture next.
+  static const bool threaded = getenv("ANDROPKG_NO_RENDER_THREAD") == nullptr;
+  bool later = threaded && s && frame->onGpu && !p->weak && !tDrawing && !RenderThread::Here();
   CanvasContext::Target target;
-  target.gpu = onGpu ? andropkg_gpu::Context() : nullptr;
+  target.gpu = frame->onGpu ? andropkg_gpu::Context() : nullptr;
   if (s) {
     std::lock_guard<std::mutex> g(s->lock);
     target.width = s->width;
@@ -3136,10 +3378,10 @@ jint DrawFrame(JNIEnv* env, const RendererRef& ref, const int64_t* info) {
     target.frameNumber = static_cast<int64_t>(s->frames) + 1;
   }
   jint result;
-  bool drawn = false;
+  nsecs_t ownFrame = -1;
   {
     Drawing d;
-    stamp(FrameInfoIndex::SyncStart);
+    frame->Stamp(FrameInfoIndex::SyncStart);
     result = p->context.sync(info ? TreeInfo::MODE_FULL : TreeInfo::MODE_RT_ONLY, info, target);
     if (p->frame && info) {
       d.Unlock();
@@ -3152,33 +3394,42 @@ jint DrawFrame(JNIEnv* env, const RendererRef& ref, const int64_t* info) {
       env->DeleteGlobalRef(callback);
       d.Lock();
     }
-    stamp(FrameInfoIndex::IssueDrawCommandsStart);
-    if (s && !(result & CanvasContext::kDropped)) drawn = DrawInto(p, s, onGpu);
-  }
-  stamp(FrameInfoIndex::SwapBuffers);
-  if (drawn) PostFrame(s);
-  for (auto i : {FrameInfoIndex::SwapBuffersCompleted, FrameInfoIndex::FrameCompleted, FrameInfoIndex::GpuCompleted,
-                 FrameInfoIndex::CommandSubmissionCompleted, FrameInfoIndex::DisplayPresentTime}) {
-    stamp(i);
-  }
-  if (nsecs_t delay = p->context.nextFrameDelay(); delay >= 0 && !(result & CanvasContext::kDropped)) {
-    if (auto looper = android::Looper::getForThread()) {
-      constexpr nsecs_t kSoonest = 8 * 1000000LL;  // (one that is still being decoded is asked for again)
-      looper->sendMessageDelayed(std::max(delay, kSoonest), android::sp<NextFrame>::make(ref), android::Message(0));
+    frame->dropped = result & CanvasContext::kDropped;
+    if (!p->context.pinned()) later = false;  // (a bitmap that may be changed next)
+    // Who draws the next one, if the views don't: the render thread, or this one.
+    const nsecs_t delay = p->context.nextFrameDelay();
+    if (later && !(result & (CanvasContext::kUiRedraw | CanvasContext::kDropped))) {
+      ownFrame = p->context.animates() ? 0 : delay;
+    } else if (p->context.animates()) {
+      result |= CanvasContext::kUiRedraw;
+    } else if (delay >= 0 && !frame->dropped) {
+      if (auto looper = android::Looper::getForThread()) {
+        constexpr nsecs_t kSoonest = 8 * 1000000LL;  // (one that is still being decoded is asked for again)
+        looper->sendMessageDelayed(std::max(delay, kSoonest), android::sp<NextFrame>::make(ref), android::Message(0));
+      }
     }
+    if (frame->dropped) later = false;
+    frame->transactions = std::exchange(tDeferred, {});
   }
-  if (!info) return result;
-
-  if (jobject consumer = drawn ? TakeSyncNext(s) : nullptr) {
-    jobject transaction = NewTransaction(env);
-    CallBack(env, &consumer, gRenderer.accept, transaction);
-    env->DeleteLocalRef(transaction);
+  if (info) {
+    if (s && !frame->dropped) frame->consumer = TakeSyncNext(s);
+    frame->committed = std::exchange(p->committed, nullptr);
+    frame->completed = std::exchange(p->completed, nullptr);
+    frame->observers = p->context.observers;
   }
-  CallBack(env, &p->committed, gRenderer.onCommit, jboolean(drawn));
-  CallBack(env, &p->completed, gRenderer.onComplete);
-  if (drawn) {
-    for (auto& o : p->context.observers) o->notify(times);
+  if (later) {
+    p->drawing = frame;
+    frame->later = true;
+    if (!frame->transactions.empty()) RenderThread::Get().HasTransactions(1);
+    RenderThread::Get().Post([frame](JNIEnv* env) {
+      frame->Draw();
+      frame->Show(env);
+    });
+  } else {
+    frame->Draw();
+    frame->Show(env);
   }
+  if (ownFrame >= 0) PostOwnFrame(ref, s, generation, ownFrame);
   return result;
 }
 
@@ -3190,20 +3441,36 @@ jint hr_syncAndDraw(JNIEnv* env, jclass, jlong proxy, jlongArray jinfo, jint siz
   return DrawFrame(env, ref, info);
 }
 
+// What a frame reads, changed: with the GPU, since the render thread may be drawing one of its own.
+template <typename Change>
+void Set(jlong proxy, Change change) {
+  RendererProxy* p = Resting(proxy);
+  Drawing d;
+  change(*p);
+}
 void hr_setLightGeometry(JNIEnv*, jclass, jlong proxy, jfloat x, jfloat y, jfloat z, jfloat radius) {
-  Renderer(proxy)->context.setLightGeometry({x, y, z}, radius);
+  Set(proxy, [&](RendererProxy& p) { p.context.setLightGeometry({x, y, z}, radius); });
 }
 void hr_setLightAlpha(JNIEnv*, jclass, jlong proxy, jfloat ambient, jfloat spot) {
-  Renderer(proxy)->context.setLightAlpha(static_cast<uint8_t>(255 * ambient), static_cast<uint8_t>(255 * spot));
+  Set(proxy, [&](RendererProxy& p) {
+    p.context.setLightAlpha(static_cast<uint8_t>(255 * ambient), static_cast<uint8_t>(255 * spot));
+  });
 }
-void hr_setForceDark(JNIEnv*, jclass, jlong proxy, jboolean on) { Renderer(proxy)->context.setForceDark(on); }
-void hr_setStopped(JNIEnv*, jclass, jlong proxy, jboolean on) { Renderer(proxy)->context.setStopped(on); }
-void hr_forceNext(JNIEnv*, jclass, jlong proxy) { Renderer(proxy)->force = true; }
+void hr_setForceDark(JNIEnv*, jclass, jlong proxy, jboolean on) {
+  Set(proxy, [&](RendererProxy& p) { p.context.setForceDark(on); });
+}
+void hr_setStopped(JNIEnv*, jclass, jlong proxy, jboolean on) {
+  Set(proxy, [&](RendererProxy& p) { p.context.setStopped(on); });
+}
+void hr_forceNext(JNIEnv*, jclass, jlong proxy) {
+  Set(proxy, [](RendererProxy& p) { p.force = true; });
+}
 jfloat hr_setColorMode(JNIEnv*, jclass, jlong, jint) { return 1; }  // (the picture is sRGB)
-void hr_stopDrawing(JNIEnv*, jclass, jlong proxy) { Renderer(proxy)->context.stopDrawing(); }
+void hr_stopDrawing(JNIEnv*, jclass, jlong proxy) {
+  Set(proxy, [](RendererProxy& p) { p.context.stopDrawing(); });
+}
 void hr_destroyResources(JNIEnv*, jclass, jlong proxy) {
-  Drawing d;
-  Renderer(proxy)->context.destroyHardwareResources();
+  Set(proxy, [](RendererProxy& p) { p.context.destroyHardwareResources(); });
 }
 void hr_registerNode(JNIEnv*, jclass, jlong root, jlong node) {
   Ptr<RootRenderNode>(root)->attachAnimatingNode(Ptr<RenderNode>(node));
@@ -3212,11 +3479,10 @@ void hr_registerVector(JNIEnv*, jclass, jlong root, jlong animator) {
   Ptr<RootRenderNode>(root)->addVectorDrawableAnimator(Ptr<android::uirenderer::PropertyValuesAnimatorSet>(animator));
 }
 void hr_addNode(JNIEnv*, jclass, jlong proxy, jlong node, jboolean front) {
-  Renderer(proxy)->context.addRenderNode(Ptr<RenderNode>(node), front);
+  Set(proxy, [&](RendererProxy& p) { p.context.addRenderNode(Ptr<RenderNode>(node), front); });
 }
 void hr_removeNode(JNIEnv*, jclass, jlong proxy, jlong node) {
-  Drawing d;
-  Renderer(proxy)->context.removeRenderNode(Ptr<RenderNode>(node));
+  Set(proxy, [&](RendererProxy& p) { p.context.removeRenderNode(Ptr<RenderNode>(node)); });
 }
 void hr_addObserver(JNIEnv*, jclass, jlong proxy, jlong observer) {
   Renderer(proxy)->context.observers.emplace_back(Ptr<android::uirenderer::FrameMetricsObserver>(observer));
@@ -3636,6 +3902,7 @@ void hr_copySurfaceInto(JNIEnv* env, jclass, jobject surface, jint left, jint to
   static jmethodID destination = env->GetMethodID(cls, "getDestinationBitmap", "(II)J");
   static jmethodID finished = env->GetMethodID(cls, "onCopyFinished", "(I)V");
   int result = kSourceInvalid;
+  if (!tDrawing) RenderThread::Get().Finish();  // (what was drawn before it is in the picture)
   if (ANativeWindow* window = ANativeWindow_fromSurface(env, surface)) {
     auto* s = reinterpret_cast<WindowSurface*>(window);
     Dropped dropped;

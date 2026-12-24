@@ -649,7 +649,7 @@ index d1e04ad..663e800 100644
  public:
      enum DirtyPropertyMask {
 diff --git a/libs/hwui/RootRenderNode.cpp b/libs/hwui/RootRenderNode.cpp
-index ddbbf58..dc2a214 100644
+index ddbbf58..52eee9b 100644
 --- a/libs/hwui/RootRenderNode.cpp
 +++ b/libs/hwui/RootRenderNode.cpp
 @@ -16,13 +16,13 @@
@@ -668,6 +668,20 @@ index ddbbf58..dc2a214 100644
  class FinishAndInvokeListener : public MessageHandler {
  public:
      explicit FinishAndInvokeListener(PropertyValuesAnimatorSet* anim) : mAnimator(anim) {
+@@ -68,7 +68,13 @@ void RootRenderNode::prepareTree(TreeInfo& info) {
+         }
+     }
+     // TODO: This is hacky
++#ifdef ANDROPKG
++    // The listeners call Java, which must not wait for the views' thread while the render thread
++    // has the GPU: the next frame of the views' tells them.
++    info.updateWindowPositions = info.mode == TreeInfo::MODE_FULL;
++#else
+     info.updateWindowPositions = true;
++#endif
+     RenderNode::prepareTree(info);
+     info.updateWindowPositions = false;
+     info.errorHandler = nullptr;
 diff --git a/libs/hwui/RootRenderNode.h b/libs/hwui/RootRenderNode.h
 index 1d3f5a8..aa0f602 100644
 --- a/libs/hwui/RootRenderNode.h

@@ -163,7 +163,7 @@ echo "ok   surfaceview checks"
 # What views draw is recorded once (RenderNode) and played by the runtime: who draws again, shadows,
 # outlines, ripples, vector drawables, layers, effects, holes, textures, animated images, frame
 # callbacks; the same without a GPU. Then old picture APIs of the same library.
-renderer_checks() {  # renderer_checks <log name>
+renderer_checks() {  # renderer_checks <log name> <what moved while the app was busy>
   for want in "views: hardware=true canvas=RecordingCanvas ffff0000,ff00ff00 -> ff0000ff,ff00ff00 drawn=1,0 moved: ffffffff,ff(80ff80|7fff7f) drawn=0" \
       "scrolling: ffff0000 -> ff0000ff drawn again=0" "shadow: under it darker=true far=255 without=255" "clip: ffff0000,ffffffff" \
       "reveal: ff0000ff,ffffffff ended=true in time=true then ff0000ff" "ripple: ff00ff00 pressed darker=true after=ff00ff00" \
@@ -172,19 +172,22 @@ renderer_checks() {  # renderer_checks <log name>
       "effect: edge=true outside=true without=ffff0000,ffffffff" "node: ffff0000 -> ff0000ff,ffffffff drawn=0" \
       "surface canvas hardware=true" "surface moved to 500" "surface view: 0,ffffffff" \
       "texture view: ffff0000 ff0000ff scaled ff0000ff,ffffffff updates=2" \
-      "animated image: ffff0000>ff00ff00>ff0000ff ends=1 running=false" \
+      "animated image: ffff0000>ff00ff00>ff0000ff ends=1 running=false" "storm: rounds>50=true then ffffffff" \
       "movie: 8x8 900 ms ffff0000 ff00ff00 ff0000ff ffff0000 stream=900 bad=null" \
       "region: PNG 400x200 part 100x50 red=true blue=true; JPEG 400x200 part 100x50 red=true blue=true" \
       "callbacks: commits=1 metrics>1=true total>0=true after=0" "sync group: added=true done=true" \
       "window: accelerated=true canvas=true" "speed: "; do
     grep -qE "\[renderer\] $want" "$log/$1.log" || fail "$1: $want" "$1"
   done
+  # The app's thread is busy: the render thread goes on by itself (a vector, an animated image), or
+  # nothing moves until it is not, without a GPU.
+  grep -q "\[renderer\] busy: ff00ff00,ffff0000 meanwhile $2 busy=true ended=true" "$log/$1.log" || fail "$1: busy" "$1"
   echo "ok   $1 checks"
 }
 ANDROPKG_TEST_SCRIPT="wait 60000; exit" run renderer "\[renderer\] done" $(apk renderer)
-renderer_checks renderer
+renderer_checks renderer ffffffff,ff0000ff
 ANDROPKG_NO_GPU=1 ANDROPKG_TEST_SCRIPT="wait 60000; exit" run renderer-cpu "\[renderer\] done" $(apk renderer)
-renderer_checks renderer-cpu
+renderer_checks renderer-cpu ff00ff00,ffff0000
 # Video: MediaCodec (VideoToolbox) H.264 with B-frames and HEVC onto two SurfaceViews, H.264
 # through a TextureView's SurfaceTexture, an MP4 (H.264 + AAC) demuxed by MediaExtractor, and
 # an MP4 played by MediaPlayer in a VideoView (which keeps 4:3, at the left).

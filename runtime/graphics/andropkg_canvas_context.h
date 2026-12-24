@@ -2,9 +2,10 @@
 // place that hwui gives it, renderthread/CanvasContext.h, and what the rest of hwui asks of that
 // one; the frame itself is window_jni.cc's: the surface, its buffers and the locks.
 //
-// A frame is synced and drawn on the thread that asks for it (HardwareRenderer.syncAndDrawFrame):
-// there is no render thread. The views' display lists are recorded once and played as often as
-// needed; only what changed (DamageAccumulator) is drawn again.
+// A frame is synced on the thread that asks for it (HardwareRenderer.syncAndDrawFrame), and may
+// then be drawn on another (the render thread) while the views record the next: the nodes keep what
+// was recorded apart from what is drawn. The views' display lists are recorded once and played as
+// often as needed; only what changed (DamageAccumulator) is drawn again.
 #pragma once
 
 #include <SkRect.h>
@@ -48,7 +49,9 @@ public:
     // HardwareRenderer.syncAndDrawFrame's: kUiRedraw... `frameInfo`: a FrameInfo's 12 numbers.
     enum { kUiRedraw = 1, kLostSurface = 2, kStopped = 4, kDropped = 8 };
     int sync(TreeInfo::TraversalMode mode, const int64_t* frameInfo, const Target& target);
-    // When a picture in the tree has its next frame (ns from now); -1: never, or it is all redrawn.
+    // Something in the tree moves without the views (ripples, spinners): the next frame has its next step.
+    bool animates() const { return mAnimates; }
+    // When a picture in the tree has its next frame (ns from now); -1: never, or something animates.
     nsecs_t nextFrameDelay() const { return mNextFrameDelay; }
     // What has changed since this was asked last.
     SkRect takeDamage();
@@ -74,9 +77,11 @@ public:
     bool useForceDark() const { return mForceDark; }
     SkISize getNextFrameSize() const { return {mTarget.width, mTarget.height}; }
     GrDirectContext* getGrContext() const { return mTarget.gpu; }
-    // (Bitmaps that change are read when they are drawn, which is before the app goes on.)
-    bool pinImages(std::vector<SkImage*>&) { return true; }
-    void unpinImages() {}
+    // Bitmaps that the app may change go to the GPU as they are now.
+    bool pinImages(std::vector<SkImage*>& images);
+    void unpinImages();
+    // Whether they have: else the frame is to be drawn before the app goes on.
+    bool pinned() const { return mPinned; }
 
 private:
     void renderLayers();
@@ -89,7 +94,9 @@ private:
     LightInfo mLightInfo;
     Target mTarget;
     nsecs_t mNextFrameDelay = -1;
-    bool mForceDark = false, mStopped = false;
+    std::vector<sk_sp<SkImage>> mPinnedImages;
+    GrDirectContext* mPinnedOn = nullptr;
+    bool mForceDark = false, mStopped = false, mPinned = true, mAnimates = false;
 };
 
 }  // namespace renderthread
