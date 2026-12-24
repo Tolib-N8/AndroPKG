@@ -66,6 +66,8 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FrameLayout root;
+    /** Where the content begins in the window: below a phone's cutout. */
+    private int top;
 
     private static void log(String s) { Log.i("RendererTest", "[renderer] " + s); }
 
@@ -108,11 +110,11 @@ public class MainActivity extends Activity {
             done.await();
         }
     }
-    /** The window's colour there. */
+    /** The content's colour there. */
     private int pixel(int x, int y) throws InterruptedException {
         Bitmap b = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
         CountDownLatch done = new CountDownLatch(1);
-        PixelCopy.request(getWindow(), new Rect(x, y, x + 1, y + 1), b, r -> done.countDown(), ui);
+        PixelCopy.request(getWindow(), new Rect(x, top + y, x + 1, top + y + 1), b, r -> done.countDown(), ui);
         done.await(3, TimeUnit.SECONDS);
         return b.getPixel(0, 0);
     }
@@ -140,6 +142,9 @@ public class MainActivity extends Activity {
     }
 
     private void steps() {
+        int[] content = new int[2];
+        root.getLocationInWindow(content);
+        top = content[1];
         step("views", () -> {
             Counting a = new Counting(this, RED), b = new Counting(this, GREEN);
             ui(() -> { add(a, 0, 0, 100, 100); add(b, 100, 0, 100, 100); });
@@ -358,7 +363,7 @@ public class MainActivity extends Activity {
             v.getLocationInSurface(at);
             // The hole moved with it (what is shown there: the script's "surface at").
             String hole = hex(100, 600) + "," + hex(100, 100);
-            log("surface moved to " + at[1]);
+            log("surface moved to " + (at[1] - top));
             Thread.sleep(1500);
             return hole;
         });
@@ -445,7 +450,7 @@ public class MainActivity extends Activity {
             other.start();
             Bitmap b = Bitmap.createBitmap(600, 400, Bitmap.Config.ARGB_8888);
             CountDownLatch copied = new CountDownLatch(1);
-            PixelCopy.request(getWindow(), new Rect(0, 0, 600, 400), b, r -> copied.countDown(), new Handler(other.getLooper()));
+            PixelCopy.request(getWindow(), new Rect(0, top, 600, top + 400), b, r -> copied.countDown(), new Handler(other.getLooper()));
             copied.await(3, TimeUnit.SECONDS);
             boolean busy = end.getCount() == 1;
             boolean ended = end.await(3, TimeUnit.SECONDS);
