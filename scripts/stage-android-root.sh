@@ -3,12 +3,17 @@
 # the full Android 14 BOOTCLASSPATH at its device paths (+ bootclasspath.txt), framework-res,
 # ICU + tzdata, CA roots, and the test dex files.
 #   scripts/stage-android-root.sh <out-dir>
-# ANDROPKG_AOT=1: with machine code for iOS (scripts/aot-boot.sh --platform ios -o build/aot/ios-root
-# for the boot class path; the services and the apps are compiled here).
+# With machine code of the framework (scripts/aot-boot.sh, kept in build/aot/), the services and the
+# apps (scripts/aot-app.sh), unless ANDROPKG_NO_AOT=1. It is signed with the first Apple Development
+# identity, or with none (ANDROPKG_ADHOC=1), for tools that sign everything themselves.
+# ANDROPKG_PLATFORM=ios-sim: for the simulator.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 pb="$root/prebuilts/out/android-14"
 out="$1/android-root"
+platform=${ANDROPKG_PLATFORM:-ios}
+code="$root/build/aot/$platform-root"
+[ -n "${ANDROPKG_NO_AOT:-}" ] || "$root/scripts/aot-boot.sh" --if-changed --platform "$platform" --sign - -o "$code"
 rm -rf "$out"
 mkdir -p "$out/apex/com.android.i18n/etc/icu" "$out/apex/com.android.tzdata/etc" "$out/test" \
          "$out/system/framework"
@@ -21,8 +26,8 @@ while read -r dev; do
   if [ -z "${ANDROPKG_NO_PREVERIFY:-}" ] && [ -f "$v" ]; then
     mkdir -p "$out$(dirname "$dev")/oat/arm64"; cp "$v" "$out$(dirname "$dev")/oat/arm64/"
   fi
-  c="$root/build/aot/ios-root$(dirname "$dev")/oat/arm64/$(basename "$dev" .jar)"
-  if [ -n "${ANDROPKG_AOT:-}" ] && [ -f "$c.odex" ]; then
+  c="$code$(dirname "$dev")/oat/arm64/$(basename "$dev" .jar)"
+  if [ -z "${ANDROPKG_NO_AOT:-}" ] && [ -f "$c.odex" ]; then
     mkdir -p "$out$(dirname "$dev")/oat/arm64"; cp "$c.odex" "$c.vdex" "$out$(dirname "$dev")/oat/arm64/"
   fi
 done < "$pb/bootclasspath.txt"
@@ -42,9 +47,10 @@ cp -R "$pb/cacerts" "$out/apex/com.android.conscrypt/cacerts"
 cp "$root/build/services/services.dex" "$out/system/framework/andropkg-services.dex"
 # compile <file> <dir> [name]: its machine code, into <dir>/oat/arm64
 compile() {
-  [ -n "${ANDROPKG_AOT:-}" ] || return 0
-  case "$1" in *.apk) unzip -l "$1" classes.dex >/dev/null 2>&1 || return 0 ;; esac  # (all in native code)
-  ANDROPKG_BCP=full "$root/scripts/aot-compile.sh" --platform ios -o "$2/oat/arm64" --as "${3:-$(basename "$1")}" "$1"
+  [ -z "${ANDROPKG_NO_AOT:-}" ] || return 0
+  n=${3:-$(basename "$1")}
+  "$root/scripts/aot-app.sh" "$1" "$2" --as "$n" --platform "$platform" --sign - || {
+    echo "$n: could not be compiled, it will be interpreted" >&2; rm -f "$2/oat/arm64/${n%.*}.odex"; }
 }
 compile "$root/build/services/services.dex" "$out/system/framework" andropkg-services.dex
 # ANDROPKG_STAGE_ONLY=<name>: only that app (an IPA of one app, scripts/convert-ipa.sh; the
@@ -75,4 +81,10 @@ for t in "$root"/build/tests/*/classes.dex; do
   cp "$t" "$out/test/$n"
   compile "$t" "$out/test" "$n"
 done
+if [ -z "${ANDROPKG_NO_AOT:-}" ] && [ "$platform" = ios ] && [ -z "${ANDROPKG_ADHOC:-}" ]; then
+  identity=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)
+  # (Xcode makes one with the first build. Without it, iOS refuses the code and the app is interpreted.)
+  if [ -z "$identity" ]; then echo "no Apple Development identity yet: this build runs without machine code" >&2
+  else find "$out" -name '*.odex' -exec codesign --force --timestamp=none --sign "$identity" {} + 2>/dev/null; fi
+fi
 du -sh "$out"

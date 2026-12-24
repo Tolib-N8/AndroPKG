@@ -28,8 +28,9 @@ whole OS, it runs only in the foreground, and it needs a JIT that iOS doesn't re
 
 andropkg is closer to **Wine for Android**:
 
-- The app's **dex bytecode** runs on the real **Android 14 ART**, compiled for iOS. It uses ART's
-  assembly interpreter (nterp), so no JIT is involved.
+- The app's **dex bytecode** runs on the real **Android 14 ART**, compiled for iOS. The framework
+  and converted apps are compiled to machine code ahead of time, on the Mac; ART's assembly
+  interpreter (nterp) runs the rest, so no JIT is involved.
 - The app's **native `.so` libraries** run as they are. Android and iOS are both arm64, so the
   ELF code is wrapped into signed Mach-O images and linked by our own ELF loader.
 - The real **Android framework** (`framework.jar`, hwui, Skia, androidfw, minikin) runs in the
@@ -46,7 +47,7 @@ the memory of a native app.
 
 | Area | Status |
 |---|---|
-| **Runtime** | Android 14 ART + libcore on iOS. nterp assembly interpreter, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
+| **Runtime** | Android 14 ART + libcore on iOS. Machine code compiled ahead of time (dex2oat), nterp assembly interpreter for the rest, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
 | **Framework** | `framework.jar` and `framework-res` in one process. Activities, fragments, services, broadcasts, content providers, settings, accounts, keystore, notifications. |
 | **UI** | Views and Jetpack Compose. Multi-touch with batched history, the iOS keyboard as the input method (autocorrection, dictation, marked text, password and number fields, windows that make room for it), hardware keyboards, mice and trackpads, Apple Pencil, game controllers, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur. |
 | **Graphics** | Views record display lists (`RenderNode`), and hwui plays what changed through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`: elevation shadows, outlines, ripples, animated vectors and images, hardware layers. GLES 2/3 for NDK and `GLSurfaceView` (with ETC1), frames shown without a copy in memory. `SurfaceView`, `TextureView`, `SurfaceControl` layers, `SurfaceTexture` as an external texture, and `HardwareBuffer`s as EGL images. |
@@ -139,6 +140,9 @@ Measured on an iPhone 16 Pro and an Apple silicon Mac, release build.
 | Method calls (`fib`), switch interpreter → nterp | 34 ms | **5 ms** (~7×) |
 | String building | 62 ms | **15 ms** (~4×) |
 | `HashMap` churn | 831 ms | **330 ms** (~2.5×) |
+| `fib`, nterp → compiled ahead of time | 4.3 ms | **0.2 ms** (~21×) |
+| `HashMap`, nterp → compiled ahead of time | 21 ms | **1.1 ms** (~19×) |
+| A test app's first frame, nterp → compiled ahead of time | 0.37 s | **0.24 s** |
 | Frame rasterization | CPU (Skia raster) | **GPU (Metal)** |
 | VM start | – | **~350 ms** |
 | App to first frame (Spotify) | – | **~2 s** |
@@ -175,7 +179,7 @@ ANDROPKG_INTERACTIVE=1 scripts/runner-ios.sh --apk <name>
 #   ^ your own APK: build/apps-ext/<name>.apk (gitignored)
 scripts/runner-sim.sh hello                          # a test app in the iOS Simulator: iOS's own screens
 
-# 5. One Android app as its own iOS app: name, launcher icon, preverified classes
+# 5. One Android app as its own iOS app: name, launcher icon, compiled classes
 scripts/convert-ipa.sh path/to/app.apk -o app.ipa --install
 
 # 6. AndroPkg.ipa and source.json for AltStore, SideStore and other signing tools
@@ -187,6 +191,8 @@ scripts/package-ipa.sh --version 1.0
 
 | Variable | Effect |
 |---|---|
+| `ANDROPKG_NO_AOT=1` | Build and run without machine code: everything interpreted. |
+| `ANDROPKG_AOT=all` | Compile apps whole at any size (over 10 MB of dex code: by their baseline profile). |
 | `ANDROPKG_NO_NTERP=1` | Use ART's C++ switch interpreter instead of nterp. |
 | `ANDROPKG_NO_GPU=1` | Rasterize on the CPU instead of Metal. |
 | `ANDROPKG_NO_RENDER_THREAD=1` | Draw and show frames on the UI thread. |

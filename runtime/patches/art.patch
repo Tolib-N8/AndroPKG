@@ -706,7 +706,7 @@ index f816890..5b7fbe8 100644
    // the program if MR does not match the value stored in the art::Thread
    // object.
 diff --git a/dex2oat/dex2oat.cc b/dex2oat/dex2oat.cc
-index 6c71372..57ff9c5 100644
+index 6c71372..1c8dd95 100644
 --- a/dex2oat/dex2oat.cc
 +++ b/dex2oat/dex2oat.cc
 @@ -73,6 +73,7 @@
@@ -779,7 +779,26 @@ index 6c71372..57ff9c5 100644
      if (!CreateRuntime(std::move(runtime_options))) {
        return dex2oat::ReturnCode::kCreateRuntime;
      }
-@@ -1961,7 +2010,7 @@ class Dex2Oat final {
+@@ -1653,8 +1702,18 @@ class Dex2Oat final {
+     } else {
+       if (CompilerFilter::DependsOnImageChecksum(original_compiler_filter)) {
+         TimingLogger::ScopedTiming t3("Loading image checksum", timings_);
++#if defined(ANDROPKG)
++        // andropkg: the paths on Android (that is all that is compared), not those on this Mac.
++        std::string device_bcp;
++        for (const std::string& location : runtime->GetBootClassPathLocations()) {
++          if (!device_bcp.empty()) device_bcp += ':';
++          device_bcp += gc::space::AndropkgDevicePath(location);
++        }
++        key_value_store_->Put(OatHeader::kBootClassPathKey, device_bcp);
++#else
+         key_value_store_->Put(OatHeader::kBootClassPathKey,
+                               android::base::Join(runtime->GetBootClassPathLocations(), ':'));
++#endif
+         ArrayRef<ImageSpace* const> image_spaces(runtime->GetHeap()->GetBootImageSpaces());
+         key_value_store_->Put(
+             OatHeader::kBootClassPathChecksumsKey,
+@@ -1961,7 +2020,7 @@ class Dex2Oat final {
      ClassLinker* const class_linker = Runtime::Current()->GetClassLinker();
  
      jobject class_loader = nullptr;
@@ -788,7 +807,7 @@ index 6c71372..57ff9c5 100644
        class_loader =
            class_loader_context_->CreateClassLoader(compiler_options_->GetDexFilesForOatFile());
      }
-@@ -2995,6 +3044,10 @@ class Dex2Oat final {
+@@ -2995,6 +3054,10 @@ class Dex2Oat final {
    std::vector<MemMap> opened_dex_files_maps_;
    std::vector<std::unique_ptr<const DexFile>> opened_dex_files_;
  
@@ -820,10 +839,22 @@ index 23bbe14..1faa796 100644
          // Leaving this empty will trigger the generic JNI version
        } else {
 diff --git a/dex2oat/linker/oat_writer.cc b/dex2oat/linker/oat_writer.cc
-index 63d2a42..1dea0fd 100644
+index 63d2a42..ce6242b 100644
 --- a/dex2oat/linker/oat_writer.cc
 +++ b/dex2oat/linker/oat_writer.cc
-@@ -2137,6 +2137,12 @@ size_t OatWriter::InitIndexBssMappings(size_t offset) {
+@@ -248,7 +248,11 @@ class OatWriter::OatDexFile {
+   const DexFile* GetDexFile() const { return dex_file_.get(); }
+ 
+   const char* GetLocation() const {
++#if defined(ANDROPKG)
++    return dex_file_location_->c_str();  // (the data is what is written, see the constructor)
++#else
+     return dex_file_location_data_;
++#endif
+   }
+ 
+   size_t SizeOf() const;
+@@ -2137,6 +2141,12 @@ size_t OatWriter::InitIndexBssMappings(size_t offset) {
      bcp_bss_info_.resize(boot_class_path.size());
      for (size_t i = 0, size = bcp_bss_info_.size(); i != size; ++i) {
        const DexFile* dex_file = boot_class_path[i];
@@ -836,7 +867,7 @@ index 63d2a42..1dea0fd 100644
        DCHECK(!ContainsElement(*dex_files_, dex_file));
        offset = InitIndexBssMappingsHelper(offset,
                                            dex_file,
-@@ -3005,6 +3011,11 @@ size_t OatWriter::WriteIndexBssMappings(OutputStream* out,
+@@ -3005,6 +3015,11 @@ size_t OatWriter::WriteIndexBssMappings(OutputStream* out,
          Runtime::Current()->GetClassLinker()->GetBootClassPath());
      for (size_t i = 0, size = bcp_bss_info_.size(); i != size; ++i) {
        const DexFile* dex_file = boot_class_path[i];
@@ -848,6 +879,21 @@ index 63d2a42..1dea0fd 100644
        DCHECK(!ContainsElement(*dex_files_, dex_file));
        relative_offset =
            WriteIndexBssMappingsHelper(out,
+@@ -3814,8 +3829,14 @@ OatWriter::OatDexFile::OatDexFile(std::unique_ptr<const DexFile> dex_file)
+       dex_file_location_(std::make_unique<std::string>(dex_file_->GetLocation())),
+       dex_file_size_(dex_file_->Size()),
+       offset_(0),
++#if defined(ANDROPKG)
++      // andropkg: boot jars by their paths on Android, not on the Mac that compiles them.
++      dex_file_location_size_(gc::space::AndropkgDevicePath(*dex_file_location_).size()),
++      dex_file_location_data_(gc::space::AndropkgDevicePath(*dex_file_location_).data()),
++#else
+       dex_file_location_size_(strlen(dex_file_location_->c_str())),
+       dex_file_location_data_(dex_file_location_->c_str()),
++#endif
+       dex_file_location_checksum_(dex_file_->GetLocationChecksum()),
+       dex_file_offset_(0u),
+       lookup_table_offset_(0u),
 diff --git a/dexlayout/dex_ir.h b/dexlayout/dex_ir.h
 index c819c67..3b10811 100644
 --- a/dexlayout/dex_ir.h
@@ -2025,7 +2071,7 @@ index f27bddb..bb8f6c3 100644
    if (foreground_collector_type_ == kCollectorTypeCC && kUseTableLookupReadBarrier) {
      rb_table_.reset(new accounting::ReadBarrierTable());
 diff --git a/runtime/gc/space/image_space.cc b/runtime/gc/space/image_space.cc
-index 13966d8..e6807f8 100644
+index 13966d8..86c2064 100644
 --- a/runtime/gc/space/image_space.cc
 +++ b/runtime/gc/space/image_space.cc
 @@ -3579,6 +3579,21 @@ size_t ImageSpace::GetNumberOfComponents(ArrayRef<ImageSpace* const> image_space
@@ -2036,7 +2082,7 @@ index 13966d8..e6807f8 100644
 +// andropkg: where a boot jar is on Android: "/apex/..." or "/system/framework/...". Our Android root
 +// is a directory of the Mac that compiles, or of the app's bundle on the iPhone, whose path is new
 +// after each installation. (The jars' checksums are compared as well.)
-+static std::string_view AndropkgDevicePath(std::string_view path) {
++std::string_view AndropkgDevicePath(std::string_view path) {
 +  for (std::string_view top : {"/apex/", "/system/framework/"}) {
 +    size_t pos = path.rfind(top);
 +    if (pos != std::string_view::npos) {
@@ -2069,6 +2115,23 @@ index 13966d8..e6807f8 100644
      ++component_count;
      if (remaining_bcp.empty()) {
        bcp_ok = true;
+diff --git a/runtime/gc/space/image_space.h b/runtime/gc/space/image_space.h
+index 1a85456..7fd0240 100644
+--- a/runtime/gc/space/image_space.h
++++ b/runtime/gc/space/image_space.h
+@@ -35,6 +35,12 @@ namespace gc {
+ namespace space {
+ 
+ // An image space is a space backed with a memory mapped image.
++#if defined(ANDROPKG)
++// andropkg: where a boot jar is on Android: the end of the path from "/apex/" or "/system/framework/"
++// (other paths: whole).
++std::string_view AndropkgDevicePath(std::string_view path);
++#endif
++
+ class ImageSpace : public MemMapSpace {
+  public:
+   SpaceType GetType() const override {
 diff --git a/runtime/gc/space/space.cc b/runtime/gc/space/space.cc
 index cae9ce8..0c70798 100644
 --- a/runtime/gc/space/space.cc

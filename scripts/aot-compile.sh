@@ -37,10 +37,10 @@ file=${as:-$(basename "$input")}; name=${file%.*}
 elf="$root/build/aot/$platform"
 mkdir -p "$out" "$elf"
 log="$elf/$name.log"
-# (mini debug info needs liblzma)
+# (Mini debug info needs liblzma. The invocation would put this Mac's paths into the file.)
 ANDROPKG_DEX2OAT=1 "$root/scripts/run-dalvikvm-mac.sh" --dex-file="$input" --dex-location="${location:-$file}" \
   --oat-file="$elf/$name.odex" --compiler-filter="$filter" --class-loader-context='PCL[]' \
-  --no-watch-dog --no-generate-mini-debug-info "$@" >"$log" 2>&1 ||
+  --no-watch-dog --no-generate-mini-debug-info --avoid-storing-invocation "$@" >"$log" 2>&1 ||
   { echo "dex2oat failed (log: $log)"; tail -5 "$log" | cut -c1-300; exit 1; }
 "$converter" wrap-elf "$elf/$name.odex" -o "$out/$name.odex" --platform "$platform" --no-svc-patch \
   $sign ${identity:+"$identity"} >>"$log" 2>&1 || { echo "wrap-elf failed (log: $log)"; tail -5 "$log"; exit 1; }

@@ -5,6 +5,7 @@
 #                                             third-party APKs, or build/apps-ext/<name>/, a split
 #                                             package from scripts/unpack-bundle.sh) as an Android app
 #   ANDROPKG_DEVICE=<udid> to pick a device
+#   ANDROPKG_NO_AOT=1 builds and runs without machine code (about 25 MB smaller)
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$root/Config/Local.xcconfig" ] || { echo "create Config/Local.xcconfig (see .example)"; exit 1; }
@@ -28,13 +29,6 @@ if [ -z "${ANDROPKG_NO_PREVERIFY:-}" ]; then
     for a in "$root/build/apps/$2.apk" "$root/build/apps-ext/$2.apk" "$root/build/apps-ext/$2"; do
       [ -e "$a" ] && { "$root/scripts/preverify.sh" "$a"; break; }
     done
-  fi
-fi
-# ANDROPKG_AOT=1: the framework, the services and the app as machine code (about 25 MB more).
-if [ -n "${ANDROPKG_AOT:-}" ]; then
-  fw="$root/build/aot/ios-root/system/framework/oat/arm64/framework.odex"
-  if [ ! -f "$fw" ] || [ "$root/build/runtime-macos/dex2oat" -nt "$fw" ] || [ "$root/runtime/aot/methods.txt" -nt "$fw" ]; then
-    "$root/scripts/aot-boot.sh" --platform ios -o "$root/build/aot/ios-root" >/dev/null
   fi
 fi
 # Only the app being run goes to the iPhone (its storage is limited); ANDROPKG_STAGE_ALL=1

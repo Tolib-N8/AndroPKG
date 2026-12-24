@@ -246,12 +246,16 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
     compiled, as on a phone: the methods of Android's own boot image profiles and 9,200 more that
     our test apps ran (`scripts/aot-profile.sh`): 23 MB in 12 files; all 35 jars whole are 146 MB
     and no faster.
-  - ✅ On the iPhone (`ANDROPKG_AOT=1 scripts/runner-ios.sh --apk <name>`): a test app shows its first
-    frame in 0.28 s instead of 0.44, scrolling a list takes 1.0 ms of the main thread for a frame
-    instead of 2.0; loops, arithmetic and maps run 5 to 37 times faster, strings twice.
-  - ⏳ On by default, and in the IPAs of converted apps. Large apps by their own profiles
-    (`assets/dexopt/baseline.prof`), not whole.
-  - ⏳ Apps compiled where they are installed.
+  - ✅ On the iPhone, by default (`ANDROPKG_NO_AOT=1` builds without): a test app shows its first
+    frame in 0.24 s instead of 0.37 (release build), scrolling a list takes 1.0 ms of the main thread
+    for a frame instead of 2.0; loops, arithmetic and maps run 5 to 37 times faster, strings twice.
+  - ✅ In AndroPkg.ipa (the framework: 11 MB more to download) and in the IPAs of converted apps. If
+    a tool that signs the IPA leaves the machine code out, the app starts all the same, interpreted.
+  - ✅ Large apps (more than 10 MB of dex code) by the baseline profile in their APK, not whole
+    (`scripts/aot-app.sh`). Without such a profile they stay interpreted.
+  - ⏳ Third-party apps tried with it.
+  - ⏳ Apps compiled where they are installed: those opened in AndroPkg on the iPhone are
+    interpreted, on a compiled framework.
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
 - ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays
   them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and
@@ -268,7 +272,7 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 
 - ✅ Convert APKs to IPAs from the command line (`scripts/convert-ipa.sh app.apk -o app.ipa
   [--install]`): one app per IPA, with its name and launcher icon (drawn by the framework,
-  adaptive icons too), native libraries converted and signed, classes preverified.
+  adaptive icons too), native libraries converted and signed, classes verified and compiled.
 - ✅ A launcher in the host app: APKs open in AndroPkg (Files, the share sheet, a picker) and
   run without a computer; each app shows its own name and icon.
 - ✅ **A way home to the launcher.** A small draggable button over an app opened from the

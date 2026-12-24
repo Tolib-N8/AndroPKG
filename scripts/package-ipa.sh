@@ -30,11 +30,11 @@ log "runtime"
 [ -d build/runtime-ios ] || cmake -S runtime -B build/runtime-ios -G Ninja -DCMAKE_SYSTEM_NAME=iOS \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.4 -DCMAKE_OSX_SYSROOT=iphoneos
 ninja -C build/runtime-ios >/dev/null
-ninja -C build/runtime-macos >/dev/null  # (verifies the framework's classes ahead of time)
+ninja -C build/runtime-macos >/dev/null  # (verifies and compiles the framework ahead of time)
 scripts/build-java.sh >/dev/null
 scripts/preverify.sh boot
 log "staging"
-ANDROPKG_STAGE_ONLY=- scripts/stage-android-root.sh build/ios-stage >/dev/null
+ANDROPKG_ADHOC=1 ANDROPKG_STAGE_ONLY=- scripts/stage-android-root.sh build/ios-stage >/dev/null
 rm -rf build/ios-stage/android-root/test build/ios-stage/android-root/native build/ios-stage/Assets.xcassets
 cp -R host-app/Assets.xcassets build/ios-stage/
 

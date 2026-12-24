@@ -14,6 +14,12 @@ for t in tests/*/; do
   "$J/bin/javac" --release 8 -nowarn -cp "$sdk" -d "$out" "$t"*.java 2>/dev/null
   JAVA_HOME=$J "$HOME/Library/Android/sdk/build-tools/36.0.0/d8" --min-api 34 --lib "$sdk" --output "$out" "$out"/*.class
 done
+# Compiled, as they are on the iPhone (ANDROPKG_NO_AOT=1: everything interpreted).
+if [ -z "${ANDROPKG_NO_AOT:-}" ]; then
+  scripts/aot-boot.sh --if-changed >/dev/null
+  scripts/aot-app.sh "$root/build/services/services.dex" "$root/build/services" >/dev/null
+  for a in "$root"/build/apps/*.apk; do scripts/aot-app.sh "$a" "$root/build/apps" >/dev/null; done
+fi
 log=$(mktemp -d)
 fail() { echo "FAIL: $1 (log: $log/$2.log)"; exit 1; }
 run() {  # run <name> <expected-regex> <dalvikvm args...>
