@@ -648,12 +648,19 @@ index b785989..34b7cde 100644
      void drawDrawable(SkDrawable* drawable) { mCanvas->drawDrawable(drawable); }
  
 diff --git a/libs/hwui/apex/android_bitmap.cpp b/libs/hwui/apex/android_bitmap.cpp
-index c442a7b..b494f1f 100644
+index c442a7b..dcee10b 100644
 --- a/libs/hwui/apex/android_bitmap.cpp
 +++ b/libs/hwui/apex/android_bitmap.cpp
-@@ -307,10 +307,15 @@ int ABitmap_compress(const AndroidBitmapInfo* info, ADataSpace dataSpace, const
+@@ -306,11 +306,23 @@ int ABitmap_compress(const AndroidBitmapInfo* info, ADataSpace dataSpace, const
+                                                               : ANDROID_BITMAP_RESULT_JNI_EXCEPTION;
  }
  
++#if !defined(__ANDROID__)
++namespace android {
++AHardwareBuffer* andropkg_hardware_buffer_of_bitmap(Bitmap& bitmap);
++}
++#endif
++
  AHardwareBuffer* ABitmap_getHardwareBuffer(ABitmap* bitmapHandle) {
 +#if defined(__ANDROID__)
      Bitmap* bitmap = TypeCast::toBitmap(bitmapHandle);
@@ -663,8 +670,9 @@ index c442a7b..b494f1f 100644
      }
      return buffer;
 +#else
-+    (void)bitmapHandle;  // andropkg: no hardware bitmaps (software rendering)
-+    return nullptr;
++    // andropkg: runtime/graphics/hardware_buffer.cc (a new reference; null: not for a mutable one)
++    Bitmap* bitmap = TypeCast::toBitmap(bitmapHandle);
++    return bitmap->isImmutable() ? android::andropkg_hardware_buffer_of_bitmap(*bitmap) : nullptr;
 +#endif
  }
 diff --git a/libs/hwui/hwui/Bitmap.cpp b/libs/hwui/hwui/Bitmap.cpp
@@ -687,7 +695,7 @@ index 92d875b..df48402 100644
      return Bitmap::allocateHeapBitmap(bitmap.info());
  #endif
 diff --git a/libs/hwui/jni/Bitmap.cpp b/libs/hwui/jni/Bitmap.cpp
-index 6ee7576..7d8a7ca 100644
+index 6ee7576..6b42316 100644
 --- a/libs/hwui/jni/Bitmap.cpp
 +++ b/libs/hwui/jni/Bitmap.cpp
 @@ -819,6 +819,43 @@ static jobject Bitmap_createFromParcel(JNIEnv* env, jobject, jobject parcel) {
@@ -765,6 +773,42 @@ index 6ee7576..7d8a7ca 100644
  #else
      doThrowRE(env, "Cannot use parcels outside of Android");
      return JNI_FALSE;
+@@ -1136,6 +1197,13 @@ static jobject Bitmap_copyPreserveInternalConfig(JNIEnv* env, jobject, jlong bit
+     return createBitmap(env, bitmap.release(), getPremulBitmapCreateFlags(false));
+ }
+ 
++#ifdef ANDROPKG
++namespace android {  // andropkg: runtime/graphics/hardware_buffer.cc
++sk_sp<Bitmap> andropkg_bitmap_of_hardware_buffer(JNIEnv* env, jobject buffer, sk_sp<SkColorSpace> colors);
++jobject andropkg_bitmap_get_hardware_buffer(JNIEnv* env, Bitmap& bitmap);
++}  // namespace android
++#endif
++
+ static jobject Bitmap_wrapHardwareBufferBitmap(JNIEnv* env, jobject, jobject hardwareBuffer,
+                                                jlong colorSpacePtr) {
+ #ifdef __ANDROID__ // Layoutlib does not support graphic buffer
+@@ -1148,6 +1216,11 @@ static jobject Bitmap_wrapHardwareBufferBitmap(JNIEnv* env, jobject, jobject har
+         return NULL;
+     }
+     return bitmap::createBitmap(env, bitmap.release(), getPremulBitmapCreateFlags(false));
++#elif defined(ANDROPKG)
++    sk_sp<Bitmap> bitmap = andropkg_bitmap_of_hardware_buffer(env, hardwareBuffer,
++                                                              GraphicsJNI::getNativeColorSpace(colorSpacePtr));
++    if (!bitmap.get()) return NULL;
++    return bitmap::createBitmap(env, bitmap.release(), getPremulBitmapCreateFlags(false));
+ #else
+     return NULL;
+ #endif
+@@ -1165,6 +1238,9 @@ static jobject Bitmap_getHardwareBuffer(JNIEnv* env, jobject, jlong bitmapPtr) {
+     Bitmap& bitmap = bitmapHandle->bitmap();
+     return uirenderer::HardwareBufferHelpers::AHardwareBuffer_toHardwareBuffer(
+             env, bitmap.hardwareBuffer());
++#elif defined(ANDROPKG)
++    LocalScopedBitmap bitmapHandle(bitmapPtr);
++    return andropkg_bitmap_get_hardware_buffer(env, bitmapHandle->bitmap());
+ #else
+     return nullptr;
+ #endif
 diff --git a/libs/hwui/jni/ImageDecoder.cpp b/libs/hwui/jni/ImageDecoder.cpp
 index 6744c6c..6fce6f9 100644
 --- a/libs/hwui/jni/ImageDecoder.cpp

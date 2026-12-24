@@ -81,6 +81,7 @@ int ndk_signal_to_darwin(int linux_signal);
 
 // ---- eventfd / epoll (libc_net.c): hooks for read/write/close/fcntl -----------------------
 bool ndk_eventfd_read(int fd, void *buf, size_t n, ssize_t *ret);
+ssize_t ndk_packets_end(int fd, ssize_t r);  // (libc_net.c)
 bool ndk_eventfd_write(int fd, const void *buf, size_t n, ssize_t *ret);
 bool ndk_eventfd_nonblock(int fd, int set, int *flags);
 void ndk_eventfd_close(int fd);

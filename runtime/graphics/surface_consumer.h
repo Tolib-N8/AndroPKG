@@ -20,12 +20,13 @@ struct andropkg_surface_info {
 
 // A frame for a consumer: exactly one of the three is set. Valid during the call only.
 struct andropkg_surface_frame {
-  void* pixel_buffer;    // CVPixelBufferRef, 32BGRA
+  void* pixel_buffer;    // CVPixelBufferRef: 32BGRA, or what the consumer's format asks for
   const uint32_t* rgba;  // drawn on the CPU: width * height RGBA8888 pixels
   const void* blob;      // a JPEG
   size_t blob_size;
   int width, height;
   int64_t timestamp_ns;
+  bool alpha;  // pixel_buffer: its alpha counts (drawn with OpenGL); else opaque
 };
 typedef void (*andropkg_surface_consumer_fn)(void* ctx, const andropkg_surface_frame* frame);
 
@@ -53,6 +54,14 @@ void andropkg_surface_post_pixel_buffer(int64_t surface, void* pixel_buffer, int
 #define ANDROPKG_FRAME_DEVICE_UPRIGHT 0x10000
 void andropkg_surface_post_camera_frame(int64_t surface, void* pixel_buffer, int stream_w, int stream_h, int rotation,
                                         bool mirror, int64_t timestamp_ns);
+// A frame drawn with OpenGL (32BGRA, premultiplied) for an ANativeWindow*: scaled to its size, at the
+// time set for it (eglPresentationTimeANDROID).
+void andropkg_window_post_gl_frame(void* window, void* pixel_buffer);
+// Whether what lies under the window's transparent pixels is seen. If not, they are opaque.
+bool andropkg_window_keeps_alpha(void* window);
+// A frame of RGBA8888 rows, copied.
+void andropkg_surface_post_rgba(int64_t surface, const void* pixels, size_t stride, int width, int height,
+                                int64_t timestamp_ns);
 void andropkg_surface_post_blob(int64_t surface, const void* data, size_t size, int64_t timestamp_ns);
 
 }  // extern "C"

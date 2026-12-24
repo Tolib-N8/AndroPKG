@@ -573,5 +573,30 @@ for want in "\[glsv\] center=ff00ff error=0" "\[glsv\] fps=(5[5-9]|6[0-5])" "tes
   grep -qE "$want" "$log/glsurface.log" || fail "glsurface: $want" glsurface
 done
 echo "ok   glsurface checks"
+# Pictures shared by Java, native code and OpenGL: HardwareBuffer (planes, sockets, bitmaps), ImageReader
+# and ImageWriter, HardwareBufferRenderer, EGL images, OpenGL frames with alpha in readers and views, and
+# copies of the screen (PixelCopy, TextureView.getBitmap). ES 3 and ETC1 only on iOS.
+scripts/prepare-native-libs.sh build/apps/frames.apk build/android-root/data/app/frames/lib macos >/dev/null
+ANDROPKG_GLES2_ONLY=1 ANDROPKG_TEST_SCRIPT="wait 5000; pixel 100,560; pixel 100,660; pixel 320,560; pixel 320,660; pixel 540,560; pixel 540,660; exit" \
+  run frames "test: script done" $(apk frames)
+for want in "native buffers: allocated=1 stride=1 fill=0 pixel=302010ff info=0:4:1 socket=0:0 same=1 pixel=302010ff kept=302010ff packets=5:5:hello:5:0 descriptor=x yuv=3 strides=1:1:2 chroma=1 blob=ok empty=1 supported=1" \
+    "java buffer: 64x48 format=1 layers=1 usage=true pixel=ff336699 parcel=ff336699 id=true closed=true kept=ff336699 supported=true" \
+    "bitmap of a buffer: ARGB_8888 40x30 ffaa5511 same=true drawn=ffaa5511 native=0 aa5511ff" \
+    "buffer of a bitmap: 20x10 ff0a141e" "reader: 80x60 ff112233 bitmap ff112233 private ff445566 planes=0" \
+    "writer: format=0 max=2 50/100/150@1000 100/100/150@2000 150/100/150@3000 rgba 16x16 11223344" \
+    "camera to encoder: taken ff908070" "writer released true" "renderer: status=0 fence=true true ff101010 ffee2211" \
+    "es2: es=2 asked=2 npot=1:cc6633ff gray=808080ff bgra=1:cc6633ff vao=1 derivatives=1 error=0" \
+    "images 2: egl=111 gl=1 fbo=1 cleared=0000ffff sampled=cc8844ff external=cc8844ff yuv=1 error=0 unbound=502 destroyed=11" \
+    "gl to a reader: 60x40 swapped=1 error=0 ff0000ff 80800000" "gl to views: 200x200 swapped=1 error=0 fps=" \
+    "gl in a texture view: ffff0000 800000ff" "texture view: 200x100 ffff0000 ff0000ff small ffff0000 ff0000ff" \
+    "copy of the window: 0 ff20a040" "copy of a surface: 0 ffff00ff ff00ffff" "copy of a gl view: 0 ffff0000 ff000080" \
+    "copy of a part: 0 " "\[frames\] done"; do
+  grep -qF "$(echo "$want" | sed 's/\\//g')" "$log/frames.log" || fail "frames: $want" frames
+done
+for want in "100,560 = ff0000" "100,660 = 000080" "320,560 = ff0000" "320,660 = 7f7f80" "540,560 = ff0000" "540,660 = 7f7f80"; do
+  grep -q "test: pixel $want" "$log/frames.log" || fail "frames: pixel $want" frames
+done
+grep -q "unimplemented NDK function" "$log/frames.log" && fail "frames: unimplemented function called" frames
+echo "ok   frames checks"
 # Host lifecycle: iOS background/foreground pauses+stops and restarts+resumes the activity.
 ANDROPKG_TEST_BACKGROUND=1 run background "HelloTest.*onRestart" $(apk hello)

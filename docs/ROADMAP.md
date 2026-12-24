@@ -49,7 +49,11 @@ These questions decided whether the approach could work at all.
 - ✅ Unmodified NDK libraries run: libc, libm, libdl, liblog, libandroid, libz, jnigraphics.
 - ✅ Libraries built for 4 KB pages are relaid out for 16 KB pages. Code addressing is fixed up
   (ADRP, ADR, literal loads) along with unwind tables.
-- ✅ EGL and GLES 2/3 for NativeActivity and `GLSurfaceView`.
+- ✅ EGL and GLES 2/3 for NativeActivity and `GLSurfaceView`. Who asks for ES 2 gets ES 3 with ES 2's
+  extensions, as from Android's drivers: ETC1 textures, textures of any size, half floats. Frames go
+  to the screen, to encoders and to `ImageReader`s on the GPU, without being read back.
+- ✅ `AHardwareBuffer`/`HardwareBuffer` on IOSurface: shared by Java, native code, bitmaps, the camera,
+  video decoders and OpenGL (EGL images).
 - ✅ What native code asks of the platform besides: `AChoreographer`, `ASensorManager`,
   `AImageDecoder`, system fonts, EGL fences, thermal state, networks, permissions.
 - ✅ Nearly all of bionic's public functions (POSIX and `timerfd` timers, C11 threads, `glob`,
@@ -128,6 +132,8 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ Playback controls on the lock screen and in Control Center (MediaSession → Now Playing).
 - ✅ Camera: Camera2 on AVCaptureSession (previews, YUV analysis, photos, focus, zoom, torch),
   "take a photo" intents on the iOS camera screen, saving to the gallery, and the photo picker.
+- ✅ `ImageWriter`, opaque (`PRIVATE`) images and `HardwareBufferRenderer`; copies of what is on the
+  screen: `PixelCopy`, `TextureView.getBitmap`.
 - ✅ The old `android.hardware.Camera` API (previews, NV21/YV12 callbacks, autofocus, photos).
 - ✅ Camera and video frames as OpenGL textures (`SurfaceTexture.updateTexImage`,
   `samplerExternalOES`), zero-copy on iOS; `GLUtils` and ETC1 textures.
@@ -206,7 +212,7 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ⏳ **A hardware renderer.** Record display lists on the UI thread and render them on a render
   thread on the GPU, as Android does.
 - ✅ **An encoder side.** `MediaCodec` encoders: H.264 and HEVC (VideoToolbox) from buffers,
-  images or a Surface, AAC and Opus. Frames drawn with OpenGL are still copied through memory.
+  images or a Surface, AAC and Opus. Frames drawn with OpenGL get there without a copy in memory.
 
 ## ⏳ Delivery
 

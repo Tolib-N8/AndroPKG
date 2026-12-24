@@ -155,6 +155,7 @@ TARGETS = [
                         f"{ANDROPKG}/runtime/graphics/window_jni.cc",
                         f"{ANDROPKG}/runtime/graphics/ime.cc",
                         f"{ANDROPKG}/runtime/graphics/ndk_graphics.cc",
+                        f"{ANDROPKG}/runtime/graphics/hardware_buffer.cc",
                         f"{ANDROPKG}/runtime/graphics/render_node_software.cc"],
          extra_includes=["frameworks/native/libs/ui/include_types", "frameworks/native/libs/ui/include",
                          "frameworks/native/include", "frameworks/native/libs/math/include",

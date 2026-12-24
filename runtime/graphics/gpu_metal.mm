@@ -159,7 +159,7 @@ void EndFrame(uint32_t* readback) {
   }  // @autoreleasepool
 }
 
-sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer) {
+sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer, bool alpha) {
   @autoreleasepool {
   std::lock_guard<std::recursive_mutex> g(Mutex());
   State& s = S();
@@ -179,7 +179,7 @@ sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer) {
   GrBackendTexture backend(w, h, GrMipmapped::kNo, info);
   // The CVMetalTexture (and the pixel buffer it keeps) lives until Skia is done with the image.
   return SkImage::MakeFromTexture(s.context.get(), backend, kTopLeft_GrSurfaceOrigin, kBGRA_8888_SkColorType,
-                                  kOpaque_SkAlphaType, nullptr,
+                                  alpha ? kPremul_SkAlphaType : kOpaque_SkAlphaType, nullptr,
                                   [](void* t) { CFRelease(static_cast<CVMetalTextureRef>(t)); }, tex);
   }  // @autoreleasepool
 }

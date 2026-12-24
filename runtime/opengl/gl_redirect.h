@@ -55,6 +55,8 @@
 #define glGetTexParameteriv bionic_glGetTexParameteriv
 #define glLinkProgram bionic_glLinkProgram
 #define glShaderSource bionic_glShaderSource
+#define glEGLImageTargetTexture2DOES bionic_glEGLImageTargetTexture2DOES
+#define glEGLImageTargetRenderbufferStorageOES bionic_glEGLImageTargetRenderbufferStorageOES
 #define glTexParameterf bionic_glTexParameterf
 #define glTexParameterfv bionic_glTexParameterfv
 #define glTexParameteri bionic_glTexParameteri
@@ -66,8 +68,19 @@
 #define glGetStringi bionic_glGetStringi
 #define glInvalidateFramebuffer bionic_glInvalidateFramebuffer
 #define glDiscardFramebufferEXT bionic_glDiscardFramebufferEXT
+#define glCompressedTexImage2D bionic_glCompressedTexImage2D
+#define glCompressedTexSubImage2D bionic_glCompressedTexSubImage2D
+#define glDrawBuffers bionic_glDrawBuffers
+#define glInvalidateSubFramebuffer bionic_glInvalidateSubFramebuffer
+#define glReadBuffer bionic_glReadBuffer
+#define glReadPixels bionic_glReadPixels
+#define glTexImage2D bionic_glTexImage2D
+#define glTexSubImage2D bionic_glTexSubImage2D
+#define glVertexAttribPointer bionic_glVertexAttribPointer
 #else
 #define glClearDepthf bionic_glClearDepthf
+#define glFinish bionic_glFinish
+#define glFlush bionic_glFlush
 #define glDepthRangef bionic_glDepthRangef
 #define glReleaseShaderCompiler bionic_glReleaseShaderCompiler
 #define glShaderBinary bionic_glShaderBinary

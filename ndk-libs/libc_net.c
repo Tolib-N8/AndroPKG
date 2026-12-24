@@ -178,22 +178,49 @@ static const char *fmt_addr(const struct sockaddr *sa, char *buf, size_t n) {
     return buf;
 }
 
+// Darwin's Unix sockets have no SOCK_SEQPACKET. Between two ends that are connected a datagram
+// socket does the same but for its end (packets_end), once its messages may be of any size.
+static int packets_type(int domain, int type) {
+    type &= 0xf;
+    return domain == AF_UNIX && type == SOCK_SEQPACKET ? SOCK_DGRAM : type;
+}
+static void packets_size(int fd, int domain, int type) {
+    int size = 256 * 1024;
+    if (domain != AF_UNIX || (type & 0xf) != SOCK_SEQPACKET) return;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size);
+}
+// The other end was closed: an error for Darwin's datagram pairs, no more data for Linux's packets.
+static ssize_t packets_end(int fd, ssize_t r) {
+    if (r >= 0 || errno != ECONNRESET) return r;
+    int type = 0;
+    socklen_t l = sizeof type, sl = sizeof(struct sockaddr_storage);
+    struct sockaddr_storage ss;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l) == 0 && type == SOCK_DGRAM &&
+        getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 && ss.ss_family == AF_UNIX) return 0;
+    errno = ECONNRESET;
+    return r;
+}
+ssize_t ndk_packets_end(int fd, ssize_t r) { return packets_end(fd, r); }  // (read, readv)
+
 NDK_EXPORT int bionic_socket(int family, int type, int protocol) {
     int df = family_to_darwin(family);
     if (df < 0) return fail(97);  // EAFNOSUPPORT (netlink, packet)
-    int fd = socket(df, type & 0xf, protocol);
+    int fd = socket(df, packets_type(df, type), protocol);
     if (fd < 0) RET(fd);
     no_sigpipe(fd);
+    packets_size(fd, df, type);
     return apply_fd_flags(fd, type & L_SOCK_NONBLOCK, type & L_SOCK_CLOEXEC);
 }
 
 NDK_EXPORT int bionic_socketpair(int family, int type, int protocol, int sv[2]) {
     int df = family_to_darwin(family);
     if (df < 0) return fail(97);
-    int r = socketpair(df, type & 0xf, protocol, sv);
+    int r = socketpair(df, packets_type(df, type), protocol, sv);
     if (r < 0) RET(r);
     for (int i = 0; i < 2; i++) {
         no_sigpipe(sv[i]);
+        packets_size(sv[i], df, type);
         apply_fd_flags(sv[i], type & L_SOCK_NONBLOCK, type & L_SOCK_CLOEXEC);
     }
     return 0;
@@ -400,7 +427,7 @@ static ssize_t net_io(const char *op, int fd, ssize_t r) {
     return r;
 }
 NDK_EXPORT ssize_t bionic_send(int fd, const void *b, size_t n, int flags) { RET(net_io("send", fd, send(fd, b, n, msg_to_darwin(flags)))); }
-NDK_EXPORT ssize_t bionic_recv(int fd, void *b, size_t n, int flags) { RET(net_io("recv", fd, recv(fd, b, n, msg_to_darwin(flags)))); }
+NDK_EXPORT ssize_t bionic_recv(int fd, void *b, size_t n, int flags) { RET(net_io("recv", fd, packets_end(fd, recv(fd, b, n, msg_to_darwin(flags))))); }
 NDK_EXPORT ssize_t bionic___recvfrom_chk(int fd, void *b, size_t n, size_t blen, int flags, void *addr, socklen_t *len);
 NDK_EXPORT ssize_t bionic___sendto_chk(int fd, const void *b, size_t n, size_t blen, int flags, const void *addr, socklen_t len);
 
@@ -414,7 +441,7 @@ NDK_EXPORT ssize_t bionic_sendto(int fd, const void *b, size_t n, int flags, con
 NDK_EXPORT ssize_t bionic_recvfrom(int fd, void *b, size_t n, int flags, void *addr, socklen_t *len) {
     struct sockaddr_storage ss;
     socklen_t sl = sizeof ss;
-    ssize_t r = recvfrom(fd, b, n, msg_to_darwin(flags), addr ? (struct sockaddr *)&ss : NULL, addr ? &sl : NULL);
+    ssize_t r = packets_end(fd, recvfrom(fd, b, n, msg_to_darwin(flags), addr ? (struct sockaddr *)&ss : NULL, addr ? &sl : NULL));
     if (r < 0) RET(r);
     if (addr && len) {
         if (sl > 0) addr_to_linux((struct sockaddr *)&ss, addr, len);
@@ -440,6 +467,55 @@ typedef struct {
     int flags;
 } l_msghdr;
 
+// Control messages: descriptors sent to the other end (SCM_RIGHTS), the only ones both know.
+// Linux's header has a size_t length and is aligned to 8, Darwin's has a 32-bit one and 4.
+typedef struct { size_t len; int level, type; } l_cmsghdr;
+#define L_CMSG_ALIGN(n) (((n) + 7) & ~(size_t)7)
+enum { MAX_RIGHTS = 253 };  // (SCM_MAX_FD)
+
+static socklen_t rights_to_darwin(const l_msghdr *m, char *out, size_t cap) {
+    socklen_t used = 0;
+    const char *p = m->control, *end = p ? p + m->controllen : NULL;
+    while (p && (size_t)(end - p) >= sizeof(l_cmsghdr)) {
+        const l_cmsghdr *c = (const l_cmsghdr *)p;
+        if (c->len < sizeof *c || c->len > (size_t)(end - p)) break;
+        size_t n = c->len - sizeof *c;
+        if (c->level == 1 && c->type == 1 && used + CMSG_SPACE(n) <= cap) {
+            struct cmsghdr *d = (struct cmsghdr *)(out + used);
+            d->cmsg_len = (socklen_t)CMSG_LEN(n);
+            d->cmsg_level = SOL_SOCKET;
+            d->cmsg_type = SCM_RIGHTS;
+            memcpy(CMSG_DATA(d), c + 1, n);
+            used += CMSG_SPACE(n);
+        }
+        if (L_CMSG_ALIGN(c->len) >= (size_t)(end - p)) break;
+        p += L_CMSG_ALIGN(c->len);
+    }
+    return used;
+}
+static void rights_to_linux(struct msghdr *d, l_msghdr *m, bool cloexec) {
+    size_t used = 0;
+    for (struct cmsghdr *c = d->msg_controllen ? CMSG_FIRSTHDR(d) : NULL; c; c = CMSG_NXTHDR(d, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        int *fds = (int *)CMSG_DATA(c);
+        size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        size_t room = m->control && m->controllen >= used + sizeof(l_cmsghdr)
+                          ? (m->controllen - used - sizeof(l_cmsghdr)) / sizeof(int) : 0;
+        for (size_t i = room; i < n; i++) close(fds[i]);  // no room for them, as Linux does
+        if (n > room) {
+            n = room;
+            d->msg_flags |= MSG_CTRUNC;
+        }
+        if (!n) continue;
+        l_cmsghdr *l = (l_cmsghdr *)((char *)m->control + used);
+        *l = (l_cmsghdr){sizeof *l + n * sizeof(int), 1, 1};
+        memcpy(l + 1, fds, n * sizeof(int));
+        if (cloexec) for (size_t i = 0; i < n; i++) fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+        used += L_CMSG_ALIGN(l->len);
+    }
+    m->controllen = used < m->controllen ? used : m->controllen;
+}
+
 NDK_EXPORT ssize_t bionic_sendmsg(int fd, const l_msghdr *m, int flags) {
     struct sockaddr_storage ss;
     struct msghdr d = {0};
@@ -450,7 +526,10 @@ NDK_EXPORT ssize_t bionic_sendmsg(int fd, const l_msghdr *m, int flags) {
         d.msg_namelen = (socklen_t)sl;
     }
     d.msg_iov = m->iov;
-    d.msg_iovlen = (int)m->iovlen;  // (control messages are not carried: SCM_RIGHTS & co)
+    d.msg_iovlen = (int)m->iovlen;
+    _Alignas(8) char control[CMSG_SPACE(MAX_RIGHTS * sizeof(int))];
+    d.msg_controllen = rights_to_darwin(m, control, sizeof control);
+    if (d.msg_controllen) d.msg_control = control;
     RET(sendmsg(fd, &d, msg_to_darwin(flags)));
 }
 NDK_EXPORT ssize_t bionic_recvmsg(int fd, l_msghdr *m, int flags) {
@@ -460,13 +539,16 @@ NDK_EXPORT ssize_t bionic_recvmsg(int fd, l_msghdr *m, int flags) {
     d.msg_namelen = m->name ? sizeof ss : 0;
     d.msg_iov = m->iov;
     d.msg_iovlen = (int)m->iovlen;
-    ssize_t r = recvmsg(fd, &d, msg_to_darwin(flags));
+    _Alignas(8) char control[CMSG_SPACE(MAX_RIGHTS * sizeof(int))];
+    d.msg_control = control;
+    d.msg_controllen = sizeof control;
+    ssize_t r = packets_end(fd, recvmsg(fd, &d, msg_to_darwin(flags)));
     if (r < 0) RET(r);
+    rights_to_linux(&d, m, flags & 0x40000000);  // MSG_CMSG_CLOEXEC
     if (m->name) {
         if (d.msg_namelen > 0) addr_to_linux((struct sockaddr *)&ss, m->name, &m->namelen);
         else m->namelen = 0;
     }
-    m->controllen = 0;
     m->flags = msg_to_linux(d.msg_flags);
     return r;
 }

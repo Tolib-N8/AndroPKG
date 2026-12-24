@@ -33,6 +33,9 @@
 #include "android_os_MessageQueue.h"
 #include "gpu_metal.h"
 #include "ime.h"
+#include "GraphicsJNI.h"
+#include "hardware_buffer.h"
+#include <android/hardware_buffer_jni.h>
 #include "surface_consumer.h"
 #include "web_layers.h"
 #include <CoreVideo/CoreVideo.h>
@@ -239,7 +242,9 @@ struct WindowSurface {
   // `gpuFrame`. A canvas in memory copies from it directly instead of reading the GPU back.
   sk_sp<SkImage> videoImage;
   CVPixelBufferRef videoBuffer = nullptr;
-  void SetVideoBuffer(CVPixelBufferRef pb) {
+  bool videoAlpha = false;  // its alpha counts (drawn with OpenGL)
+  void SetVideoBuffer(CVPixelBufferRef pb, bool alpha = false) {
+    videoAlpha = alpha;
     if (pb) CVPixelBufferRetain(pb);
     if (videoBuffer) CVPixelBufferRelease(videoBuffer);
     videoBuffer = pb;
@@ -266,6 +271,8 @@ struct WindowSurface {
   struct Texture* texture = nullptr;
   // ...and OpenGL reads them (updateTexImage): Skia needs no image of them.
   std::atomic<bool> toGl{false};
+  // A window's or an opaque TextureView's: what is drawn with alpha hides what is under it all the same.
+  std::atomic<bool> opaque{true};
   bool gpuLocked = false;  // lockCanvas gave out `gpu`'s back buffer
   // An ImageReader's surface (surface_consumer.h): frames go to `consumer`; no window shows them.
   bool isConsumer = false;
@@ -367,11 +374,13 @@ struct Layer {  // SurfaceControl
   bool cropped = false;
   SkIRect crop = SkIRect::MakeEmpty();  // in the layer's own coordinates
   int destW = 0, destH = 0;            // setDestinationFrame / setGeometry: buffer scaled to this
+  bool opaque = false;
   WindowSurface* Surface() {
     if (!surface) {
       surface = new WindowSurface;
       surface->width = width;
       surface->height = height;
+      surface->opaque = opaque || parent == nullptr;
     }
     return surface;
   }
@@ -417,6 +426,7 @@ jlong sc_create(JNIEnv* env, jclass, jobject /*session*/, jstring name, jint w, 
   layer->height = h;
   layer->parent = Ptr<Layer>(parent);
   layer->hidden = (flags & 0x4) != 0;  // SurfaceControl.HIDDEN
+  layer->opaque = (flags & 0x400) != 0;  // SurfaceControl.OPAQUE
   {
     std::lock_guard<std::mutex> g(gWmLock);
     gLayers.insert(layer);
@@ -445,6 +455,10 @@ void tx_reparent(JNIEnv*, jclass, jlong, jlong sc, jlong parent) { TX_LAYER(sc);
 void tx_setFlags(JNIEnv*, jclass, jlong, jlong sc, jint flags, jint mask) {
   TX_LAYER(sc);
   if (mask & 0x1) l->hidden = (flags & 0x1) != 0;  // SURFACE_HIDDEN
+  if (mask & 0x2) {                                // SURFACE_OPAQUE
+    l->opaque = (flags & 0x2) != 0;
+    if (l->surface) l->surface->opaque = l->opaque || l->parent == nullptr;
+  }
 }
 void tx_setAlpha(JNIEnv*, jclass, jlong, jlong sc, jfloat a) { TX_LAYER(sc); l->alpha = a; }
 void tx_setWindowCrop(JNIEnv*, jclass, jlong, jlong sc, jint left, jint top, jint right, jint bottom) {
@@ -496,7 +510,11 @@ jobject bbq_getSurface(JNIEnv* env, jclass, jlong ptr, jboolean) {
 }
 void bbq_update(JNIEnv*, jclass, jlong ptr, jlong sc, jlong w, jlong h, jint /*format*/) {
   WindowSurface* s = Ptr<Bbq>(ptr)->surface;
-  if (sc != 0) Ptr<Layer>(sc)->surface = s;  // the window's frames come from this queue
+  if (sc != 0) {
+    auto* l = Ptr<Layer>(sc);
+    l->surface = s;  // the window's frames come from this queue
+    s->opaque = l->opaque || l->parent == nullptr;
+  }
   std::lock_guard<std::mutex> g(s->lock);
   s->width = static_cast<int>(w);
   s->height = static_cast<int>(h);
@@ -665,8 +683,82 @@ extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_pix
   PostFrame(s);
 }
 
+extern "C" __attribute__((visibility("default"))) bool andropkg_window_keeps_alpha(void* window) {
+  auto* s = static_cast<WindowSurface*>(window);
+  if (s->isConsumer) return s->format == 1 /* RGBA_8888 */;
+  return s->toGl || !s->opaque;
+}
+
+extern "C" __attribute__((visibility("default"))) void andropkg_window_post_gl_frame(void* window, void* pixel_buffer) {
+  auto* s = static_cast<WindowSurface*>(window);
+  auto pb = static_cast<CVPixelBufferRef>(pixel_buffer);
+  if (s == nullptr || pb == nullptr) return;
+  bool alpha = andropkg_window_keeps_alpha(window);
+  int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
+  if (s->isConsumer) {
+    int64_t at;
+    {
+      std::lock_guard<std::mutex> g(s->lock);
+      at = std::exchange(s->nextTimestampNs, -1);
+    }
+    s->Consume({pb, nullptr, nullptr, 0, w, h, at, alpha});
+    return;
+  }
+  Dropped dropped;
+  sk_sp<SkImage> image = andropkg_gpu::Enabled() && !s->toGl ? andropkg_gpu::ImageFromPixelBuffer(pb, alpha) : nullptr;
+  if (!image && !s->toGl) return;
+  {
+    std::lock_guard<std::mutex> g(s->lock);
+    dropped.Take(s);
+    s->videoImage = image;
+    s->gpuFrame = std::move(image);
+    s->SetVideoBuffer(pb, alpha);
+    s->placement = {};
+    s->timestampNs = std::exchange(s->nextTimestampNs, -1);
+    s->drawnW = s->width > 0 ? s->width : w;
+    s->drawnH = s->height > 0 ? s->height : h;
+    s->frames++;
+  }
+  PostFrame(s);
+}
+// Whether the function above can show frames (egl.m reads them back otherwise).
+extern "C" __attribute__((visibility("default"))) bool andropkg_window_takes_gl_frames(void* window) {
+  auto* s = static_cast<WindowSurface*>(window);
+  return s->isConsumer || s->toGl || andropkg_gpu::Enabled();
+}
+
+extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_rgba(int64_t surface, const void* pixels,
+                                                                                size_t stride, int w, int h,
+                                                                                int64_t timestamp_ns) {
+  auto* s = reinterpret_cast<WindowSurface*>(surface);
+  if (s == nullptr || pixels == nullptr || w <= 0 || h <= 0) return;
+  auto copy = [&](std::vector<uint32_t>* to) {
+    to->resize(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; y++) {
+      memcpy(to->data() + static_cast<size_t>(y) * w, static_cast<const uint8_t*>(pixels) + y * stride, static_cast<size_t>(w) * 4);
+    }
+  };
+  if (s->isConsumer) {
+    std::vector<uint32_t> tight;
+    if (stride != static_cast<size_t>(w) * 4) copy(&tight);
+    s->Consume({nullptr, tight.empty() ? static_cast<const uint32_t*>(pixels) : tight.data(), nullptr, 0, w, h, timestamp_ns});
+    return;
+  }
+  {
+    Dropped dropped;
+    std::lock_guard<std::mutex> g(s->lock);
+    dropped.Take(s);
+    copy(&s->pixels);
+    s->Drawn();
+    s->timestampNs = timestamp_ns;
+    s->drawnW = w;
+    s->drawnH = h;
+  }
+  PostFrame(s);
+}
+
 // ---- camera frames and ImageReader (surface_consumer.h) -------------------------------------
-sk_sp<SkImage> RasterCopyOf(CVPixelBufferRef pb);
+sk_sp<SkImage> RasterCopyOf(CVPixelBufferRef pb, bool alpha = false);
 
 extern "C" __attribute__((visibility("default"))) void andropkg_surface_post_camera_frame(
     int64_t surface, void* pixel_buffer, int stream_w, int stream_h, int rotation, bool mirror, int64_t timestamp_ns) {
@@ -1667,7 +1759,10 @@ void ComposeLocked() {
         WindowSurface* s = w->layer->surface;
         {
           std::lock_guard<std::mutex> g(s->lock);
-          if (s->gpuFrame) {
+          if (s->gpuFrame && (s->gpuFrame->width() != s->drawnW || s->gpuFrame->height() != s->drawnH)) {
+            canvas->drawImageRect(s->gpuFrame, SkRect::MakeXYWH(w->sx, w->sy, s->drawnW, s->drawnH),  // (drawn by OpenGL at another size)
+                                  SkSamplingOptions(SkFilterMode::kLinear));
+          } else if (s->gpuFrame) {
             canvas->drawImage(s->gpuFrame, w->sx, w->sy);
           } else if (s->drawnW > 0 && s->pixels.size() >= static_cast<size_t>(s->drawnW) * s->drawnH) {
             SkBitmap bm;
@@ -2292,6 +2387,7 @@ void Swipe(float x, float y, float x2, float y2) {
 }
 
 extern "C" void andropkg_sensor_push(int type, const float* values, int count);
+extern "C" void andropkg_sensor_push_accuracy(int type, const float* values, int count, int accuracy);
 extern "C" void andropkg_media_command(const char* cmd, long long arg);
 extern "C" void andropkg_test_notify(const char* arg);
 
@@ -2323,7 +2419,6 @@ void RunTestScript(std::string script) {
       usleep(static_cast<useconds_t>(atoi(arg.c_str())) * 1000);
     } else if (op == "tap" && sscanf(arg.c_str(), "%f,%f", &x, &y) == 2) {
       Tap(x, y);
-extern "C" void andropkg_sensor_push_accuracy(int type, const float* values, int count, int accuracy);
     } else if (op == "web") {  // the touches that follow are as the host's at this point are ("web off")
       gTouchingWeb = sscanf(arg.c_str(), "%f,%f", &x, &y) == 2 ? WebAt(x, y) : nullptr;
       if (arg != "off") {
@@ -2384,6 +2479,14 @@ extern "C" void andropkg_sensor_push_accuracy(int type, const float* values, int
       InputDeviceChanged(arg.c_str());
     } else if (op == "accel" && sscanf(arg.c_str(), "%f,%f,%f", &x, &y, &x2) == 3) {
       PushAccel(x, y, x2, 400, false);
+    } else if (op == "sensor") {  // type v,v,... [accuracy]
+      int type = 0, n = 0, used = 0, accuracy = 3;
+      float v[16] = {};
+      const char* p = arg.c_str();
+      if (sscanf(p, "%d%n", &type, &used) == 1) p += used;
+      while (n < 16 && sscanf(p, n == 0 ? " %f%n" : ",%f%n", &v[n], &used) == 1) p += used, n++;
+      sscanf(p, " %d", &accuracy);
+      andropkg_sensor_push_accuracy(type, v, n, accuracy);
     } else if (op == "mediacmd") {
       size_t sp2 = arg.find(' ');
       std::string c = arg.substr(0, sp2);
@@ -2415,14 +2518,6 @@ extern "C" void andropkg_sensor_push_accuracy(int type, const float* values, int
       std::lock_guard<std::mutex> g(gLastFrameLock);
       int px = static_cast<int>(x), py = static_cast<int>(y);
       if (px >= 0 && py >= 0 && px < gLastW && py < gLastH) {
-    } else if (op == "sensor") {  // type v,v,... [accuracy]
-      int type = 0, n = 0, used = 0, accuracy = 3;
-      float v[16] = {};
-      const char* p = arg.c_str();
-      if (sscanf(p, "%d%n", &type, &used) == 1) p += used;
-      while (n < 16 && sscanf(p, n == 0 ? " %f%n" : ",%f%n", &v[n], &used) == 1) p += used, n++;
-      sscanf(p, " %d", &accuracy);
-      andropkg_sensor_push_accuracy(type, v, n, accuracy);
         uint32_t c = gLastFrame[static_cast<size_t>(py) * gLastW + px];  // RGBA in memory
         ALOGI("test: pixel %d,%d = %02x%02x%02x%s", px, py, c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff,
               c >> 24 == 0 ? " clear" : c >> 24 != 0xff ? " translucent" : "");  // (a web page is below)
@@ -2667,6 +2762,57 @@ jint hr_syncAndDraw(JNIEnv* env, jclass, jlong proxy, jlongArray, jint) {
 jobject hr_createHardwareBitmap(JNIEnv* env, jclass, jlong node, jint width, jint height) {
   return android::andropkg_render_node_bitmap(env, node, width, height);
 }
+
+// HardwareBufferRenderer: a RenderNode drawn into a HardwareBuffer, at once and in memory.
+struct BufferRenderer {
+  AHardwareBuffer* buffer;
+  jlong root;
+};
+jlong hbr_create(JNIEnv* env, jclass, jobject jbuffer, jlong root) {
+  AHardwareBuffer* b = AHardwareBuffer_fromHardwareBuffer(env, jbuffer);
+  if (!b) return 0;
+  AHardwareBuffer_acquire(b);
+  return reinterpret_cast<jlong>(new BufferRenderer{b, root});
+}
+void hbr_free(BufferRenderer* r) {
+  AHardwareBuffer_release(r->buffer);
+  delete r;
+}
+jlong hbr_finalizer(JNIEnv*, jclass) { return reinterpret_cast<jlong>(&hbr_free); }
+void hbr_light4(JNIEnv*, jclass, jlong, jfloat, jfloat, jfloat, jfloat) {}
+void hbr_light2(JNIEnv*, jclass, jlong, jfloat, jfloat) {}
+void hbr_destroyRoot(JNIEnv*, jclass, jlong) {}  // (the RenderNode is its Java object's)
+jint hbr_render(JNIEnv* env, jclass c, jlong renderer, jint transform, jint width, jint height, jlong colorSpace,
+                jobject callback) {
+  constexpr jint kSuccess = 0, kErrorUnknown = 1;  // HardwareBufferRenderer.RenderResult
+  auto* r = Ptr<BufferRenderer>(renderer);
+  AHardwareBuffer_Desc d;
+  AHardwareBuffer_describe(r->buffer, &d);
+  SkColorType type = d.format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM       ? kRGBA_8888_SkColorType
+                     : d.format == AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT ? kRGBA_F16_SkColorType
+                     : d.format == AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM  ? kRGBA_1010102_SkColorType
+                                                                             : kUnknown_SkColorType;
+  IOSurfaceRef memory = andropkg_hardware_buffer_surface(r->buffer);
+  jint status = kErrorUnknown;
+  if (type != kUnknown_SkColorType && memory && IOSurfaceLock(memory, 0, nullptr) == 0) {
+    SkBitmap pixels;
+    pixels.installPixels(SkImageInfo::Make(static_cast<int>(d.width), static_cast<int>(d.height), type, kPremul_SkAlphaType,
+                                           GraphicsJNI::getNativeColorSpace(colorSpace)),
+                         IOSurfaceGetBaseAddress(memory), IOSurfaceGetBytesPerRow(memory));
+    pixels.eraseColor(SK_ColorTRANSPARENT);
+    SkCanvas canvas(pixels);
+    if (transform == ANATIVEWINDOW_TRANSFORM_ROTATE_90) canvas.translate(static_cast<float>(d.width), 0), canvas.rotate(90);
+    if (transform == ANATIVEWINDOW_TRANSFORM_ROTATE_180) canvas.translate(static_cast<float>(d.width), static_cast<float>(d.height)), canvas.rotate(180);
+    if (transform == ANATIVEWINDOW_TRANSFORM_ROTATE_270) canvas.translate(0, static_cast<float>(d.height)), canvas.rotate(270);
+    canvas.clipRect(SkRect::MakeIWH(width, height));
+    android::andropkg_draw_render_node(&canvas, r->root);
+    IOSurfaceUnlock(memory, 0, nullptr);
+    status = kSuccess;
+  }
+  env->CallStaticVoidMethod(c, env->GetStaticMethodID(c, "invokeRenderCallback", "(Ljava/util/function/Consumer;II)V"), callback,
+                            jint(-1), status);  // (no fence: it is done)
+  return status;
+}
 }  // namespace
 
 namespace {
@@ -2678,7 +2824,7 @@ struct {
   jmethodID setListener;       // setOnFrameAvailableListener(OnFrameAvailableListener)
   jmethodID setDefaultSize;    // setDefaultBufferSize(int, int)
   jfieldID tvSurface, tvListener, tvUpdateListener, tvMatrix;  // TextureView.mSurface, ...
-  jfieldID tvUpdateLayer, tvUpdateSurface;  // booleans
+  jfieldID tvUpdateLayer, tvUpdateSurface, tvOpaque;  // booleans
   jfieldID tvNativeWindow;     // TextureView.mNativeWindow (lockCanvas' window: the texture's buffer)
   jmethodID onAvailable, onUpdated;  // SurfaceTextureListener.onSurfaceTextureAvailable, ...Updated
   jmethodID getWidth, getHeight;
@@ -2968,14 +3114,102 @@ jlong s_createFromSurfaceTexture(JNIEnv* env, jclass, jobject st) {
 // size (TextureView.getTextureLayer) and announced to the listener; then the latest frame is
 // drawn over the view's bounds, through setTransform's matrix.
 // A copy of a 32BGRA pixel buffer's pixels as a raster image.
-sk_sp<SkImage> RasterCopyOf(CVPixelBufferRef pb) {
+sk_sp<SkImage> RasterCopyOf(CVPixelBufferRef pb, bool alpha) {
   if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return nullptr;
   SkImageInfo info = SkImageInfo::Make((int)CVPixelBufferGetWidth(pb), (int)CVPixelBufferGetHeight(pb),
-                                       kBGRA_8888_SkColorType, kOpaque_SkAlphaType);
+                                       kBGRA_8888_SkColorType, alpha ? kPremul_SkAlphaType : kOpaque_SkAlphaType);
   sk_sp<SkImage> image = SkImage::MakeRasterCopy(
       SkPixmap(info, CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb)));
   CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
   return image;
+}
+
+// A surface's latest frame and how it is placed; null: none yet. `inMemory`: for a canvas in memory
+// (a view snapshot, a software layer), so a frame on the GPU is read back.
+sk_sp<SkImage> LatestFrame(WindowSurface* s, bool inMemory, WindowSurface::Placement* placement, Dropped* dropped) {
+  sk_sp<SkImage> image;
+  {
+    std::lock_guard<std::mutex> g(s->lock);
+    *placement = s->placement;
+    if (s->gpuFrame && inMemory && s->gpuFrame == s->videoImage && s->videoBuffer) {
+      image = RasterCopyOf(s->videoBuffer, s->videoAlpha);  // a video frame: its pixels are in memory already
+    } else if (s->gpuFrame) {
+      image = s->gpuFrame;
+    } else if (s->drawnW > 0 && s->pixels.size() >= static_cast<size_t>(s->drawnW) * s->drawnH) {
+      SkImageInfo info = SkImageInfo::Make(s->drawnW, s->drawnH, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
+      image = SkImage::MakeRasterCopy(SkPixmap(info, s->pixels.data(), static_cast<size_t>(s->drawnW) * 4));
+    }
+  }
+  if (image && image->isTextureBacked() && inMemory) {
+    sk_sp<SkImage> raster = andropkg_gpu::RasterImageOf(image);
+    dropped->Take(&image);
+    image = std::move(raster);
+  }
+  return image;
+}
+
+// A surface's latest frame scaled into a bitmap (over what it had). `src`: the part of it, in pixels.
+bool CopyFrameInto(const sk_sp<SkImage>& image, const WindowSurface::Placement& placement, int w, int h,
+                   const SkRect& src, const SkBitmap& to) {
+  if (to.drawsNothing() || src.isEmpty()) return false;
+  SkCanvas canvas(to);
+  canvas.clear(SK_ColorTRANSPARENT);
+  canvas.scale(to.width() / src.width(), to.height() / src.height());
+  canvas.translate(-src.fLeft, -src.fTop);
+  DrawPlaced(&canvas, image, placement, SkRect::MakeIWH(w, h), nullptr);
+  return true;
+}
+
+// PixelCopy: what a surface shows, without what lies over or under it (HardwareRenderer's
+// copySurfaceInto; results: PixelCopy.SUCCESS...). Of a size of its own: the request's bitmap,
+// or one it makes when told the size.
+void hr_copySurfaceInto(JNIEnv* env, jclass, jobject surface, jint left, jint top, jint right, jint bottom,
+                        jobject request) {
+  enum { kSuccess = 0, kSourceNoData = 3, kSourceInvalid = 4, kDestinationInvalid = 5 };
+  jclass cls = env->GetObjectClass(request);
+  static jmethodID destination = env->GetMethodID(cls, "getDestinationBitmap", "(II)J");
+  static jmethodID finished = env->GetMethodID(cls, "onCopyFinished", "(I)V");
+  int result = kSourceInvalid;
+  if (ANativeWindow* window = ANativeWindow_fromSurface(env, surface)) {
+    auto* s = reinterpret_cast<WindowSurface*>(window);
+    Dropped dropped;
+    WindowSurface::Placement placement;
+    sk_sp<SkImage> image = LatestFrame(s, true, &placement, &dropped);
+    result = kSourceNoData;
+    if (image) {
+      int w = image->width(), h = image->height();
+      if (placement.rotation % 180 != 0) std::swap(w, h);
+      SkRect src = SkRect::MakeLTRB(left, top, right, bottom);
+      if (src.isEmpty()) src = SkRect::MakeIWH(w, h);
+      SkBitmap to;
+      jlong bitmap = env->CallLongMethod(request, destination, static_cast<jint>(src.width()), static_cast<jint>(src.height()));
+      if (!env->ExceptionCheck() && bitmap != 0) android::bitmap::toBitmap(bitmap).getSkBitmap(&to);
+      result = src.intersect(SkRect::MakeIWH(w, h)) && CopyFrameInto(image, placement, w, h, src, to) ? kSuccess
+                                                                                                     : kDestinationInvalid;
+    }
+    ANativeWindow_release(window);
+  }
+  if (!env->ExceptionCheck()) env->CallVoidMethod(request, finished, result);
+}
+
+// TextureView.getBitmap(Bitmap) (made native like draw): the frame scaled to the bitmap, without
+// setTransform's matrix, as on Android.
+jobject tv_getBitmap(JNIEnv* env, jobject view, jobject bitmap) {
+  jobject st = bitmap ? env->GetObjectField(view, gTex.tvSurface) : nullptr;
+  if (!st) return bitmap;
+  Dropped dropped;
+  WindowSurface::Placement placement;
+  sk_sp<SkImage> image;
+  {
+    TextureRef t(env, st);
+    if (t) image = LatestFrame(t->surface, true, &placement, &dropped);
+  }
+  env->DeleteLocalRef(st);
+  if (!image) return bitmap;
+  SkBitmap to;
+  GraphicsJNI::getNativeBitmap(env, bitmap)->getSkBitmap(&to);
+  CopyFrameInto(image, placement, to.width(), to.height(), SkRect::MakeIWH(to.width(), to.height()), to);
+  return bitmap;
 }
 
 void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
@@ -2986,6 +3220,10 @@ void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
     st = env->NewObject(gTex.clazz, gTex.ctor, JNI_FALSE);
     if (env->ExceptionCheck() || st == nullptr) return;
     env->SetObjectField(view, gTex.tvSurface, st);
+    if (TextureRef made{env, st}) {
+      env->SetLongField(view, gTex.tvNativeWindow, reinterpret_cast<jlong>(made->surface));  // (lockCanvas)
+      made->surface->opaque = env->GetBooleanField(view, gTex.tvOpaque) != JNI_FALSE;
+    }
     env->CallVoidMethod(st, gTex.setDefaultSize, w, h);
     jobject update = env->GetObjectField(view, gTex.tvUpdateListener);
     env->CallVoidMethod(st, gTex.setListener, update);  // -> updateLayer(): invalidate on new frames
@@ -3008,6 +3246,7 @@ void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
     if (env->ExceptionCheck()) return;
   }
   TextureRef t(env, st);
+  if (t) t->surface->opaque = env->GetBooleanField(view, gTex.tvOpaque) != JNI_FALSE;
   if (env->GetBooleanField(view, gTex.tvUpdateLayer)) {  // a new frame (or size): applyUpdate
     env->SetBooleanField(view, gTex.tvUpdateLayer, JNI_FALSE);
     if (t) {  // (what the hardware renderer's updateTexImage does)
@@ -3031,30 +3270,9 @@ void tv_draw(JNIEnv* env, jobject view, jobject canvas) {
   SkCanvas* sk = android::andropkg_skcanvas_of(env, canvas);
   if (!t || !sk) return;
   Dropped dropped;
-  sk_sp<SkImage> image;
   WindowSurface::Placement placement;
-  bool inMemory = sk->recordingContext() == nullptr;
-  {
-    std::lock_guard<std::mutex> g(t->surface->lock);
-    WindowSurface* s = t->surface;
-    placement = s->placement;
-    if (s->gpuFrame && inMemory && s->gpuFrame == s->videoImage && s->videoBuffer) {
-      image = RasterCopyOf(s->videoBuffer);  // a video frame: its pixels are in memory already
-    } else if (s->gpuFrame) {
-      image = s->gpuFrame;
-    } else if (s->drawnW > 0 && s->pixels.size() >= static_cast<size_t>(s->drawnW) * s->drawnH) {
-      SkImageInfo info = SkImageInfo::Make(s->drawnW, s->drawnH, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
-      image = SkImage::MakeRasterCopy(SkPixmap(info, s->pixels.data(), static_cast<size_t>(s->drawnW) * 4));
-    }
-  }
+  sk_sp<SkImage> image = LatestFrame(t->surface, sk->recordingContext() == nullptr, &placement, &dropped);
   if (!image) return;
-  if (image->isTextureBacked() && inMemory) {
-    // A canvas in memory (a view snapshot, a software layer): read the GPU frame back first.
-    sk_sp<SkImage> raster = andropkg_gpu::RasterImageOf(image);
-    dropped.Take(&image);
-    if (!raster) return;
-    image = std::move(raster);
-  }
   sk->save();
   jobject matrix = env->GetObjectField(view, gTex.tvMatrix);
   if (matrix) {
@@ -3141,6 +3359,7 @@ void RegisterSurfaceTexture(JNIEnv* env) {
   gTex.tvMatrix = env->GetFieldID(tv, "mMatrix", "Landroid/graphics/Matrix;");
   gTex.tvNativeWindow = env->GetFieldID(tv, "mNativeWindow", "J");
   gTex.tvUpdateLayer = env->GetFieldID(tv, "mUpdateLayer", "Z");
+  gTex.tvOpaque = env->GetFieldID(tv, "mOpaque", "Z");
   gTex.tvUpdateSurface = env->GetFieldID(tv, "mUpdateSurface", "Z");
   jclass view = env->FindClass("android/view/View");
   gTex.getWidth = env->GetMethodID(view, "getWidth", "()I");
@@ -3152,6 +3371,7 @@ void RegisterSurfaceTexture(JNIEnv* env) {
   gTex.matrixNative = env->GetFieldID(matrix, "native_instance", "J");
   static const JNINativeMethod kTextureView[] = {
       {"draw", "(Landroid/graphics/Canvas;)V", reinterpret_cast<void*>(tv_draw)},
+      {"getBitmap", "(Landroid/graphics/Bitmap;)Landroid/graphics/Bitmap;", reinterpret_cast<void*>(tv_getBitmap)},
       {"nCreateNativeWindow", "(Landroid/graphics/SurfaceTexture;)V", reinterpret_cast<void*>(tv_createNativeWindow)},
       {"nDestroyNativeWindow", "()V", reinterpret_cast<void*>(tv_destroyNativeWindow)},
       {"nLockCanvas", "(JLandroid/graphics/Canvas;Landroid/graphics/Rect;)Z", reinterpret_cast<void*>(tv_lockCanvas)},
@@ -3165,11 +3385,14 @@ void RegisterSurfaceTexture(JNIEnv* env) {
 }
 }  // namespace
 
+void andropkg_register_hardware_buffer(JNIEnv* env);  // hardware_buffer.cc
+
 namespace android {
 int register_android_view_ThreadedRenderer(JNIEnv* env);
 int register_andropkg_software_render_node(JNIEnv* env);
 
 int register_andropkg_window(JNIEnv* env) {
+  andropkg_register_hardware_buffer(env);
   register_andropkg_software_render_node(env);
   ZeroFillNatives(env, "android/graphics/HardwareRenderer");
   register_android_view_ThreadedRenderer(env);  // the process-wide config natives, as before
@@ -3186,6 +3409,7 @@ int register_andropkg_window(JNIEnv* env) {
       M("nSetFrameCommitCallback", "(JLandroid/graphics/HardwareRenderer$FrameCommitCallback;)V", hr_setCommitCallback),
       M("nSetFrameCompleteCallback", "(JLandroid/graphics/HardwareRenderer$FrameCompleteCallback;)V", hr_setCompleteCallback),
       M("nCreateHardwareBitmap", "(JII)Landroid/graphics/Bitmap;", hr_createHardwareBitmap),
+      M("nCopySurfaceInto", "(Landroid/view/Surface;IIIILandroid/graphics/HardwareRenderer$CopyRequest;)V", hr_copySurfaceInto),
   };
   gRenderer.canvas = static_cast<jclass>(env->NewGlobalRef(env->FindClass("android/graphics/Canvas")));
   gRenderer.canvasCtor = env->GetMethodID(gRenderer.canvas, "<init>", "()V");
@@ -3195,6 +3419,16 @@ int register_andropkg_window(JNIEnv* env) {
   gRenderer.onComplete = env->GetMethodID(env->FindClass("android/graphics/HardwareRenderer$FrameCompleteCallback"),
                                           "onFrameComplete", "()V");
   REGISTER("android/graphics/HardwareRenderer", kHardwareRenderer);
+  static const JNINativeMethod kBufferRenderer[] = {
+      M("nCreateRootRenderNode", "()J", hr_createRootRenderNode),
+      M("nDestroyRootRenderNode", "(J)V", hbr_destroyRoot),
+      M("nCreateHardwareBufferRenderer", "(Landroid/hardware/HardwareBuffer;J)J", hbr_create),
+      M("nGetFinalizer", "()J", hbr_finalizer),
+      M("nRender", "(JIIIJLjava/util/function/Consumer;)I", hbr_render),
+      M("nSetLightAlpha", "(JFF)V", hbr_light2),
+      M("nSetLightGeometry", "(JFFFF)V", hbr_light4),
+  };
+  REGISTER("android/graphics/HardwareBufferRenderer", kBufferRenderer);
 
   for (const char* inert : {"android/view/SurfaceControl", "android/view/SurfaceSession",
                             "android/graphics/BLASTBufferQueue", "android/view/Surface",

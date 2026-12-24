@@ -95,9 +95,12 @@ EXPORT int AndroidBitmap_unlockPixels(JNIEnv* env, jobject jbitmap) {
   return ANDROID_BITMAP_RESULT_SUCCESS;
 }
 
-EXPORT int AndroidBitmap_getHardwareBuffer(JNIEnv*, jobject, AHardwareBuffer** out) {
-  if (out) *out = nullptr;
-  return ANDROID_BITMAP_RESULT_BAD_PARAMETER;  // no hardware bitmaps (software rendering)
+EXPORT int AndroidBitmap_getHardwareBuffer(JNIEnv* env, jobject jbitmap, AHardwareBuffer** out) {
+  if (env == nullptr || jbitmap == nullptr || out == nullptr) return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+  ABitmap* b = ABitmap_acquireBitmapFromJava(env, jbitmap);
+  *out = b ? ABitmap_getHardwareBuffer(b) : nullptr;  // (null: a mutable bitmap)
+  if (b) ABitmap_releaseRef(b);
+  return *out ? ANDROID_BITMAP_RESULT_SUCCESS : ANDROID_BITMAP_RESULT_BAD_PARAMETER;
 }
 
 // ---- ATrace (libandroid): no systrace here ---------------------------------------------------

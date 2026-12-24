@@ -34,17 +34,19 @@ class FrameConverter {
         return nullptr;
       }
     }
+    return Into(in, out_) ? out_ : nullptr;
+  }
+
+  // The same into a buffer of the caller's.
+  bool Into(CVPixelBufferRef in, CVPixelBufferRef out) {
     if (!transfer_) {
-      if (VTPixelTransferSessionCreate(nullptr, &transfer_) != noErr) return nullptr;
+      if (VTPixelTransferSessionCreate(nullptr, &transfer_) != noErr) return false;
       VTSessionSetProperty(transfer_, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Trim);
       VTSessionSetProperty(transfer_, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
     }
-    OSStatus st = VTPixelTransferSessionTransferImage(transfer_, in, out_);
-    if (st != noErr) {
-      NSLog(@"andropkg: frame conversion failed (%d)", (int)st);
-      return nullptr;
-    }
-    return out_;
+    OSStatus st = VTPixelTransferSessionTransferImage(transfer_, in, out);
+    if (st != noErr) NSLog(@"andropkg: frame conversion failed (%d)", (int)st);
+    return st == noErr;
   }
 
   static size_t Nv21Size(int w, int h) {
