@@ -161,7 +161,13 @@ static const RegJni kRegistrations[] = {
 
 }  // namespace android
 
+// The host (host-app/Sources/Runtime.h) looks functions up by name from its own threads, which
+// finds them while dyld is still at this library's static constructors.
+extern "C" __attribute__((visibility("default"))) int andropkg_runtime_ready;
+int andropkg_runtime_ready = 0;
+
 extern "C" jint JNI_OnLoad(JavaVM* vm, void*) {
+  __atomic_store_n(&andropkg_runtime_ready, 1, __ATOMIC_RELEASE);
   android::gVm = vm;
   JNIEnv* env = android::AndroidRuntime::getJNIEnv();
   // Plain-Java runs (no framework.jar on the boot classpath): nothing to register.

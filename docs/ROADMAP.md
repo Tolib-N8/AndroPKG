@@ -50,6 +50,11 @@ These questions decided whether the approach could work at all.
 - ✅ Libraries built for 4 KB pages are relaid out for 16 KB pages. Code addressing is fixed up
   (ADRP, ADR, literal loads) along with unwind tables.
 - ✅ EGL and GLES 2/3 for NativeActivity and `GLSurfaceView`.
+- ✅ What native code asks of the platform besides: `AChoreographer`, `ASensorManager`,
+  `AImageDecoder`, system fonts, EGL fences, thermal state, networks, permissions.
+- ✅ Nearly all of bionic's public functions (POSIX and `timerfd` timers, C11 threads, `glob`,
+  `getifaddrs`, wide text, `iconv`, resolver messages, ...). What iOS doesn't allow (processes,
+  terminals, other users) fails with Linux's error codes, as on a locked-down Android.
 - ✅ AAudio and OpenSL ES on Core Audio.
 
 ## ✅ M5: Media, web and delivery
@@ -153,6 +158,9 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ The phone itself, instead of empty answers: the clipboard (iOS's pasteboard, text, HTML,
   pictures), vibration and haptic feedback (Core Haptics), wake locks, "keep the screen on" and a
   window's brightness, the battery, power saving and thermal state.
+- ✅ Sensors on Core Motion's fusion: accelerometer, gyroscope, compass (with and without their
+  bias), gravity, linear acceleration, the rotation vectors, proximity, pressure and steps (these
+  two behind iOS's Motion & Fitness permission), for Java and native code, at the rates asked for.
 - ✅ The phone's settings as Android's: languages and region, time zone, 12/24 hours, dark mode,
   text size, bold text. A change reaches running apps as on Android (activities are created again
   or told, broadcasts). Per-app language (`LocaleManager`) and night mode (`UiModeManager`).

@@ -154,6 +154,7 @@ TARGETS = [
                         f"{ANDROPKG}/runtime/graphics/hwui_jni_pending.cc",
                         f"{ANDROPKG}/runtime/graphics/window_jni.cc",
                         f"{ANDROPKG}/runtime/graphics/ime.cc",
+                        f"{ANDROPKG}/runtime/graphics/ndk_graphics.cc",
                         f"{ANDROPKG}/runtime/graphics/render_node_software.cc"],
          extra_includes=["frameworks/native/libs/ui/include_types", "frameworks/native/libs/ui/include",
                          "frameworks/native/include", "frameworks/native/libs/math/include",
@@ -226,6 +227,7 @@ TARGETS = [
                # NDK libandroid pieces that only need androidfw (ndk-libs resolves them by name)
                "frameworks/base/native/android/asset_manager.cpp",
                "frameworks/base/native/android/configuration.cpp",
+               "frameworks/base/native/android/obb.cpp",
                # NativeActivity input: InputQueue JNI + AInputQueue/AInputEvent (libandroid)
                "frameworks/base/core/jni/android_view_InputQueue.cpp",
                "frameworks/base/native/android/input.cpp"],
@@ -234,6 +236,8 @@ TARGETS = [
                         f"{ANDROPKG}/runtime/android_runtime/sensor_jni.cc",
                         f"{ANDROPKG}/runtime/android_runtime/camera_metadata.cc",
                         f"{ANDROPKG}/runtime/android_runtime/ndk_android.cc",
+                        f"{ANDROPKG}/runtime/android_runtime/ndk_choreographer.cc",
+                        f"{ANDROPKG}/runtime/android_runtime/ndk_sensor.cc",
                         f"{ANDROPKG}/runtime/android_runtime/native_activity.cc",
                         f"{ANDROPKG}/runtime/android_runtime/system_properties.cc",
                         f"{ANDROPKG}/runtime/android_runtime/process_stubs.cc",

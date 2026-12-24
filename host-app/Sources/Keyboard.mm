@@ -4,6 +4,7 @@
 // each change, and gives it another text when the app has done something of its own
 // (runtime/graphics/ime.cc, dev.andropkg.system.HostIme). All of it on the main thread.
 #import "Keyboard.h"
+#import "Runtime.h"
 
 #include <dlfcn.h>
 
@@ -11,10 +12,6 @@
 
 #import "InputDevices.h"
 
-template <typename F>
-static F Runtime(const char* name) {
-  return reinterpret_cast<F>(dlsym(RTLD_DEFAULT, name));
-}
 static void Covers(int height) {
   if (auto f = Runtime<void (*)(int)>("andropkg_ime_covers")) f(height);
 }

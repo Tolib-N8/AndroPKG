@@ -22,6 +22,7 @@
 #import <objc/runtime.h>
 
 #import "Launcher.h"
+#import "Runtime.h"
 #import "SignInBrowser.h"
 
 // A request and what its screen needs. The screen holds it (Attach): however it goes away, the
@@ -89,7 +90,7 @@ static void Present(AndropkgRequest* request, UIViewController* screen) {
   if (self.answered) return;
   self.answered = YES;
   // (libandroid_runtime's, which the app loads at run time.)
-  auto picked = reinterpret_cast<void (*)(int, const char* const*, int)>(dlsym(RTLD_DEFAULT, "andropkg_media_picked"));
+  auto picked = Runtime<void (*)(int, const char* const*, int)>("andropkg_media_picked");
   if (!picked) return;
   NSUInteger n = strings.count;
   const char** c = static_cast<const char**>(calloc(n + 1, sizeof(char*)));

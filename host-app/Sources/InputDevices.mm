@@ -2,6 +2,7 @@
 // app: UIKey, UIPointer events and GameController become Android's key and motion events
 // (runtime/graphics/window_jni.cc). All of it on the main thread.
 #import "InputDevices.h"
+#import "Runtime.h"
 
 #import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
@@ -13,12 +14,6 @@
 #include <set>
 #include <string>
 #include <vector>
-
-// The runtime's functions: there once ART has loaded its libraries.
-template <typename F>
-static F Runtime(const char* name) {
-  return reinterpret_cast<F>(dlsym(RTLD_DEFAULT, name));
-}
 
 static void SendKey(int action, int code, int device, int source, int meta) {
   static auto send = Runtime<void (*)(int, int, int, int, int, int)>("andropkg_inject_device_key");

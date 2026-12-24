@@ -46,6 +46,7 @@ for app in "$root"/tests/apps/*/; do
       lname=$(basename "$lib")
       cxx=$(ls "$lib"*.cpp 2>/dev/null | head -1)
       cc="$NDK_BIN/aarch64-linux-android24-clang"; [ -n "$cxx" ] && cc="$NDK_BIN/aarch64-linux-android24-clang++"
+      [ -f "$lib/API34" ] && cc=$(echo "$cc" | sed 's/android24/android34/')  # API34 marker: newer functions of the NDK
       kind="-shared -Wl,-soname,lib$lname.so"
       [ -f "$lib/EXECUTABLE" ] && kind="-pie"  # an executable the app runs (shipped as lib<x>.so)
       extra=""  # GLUE marker: an android_native_app_glue NativeActivity; GLES marker: EGL/GLES 2+

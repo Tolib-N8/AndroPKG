@@ -2,10 +2,11 @@
 // main(). Output goes to stdout (devicectl --console) and to the screen.
 #import <UserNotifications/UserNotifications.h>
 #import "Launcher.h"
+#import "Runtime.h"
 #import "InputDevices.h"
 #import "Keyboard.h"
 #import "PhoneNetwork.h"
-#import <CoreMotion/CoreMotion.h>
+#import "Sensors.h"
 #import <QuartzCore/CAMetalLayer.h>
 #import <UIKit/UIGestureRecognizerSubclass.h>
 #import <UIKit/UIKit.h>
@@ -254,7 +255,7 @@ static UIInterfaceOrientationMask OrientationMask() {
 }
 
 static void ScreenTurned() {
-  if (auto f = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_display_turned"))) f();
+  if (auto f = Runtime<void (*)()>("andropkg_display_turned")) f();
 }
 
 @interface AndroidViewController : UIViewController
@@ -373,7 +374,7 @@ static NSString* PhoneSettings() {
 }
 
 static void PhoneChanged() {
-  auto tell = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "andropkg_phone_changed"));
+  auto tell = Runtime<void (*)(const char*)>("andropkg_phone_changed");
   if (!tell || !g_phone || getenv("ANDROPKG_TEST_PHONE")) return;
   NSString* now = PhoneSettings();
   if ([now isEqualToString:g_phone]) return;
@@ -437,11 +438,11 @@ static void DeviceTurned() {  // (main thread; again when the runtime is there)
     case UIDeviceOrientationLandscapeRight: rotation = 3; break;
     default: break;  // lying flat, upside down: as before
   }
-  if (auto f = reinterpret_cast<void (*)(int)>(dlsym(RTLD_DEFAULT, "andropkg_device_turned"))) f(rotation);
+  if (auto f = Runtime<void (*)(int)>("andropkg_device_turned")) f(rotation);
 }
 
 static void InstallRotation() {
-  auto set = reinterpret_cast<void (*)(void (*)(int, int, int))>(dlsym(RTLD_DEFAULT, "andropkg_set_turn_listener"));
+  auto set = Runtime<void (*)(void (*)(int, int, int))>("andropkg_set_turn_listener");
   if (!set) return;
   set(DisplayTurned);
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -450,65 +451,6 @@ static void InstallRotation() {
                                                      queue:nil usingBlock:^(NSNotification*) { DeviceTurned(); }];
     DeviceTurned();
   });
-}
-
-// ---- Sensors: CoreMotion -> android.hardware.SensorManager ----------------------------------
-// Started only while an app listens. iOS and Android share device axes (x right, y up, z out
-// of the screen); iOS reports acceleration in g along gravity, Android in m/s^2 against it.
-static CMMotionManager* g_motion;
-static NSOperationQueue* g_motion_queue;
-static void (*g_sensor_push)(int type, const float* values, int count);
-
-static void SensorToggle(int type, int enabled, int period_us) {
-  NSTimeInterval interval = MAX(period_us, 10000) / 1e6;  // SENSOR_DELAY_FASTEST (0) -> 100 Hz
-  dispatch_async(dispatch_get_main_queue(), ^{
-    switch (type) {
-      case 1:  // TYPE_ACCELEROMETER
-        if (!enabled) { [g_motion stopAccelerometerUpdates]; break; }
-        g_motion.accelerometerUpdateInterval = interval;
-        [g_motion startAccelerometerUpdatesToQueue:g_motion_queue withHandler:^(CMAccelerometerData* d, NSError*) {
-          if (!d) return;
-          const float g = 9.80665f;
-          float v[3] = {(float)-d.acceleration.x * g, (float)-d.acceleration.y * g, (float)-d.acceleration.z * g};
-          g_sensor_push(1, v, 3);
-        }];
-        break;
-      case 4:  // TYPE_GYROSCOPE (rad/s, same axes and sign)
-        if (!enabled) { [g_motion stopGyroUpdates]; break; }
-        g_motion.gyroUpdateInterval = interval;
-        [g_motion startGyroUpdatesToQueue:g_motion_queue withHandler:^(CMGyroData* d, NSError*) {
-          if (!d) return;
-          float v[3] = {(float)d.rotationRate.x, (float)d.rotationRate.y, (float)d.rotationRate.z};
-          g_sensor_push(4, v, 3);
-        }];
-        break;
-      case 2:  // TYPE_MAGNETIC_FIELD (microtesla)
-        if (!enabled) { [g_motion stopMagnetometerUpdates]; break; }
-        g_motion.magnetometerUpdateInterval = interval;
-        [g_motion startMagnetometerUpdatesToQueue:g_motion_queue withHandler:^(CMMagnetometerData* d, NSError*) {
-          if (!d) return;
-          float v[3] = {(float)d.magneticField.x, (float)d.magneticField.y, (float)d.magneticField.z};
-          g_sensor_push(2, v, 3);
-        }];
-        break;
-    }
-    Log([NSString stringWithFormat:@"sensor %d %@", type, enabled ? @"on" : @"off"]);
-  });
-}
-
-static void InstallSensors() {
-  using SetHost = void (*)(const int*, int, void (*)(int, int, int));
-  auto set_host = reinterpret_cast<SetHost>(dlsym(RTLD_DEFAULT, "andropkg_sensors_set_host"));
-  g_sensor_push = reinterpret_cast<void (*)(int, const float*, int)>(dlsym(RTLD_DEFAULT, "andropkg_sensor_push"));
-  if (!set_host || !g_sensor_push) return;
-  g_motion = [[CMMotionManager alloc] init];
-  g_motion_queue = [[NSOperationQueue alloc] init];
-  g_motion_queue.maxConcurrentOperationCount = 1;
-  std::vector<int> types;
-  if (g_motion.accelerometerAvailable) types.push_back(1);
-  if (g_motion.gyroAvailable) types.push_back(4);
-  if (g_motion.magnetometerAvailable) types.push_back(2);
-  set_host(types.data(), static_cast<int>(types.size()), SensorToggle);
 }
 
 static std::vector<std::string> g_extra_vm_options;  // e.g. -Dandropkg.nativeLibraryDir=...
@@ -584,21 +526,21 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
   Log([NSString stringWithFormat:@"VM started in %.0f ms", (CFAbsoluteTimeGetCurrent() - t0) * 1000]);
   // libandroid_runtime is loaded by now (Runtime::InitNativeMethods).
   using SetSink = void (*)(void (*)(const void*, int, int, int, void*), void*);
-  if (auto set_sink = reinterpret_cast<SetSink>(dlsym(RTLD_DEFAULT, "andropkg_set_frame_sink"))) {
+  if (auto set_sink = Runtime<SetSink>("andropkg_set_frame_sink")) {
     set_sink(FrameSink, nullptr);
   }
   if (GpuRendering()) {
-    if (auto set_layer = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "andropkg_set_metal_layer"))) {
+    if (auto set_layer = Runtime<void (*)(void*)>("andropkg_set_metal_layer")) {
       dispatch_async(dispatch_get_main_queue(), ^{
         if (g_metal_layer) set_layer((__bridge void*)g_metal_layer);
       });
     }
   }
-  g_inject_touch = reinterpret_cast<void (*)(int, float, float)>(dlsym(RTLD_DEFAULT, "andropkg_inject_touch"));
-  g_inject_pointer = reinterpret_cast<void (*)(int, int, float, float)>(dlsym(RTLD_DEFAULT, "andropkg_inject_pointer"));
-  g_inject_key = reinterpret_cast<void (*)(int, int)>(dlsym(RTLD_DEFAULT, "andropkg_inject_key"));
-  g_web_at = reinterpret_cast<void* (*)(float, float)>(dlsym(RTLD_DEFAULT, "andropkg_web_at"));
-  g_touching_web = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "andropkg_touching_web"));
+  g_inject_touch = Runtime<void (*)(int, float, float)>("andropkg_inject_touch");
+  g_inject_pointer = Runtime<void (*)(int, int, float, float)>("andropkg_inject_pointer");
+  g_inject_key = Runtime<void (*)(int, int)>("andropkg_inject_key");
+  g_web_at = Runtime<void* (*)(float, float)>("andropkg_web_at");
+  g_touching_web = Runtime<void (*)(void*)>("andropkg_touching_web");
 
   InstallSensors();
   InstallRotation();
@@ -719,13 +661,13 @@ extern "C" __attribute__((visibility("default"), used)) void andropkg_host_keep_
 
 // iOS app lifecycle -> the Android task (top activity paused+stopped / restarted+resumed).
 static void SetAppVisible(int visible) {
-  auto set = reinterpret_cast<void (*)(int)>(dlsym(RTLD_DEFAULT, "andropkg_app_visibility"));  // after ART is up
+  auto set = Runtime<void (*)(int)>("andropkg_app_visibility");  // after ART is up
   if (set) set(visible);
 }
 
 // Calls `use` with a function of the runtime's: at once, or when ART has loaded its libraries.
 static void WithRuntime(const char* name, void (^use)(void* function)) {
-  if (void* f = dlsym(RTLD_DEFAULT, name)) return use(f);
+  if (void* f = AndropkgRuntime(name)) return use(f);
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(),
                  ^{ WithRuntime(name, use); });
 }

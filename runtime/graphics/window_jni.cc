@@ -2323,6 +2323,7 @@ void RunTestScript(std::string script) {
       usleep(static_cast<useconds_t>(atoi(arg.c_str())) * 1000);
     } else if (op == "tap" && sscanf(arg.c_str(), "%f,%f", &x, &y) == 2) {
       Tap(x, y);
+extern "C" void andropkg_sensor_push_accuracy(int type, const float* values, int count, int accuracy);
     } else if (op == "web") {  // the touches that follow are as the host's at this point are ("web off")
       gTouchingWeb = sscanf(arg.c_str(), "%f,%f", &x, &y) == 2 ? WebAt(x, y) : nullptr;
       if (arg != "off") {
@@ -2414,6 +2415,14 @@ void RunTestScript(std::string script) {
       std::lock_guard<std::mutex> g(gLastFrameLock);
       int px = static_cast<int>(x), py = static_cast<int>(y);
       if (px >= 0 && py >= 0 && px < gLastW && py < gLastH) {
+    } else if (op == "sensor") {  // type v,v,... [accuracy]
+      int type = 0, n = 0, used = 0, accuracy = 3;
+      float v[16] = {};
+      const char* p = arg.c_str();
+      if (sscanf(p, "%d%n", &type, &used) == 1) p += used;
+      while (n < 16 && sscanf(p, n == 0 ? " %f%n" : ",%f%n", &v[n], &used) == 1) p += used, n++;
+      sscanf(p, " %d", &accuracy);
+      andropkg_sensor_push_accuracy(type, v, n, accuracy);
         uint32_t c = gLastFrame[static_cast<size_t>(py) * gLastW + px];  // RGBA in memory
         ALOGI("test: pixel %d,%d = %02x%02x%02x%s", px, py, c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff,
               c >> 24 == 0 ? " clear" : c >> 24 != 0xff ? " translucent" : "");  // (a web page is below)

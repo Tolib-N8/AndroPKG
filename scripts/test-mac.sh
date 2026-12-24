@@ -111,6 +111,29 @@ for want in "hello: n=42 d=2.50 hex=0x2a str=ok big=1099511627776" "callback: 36
 done
 grep -q "unimplemented NDK function" "$log/ndk.log" && fail "ndk: unimplemented function called" ndk
 echo "ok   ndk checks"
+# What native code asks the platform itself, and the sensors (a script moves them).
+scripts/prepare-native-libs.sh build/apps/native.apk build/android-root/data/app/native/lib macos >/dev/null
+ANDROPKG_TEST_SENSORS=1 ANDROPKG_TEST_SCRIPT="wait 1500; sensor 1 1,2,3; sensor 2 10,20,-30 1; sensor 8 5; sensor 11 0.1,0.2,0.3,0.9,-1; sensor 19 1234; sensor 18 1; sensor 1 4,5,6; wait 2000; sensor 1 7,8,9" \
+  run native "\[native\] done" $(apk native)
+for want in "java sensors 1 4 2 9 10 11 15 20 3 16 14 6 8w/1 19/1 18/3" "native sensors 15: .* mode=0 | proximity wakes=1 light=0" \
+    "native heard polled=1 | 1 n=2 4.00,5.00,6.00,3.00 version=1 | 11 n=1 0.10,0.20,0.30,0.90 version=1 | 19 n=1 steps=1234 version=1" \
+    "java heard 1 n=2 4.00,5.00,6.00 accuracy=3" "java heard 2 n=1 10.00,20.00,-30.00 accuracy=1" "java heard 19 n=1 1234.00" \
+    "late listener 5.00" "by callback polled=0 | 1 n=1 7.00,8.00,9.00" \
+    "frames frames=31 wrong=0 period ok=1 delayed=7 after 200ms=1 vsync=1 rate told=1 hz=60" \
+    "fences extension=1 without context=1 waited here=10 elsewhere=10 red=1 gl=0 egl=0x3000" \
+    "pictures compress=0 png=1 buffer=0 8x4 image/png fmt=1 srgb=1 animated=0 crop=0 stride=8 .* decode=0 pixel=ffff0000 | gif=0 animated=1 repeat=1 \[0 ff0000ff 50ms\] \[0 ffff0000 100ms\] end=ANDROID_IMAGE_DECODER_FINISHED junk=ANDROID_IMAGE_DECODER_UNSUPPORTED_FORMAT" \
+    "fonts some=1 all readable=1 bold: Roboto-Regular.ttf weight=700" \
+    "phone thermal=1 told=1 listeners=0,22,0 headroom=nan | permissions 0,0 internet=0 contacts=0 | hints rate=-1 session=0 | obb state=21 mounted=0 info=0" \
+    "networks handle=1 set=0 same=1 gai=0 family=2 socket=0 tag=0,0" \
+    "timers posix=0,0 ticks ok=1 value=7 left ok=1 stopped=1 | timerfd none=-1,1 woken=1 after ok=1 read=8,1 several=1 | itimer=0 alarms=1 left=1 Alarm clock" \
+    "threads count=4000 results=10 once=1 dtors=4 recursive=1 timed out=1" \
+    "texts a b o=out.txt o=value flag long300=3 ? rest,file1,file2,-n verbose=1 | getopt a -1 at 2 | glob \[0 g/a1.txt g/a2.txt\] \[0 g/a2.txt g/b.txt\] \[0 g/sub/c.txt\] \[0 g/sub/\] \[-3\] | nftw 0 c.txt:0@1 sub:3@0 | statx 0 dir=1 time=1 | regex 0 6-8 fnmatch=0 | iconv 0 160431 c16 4,-3 d83dde00 back 0,4 1" \
+    "system ifaddrs=0 loopback=1 v6=1 any=1 host_r=0 127.0.0.1 small=1 mmsg=2,2 one four 4 | ram ok=1 free ok=1 up=1 rss ok=1 cpu ok=1 cpus=1 api=34 target=34 props>5=1 fdsan=sqlite,1234 | vm=4 4242 bad=-1,1 mremap=kept memfd=4 abcd | wait=-1,1 spawn=1 trace=0 tty=-1,1 setuid=0,-1 | logged=2 min=1 info=0 error=1 | tree=3 fenv=1,1 ns=a.bc,1 b64=YWJj long=-1.00 ntohs=3412 wide=Ж-9"; do
+  grep -q "\[native\] $want" "$log/native.log" || fail "native: $want" native
+done
+grep -q "test: sensor 1 on 20000" "$log/native.log" && grep -q "test: sensor 1 off" "$log/native.log" || fail "native: sensors run as fast as asked, and stop" native
+grep -q "unimplemented NDK function" "$log/native.log" && fail "native: unimplemented function called" native
+echo "ok   native platform checks"
 # NativeActivity (android_native_app_glue): ANativeWindow software frames (RGB_565, scaled), AInputQueue.
 scripts/prepare-native-libs.sh build/apps/nativeact.apk build/android-root/data/app/nativeact/lib macos >/dev/null
 ANDROPKG_TEST_TAP=200,300 run nativeact "\[nat\] exit" $(apk nativeact)

@@ -13,8 +13,10 @@
 // framebuffer 0 is mapped onto it (glBindFramebuffer), and eglSwapBuffers reads it back into the
 // ANativeWindow (window_jni.cc), which posts the frame like any other window content.
 #include <TargetConditionals.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,7 +137,9 @@ typedef struct Context {
 #endif
     bool viewport_set;
     External *external;
+    struct Waiter *waiter;  // (fences)
 } Context;
+static void waiter_unref(struct Waiter *w);
 
 typedef struct Surface {
     const Config *cfg;
@@ -191,7 +195,8 @@ NDK_EXPORT const char *bionic_eglQueryString(EGLDisplay d, EGLint name) {
     case EGL_CLIENT_APIS: return "OpenGL_ES";
     case EGL_EXTENSIONS:
         return "EGL_KHR_create_context EGL_KHR_get_all_proc_addresses EGL_KHR_surfaceless_context "
-               "EGL_ANDROID_presentation_time EGL_KHR_no_config_context";
+               "EGL_ANDROID_presentation_time EGL_KHR_no_config_context EGL_KHR_fence_sync EGL_KHR_wait_sync "
+               "EGL_KHR_swap_buffers_with_damage";
     }
     t_error = EGL_BAD_PARAMETER;
     return NULL;
@@ -385,6 +390,7 @@ NDK_EXPORT EGLBoolean bionic_eglDestroyContext(EGLDisplay d, EGLContext context)
     CGLDestroyContext(ctx->cgl);
 #endif
     external_free(ctx->external);
+    waiter_unref(ctx->waiter);
     free(ctx);
     return EGL_TRUE;
 }
@@ -683,6 +689,172 @@ NDK_EXPORT EGLSurface bionic_eglCreatePixmapSurface(EGLDisplay d, EGLConfig c, E
     return EGL_NO_SURFACE;
 }
 NDK_EXPORT EGLint bionic_eglDupNativeFenceFDANDROID(EGLDisplay d, EGLSyncKHR s) { return -1; }
+
+// ---- fences (EGL_KHR_fence_sync, EGL 1.5): GL's own sync objects ---------------------------------
+// They belong to a share group. A thread without a context of it may wait for one too (frame
+// pacing libraries have a thread for that): it borrows a context made for waiting.
+#define FENCE_COMPLETE 0x9117  // GL_SYNC_GPU_COMMANDS_COMPLETE
+typedef struct {
+    void *(*fence)(GLenum, GLbitfield);
+    GLenum (*client_wait)(void *, GLbitfield, uint64_t);
+    void (*wait)(void *, GLbitfield, uint64_t);
+    void (*del)(void *);
+} SyncGl;
+static const SyncGl *sync_gl(int version) {
+    static SyncGl core, apple;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        core = (SyncGl){ndk_gl_proc("glFenceSync"), ndk_gl_proc("glClientWaitSync"), ndk_gl_proc("glWaitSync"),
+                        ndk_gl_proc("glDeleteSync")};
+        apple = (SyncGl){ndk_gl_proc("glFenceSyncAPPLE"), ndk_gl_proc("glClientWaitSyncAPPLE"),
+                         ndk_gl_proc("glWaitSyncAPPLE"), ndk_gl_proc("glDeleteSyncAPPLE")};
+    });
+    return version < 3 && apple.fence ? &apple : &core;  // (iOS: OpenGL ES 2 has them as an extension)
+}
+
+typedef struct Waiter {
+#if TARGET_OS_IPHONE
+    EAGLContext *gl;
+#else
+    CGLContextObj gl;
+#endif
+    pthread_mutex_t lock;  // one thread at a time has it
+    _Atomic int refs;      // the context's and its fences'
+} Waiter;
+static void waiter_unref(Waiter *w) {
+    if (!w || atomic_fetch_sub(&w->refs, 1) != 1) return;
+#if TARGET_OS_IPHONE
+    [w->gl release];
+#else
+    CGLDestroyContext(w->gl);
+#endif
+    pthread_mutex_destroy(&w->lock);
+    free(w);
+}
+
+typedef struct {
+    void *gl;
+    const SyncGl *f;
+    Waiter *waiter;
+    _Atomic bool signaled;
+} Fence;
+
+static EGLSyncKHR fence_new(EGLDisplay d, EGLenum type) {
+    if (!dpy_ok(d)) return EGL_NO_SYNC_KHR;
+    if (type != EGL_SYNC_FENCE_KHR) { t_error = EGL_BAD_ATTRIBUTE; return EGL_NO_SYNC_KHR; }
+    if (!t_ctx) { t_error = EGL_BAD_MATCH; return EGL_NO_SYNC_KHR; }
+    if (!t_ctx->waiter) {
+        Waiter *w = calloc(1, sizeof *w);
+#if TARGET_OS_IPHONE
+        w->gl = [[EAGLContext alloc] initWithAPI:t_ctx->eagl.API sharegroup:t_ctx->eagl.sharegroup];
+#else
+        CGLCreateContext(CGLGetPixelFormat(t_ctx->cgl), t_ctx->cgl, &w->gl);
+#endif
+        pthread_mutex_init(&w->lock, NULL);
+        atomic_store(&w->refs, 1);
+        t_ctx->waiter = w;
+    }
+    const SyncGl *f = sync_gl(t_ctx->version);
+    void *gl = f->fence ? f->fence(FENCE_COMPLETE, 0) : NULL;
+    if (!gl) { t_error = EGL_BAD_ALLOC; return EGL_NO_SYNC_KHR; }
+    glFlush();  // another thread's wait couldn't
+    Fence *s = calloc(1, sizeof *s);
+    s->gl = gl;
+    s->f = f;
+    s->waiter = t_ctx->waiter;
+    atomic_fetch_add(&s->waiter->refs, 1);
+    return (EGLSyncKHR)s;
+}
+
+// Runs with a context of the fence's group.
+static void with_fence(Fence *s, void (^what)(void)) {
+    Waiter *w = s->waiter;
+#if TARGET_OS_IPHONE
+    EAGLContext *mine = [EAGLContext currentContext];
+    if (mine && mine.sharegroup == w->gl.sharegroup) return what();
+    pthread_mutex_lock(&w->lock);
+    [EAGLContext setCurrentContext:w->gl];
+    what();
+    [EAGLContext setCurrentContext:mine];
+#else
+    CGLContextObj mine = CGLGetCurrentContext();
+    if (mine && CGLGetShareGroup(mine) == CGLGetShareGroup(w->gl)) return what();
+    pthread_mutex_lock(&w->lock);
+    CGLSetCurrentContext(w->gl);
+    what();
+    CGLSetCurrentContext(mine);
+#endif
+    pthread_mutex_unlock(&w->lock);
+}
+
+static EGLint fence_wait(Fence *s, uint64_t timeout) {
+    __block GLenum r = 0x911A;  // GL_ALREADY_SIGNALED
+    if (!s->signaled) with_fence(s, ^{ r = s->f->client_wait(s->gl, 1 /* flush */, timeout); });
+    if (r == 0x911A || r == 0x911C /* GL_CONDITION_SATISFIED */) {
+        s->signaled = true;
+        return EGL_CONDITION_SATISFIED_KHR;
+    }
+    return r == 0x911B ? EGL_TIMEOUT_EXPIRED_KHR : EGL_FALSE;
+}
+
+NDK_EXPORT EGLSyncKHR bionic_eglCreateSyncKHR(EGLDisplay d, EGLenum type, const EGLint *a) { return fence_new(d, type); }
+NDK_EXPORT EGLSync bionic_eglCreateSync(EGLDisplay d, EGLenum type, const EGLAttrib *a) { return fence_new(d, type); }
+NDK_EXPORT EGLBoolean bionic_eglDestroySyncKHR(EGLDisplay d, EGLSyncKHR sync) {
+    Fence *s = (Fence *)sync;
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s) return fail(EGL_BAD_PARAMETER);
+    with_fence(s, ^{ s->f->del(s->gl); });
+    waiter_unref(s->waiter);
+    free(s);
+    return EGL_TRUE;
+}
+NDK_EXPORT EGLBoolean bionic_eglDestroySync(EGLDisplay d, EGLSync s) { return bionic_eglDestroySyncKHR(d, s); }
+NDK_EXPORT EGLint bionic_eglClientWaitSyncKHR(EGLDisplay d, EGLSyncKHR s, EGLint flags, EGLTimeKHR timeout) {
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s) return fail(EGL_BAD_PARAMETER);
+    // (Apple's GL takes no endless wait: a long one, again and again.)
+    if (timeout != EGL_FOREVER_KHR) return fence_wait((Fence *)s, timeout);
+    EGLint r;
+    while ((r = fence_wait((Fence *)s, 1000000000ull)) == EGL_TIMEOUT_EXPIRED_KHR) {}
+    return r;
+}
+NDK_EXPORT EGLint bionic_eglClientWaitSync(EGLDisplay d, EGLSync s, EGLint flags, EGLTime timeout) {
+    return bionic_eglClientWaitSyncKHR(d, s, flags, timeout);
+}
+NDK_EXPORT EGLint bionic_eglWaitSyncKHR(EGLDisplay d, EGLSyncKHR sync, EGLint flags) {
+    Fence *s = (Fence *)sync;
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s) return fail(EGL_BAD_PARAMETER);
+    if (!t_ctx) return fail(EGL_BAD_MATCH);
+    if (!s->signaled) s->f->wait(s->gl, 0, ~0ull /* GL_TIMEOUT_IGNORED */);
+    return EGL_TRUE;
+}
+NDK_EXPORT EGLBoolean bionic_eglWaitSync(EGLDisplay d, EGLSync s, EGLint flags) {
+    return (EGLBoolean)bionic_eglWaitSyncKHR(d, s, flags);
+}
+static bool fence_attrib(EGLSyncKHR s, EGLint name, EGLAttrib *value) {
+    switch (name) {
+    case EGL_SYNC_TYPE_KHR: *value = EGL_SYNC_FENCE_KHR; return true;
+    case EGL_SYNC_CONDITION_KHR: *value = EGL_SYNC_PRIOR_COMMANDS_COMPLETE_KHR; return true;
+    case EGL_SYNC_STATUS_KHR:
+        *value = fence_wait((Fence *)s, 0) == EGL_CONDITION_SATISFIED_KHR ? EGL_SIGNALED_KHR : EGL_UNSIGNALED_KHR;
+        return true;
+    }
+    return false;
+}
+NDK_EXPORT EGLBoolean bionic_eglGetSyncAttribKHR(EGLDisplay d, EGLSyncKHR s, EGLint name, EGLint *value) {
+    EGLAttrib v;
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s || !value) return fail(EGL_BAD_PARAMETER);
+    if (!fence_attrib(s, name, &v)) return fail(EGL_BAD_ATTRIBUTE);
+    *value = (EGLint)v;
+    return EGL_TRUE;
+}
+NDK_EXPORT EGLBoolean bionic_eglGetSyncAttrib(EGLDisplay d, EGLSync s, EGLint name, EGLAttrib *value) {
+    if (!dpy_ok(d)) return EGL_FALSE;
+    if (!s || !value) return fail(EGL_BAD_PARAMETER);
+    return fence_attrib(s, name, value) ? EGL_TRUE : fail(EGL_BAD_ATTRIBUTE);
+}
 NDK_EXPORT EGLBoolean bionic_eglBindTexImage(EGLDisplay d, EGLSurface s, EGLint b) { return fail(EGL_BAD_MATCH); }
 NDK_EXPORT EGLBoolean bionic_eglReleaseTexImage(EGLDisplay d, EGLSurface s, EGLint b) { return fail(EGL_BAD_MATCH); }
 

@@ -14,6 +14,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 #include <wchar.h>
+#include <xlocale.h>
 
 #include "ndk_internal.h"
 
@@ -205,7 +206,7 @@ static int wide_v(wchar_t *out, size_t n, const wchar_t *wfmt, ndk_va *v) {
     uint64_t slots[128];
     char f[2048];
     ndk_printf_args(narrow, v, slots, 128, f, sizeof f);
-    return vswprintf(out, n, wfmt, (va_list)(void *)slots);
+    return vswprintf_l(out, n, ndk_utf8_locale(), wfmt, (va_list)(void *)slots);
 }
 NDK_EXPORT int bionic_swprintf(VA_PARAMS) { VA_START(v, 3); return wide_v((wchar_t *)x0, (size_t)x1, (const wchar_t *)x2, &v); }
 NDK_EXPORT int bionic_vswprintf(wchar_t *o, size_t n, const wchar_t *f, void *ap) {
@@ -213,6 +214,14 @@ NDK_EXPORT int bionic_vswprintf(wchar_t *o, size_t n, const wchar_t *f, void *ap
     ndk_va_from_list(&v, (ndk_aapcs_va_list *)ap, gr, fr, 8);
     return wide_v(o, n, f, &v);
 }
+static int put_wide(FILE *f, const wchar_t *fmt, ndk_va *v) {
+    extern int bionic_fputws(const wchar_t *s, FILE *f);
+    wchar_t b[4096];
+    int n = wide_v(b, 4096, fmt, v);
+    return n < 0 || bionic_fputws(b, f) < 0 ? -1 : n;
+}
+NDK_EXPORT int bionic_wprintf(VA_PARAMS) { VA_START(v, 1); return put_wide(stdout, (const wchar_t *)x0, &v); }
+NDK_EXPORT int bionic_fwprintf(VA_PARAMS) { VA_START(v, 2); return put_wide((FILE *)x0, (const wchar_t *)x1, &v); }
 NDK_EXPORT wint_t bionic_getwc(FILE *f) { extern wint_t bionic_fgetwc(FILE *); return bionic_fgetwc(f); }
 NDK_EXPORT wint_t bionic_ungetwc(wint_t c, FILE *f) { return ungetwc(c, f); }
 
@@ -364,6 +373,59 @@ NDK_EXPORT int bionic_sigprocmask(int how, const uint64_t *set, uint64_t *old) {
     return 0;
 }
 NDK_EXPORT int bionic_sigpending(uint64_t *set) { sigset_t d; sigpending(&d); from_darwin_set(&d, set); return 0; }
+// (sigset64_t is sigset_t on LP64.)
+NDK_EXPORT int bionic_sigemptyset64(uint64_t *set) { *set = 0; return 0; }
+NDK_EXPORT int bionic_sigfillset64(uint64_t *set) { *set = ~0ULL; return 0; }
+NDK_EXPORT int bionic_sigaddset64(uint64_t *set, int s) { return bionic_sigaddset(set, s); }
+NDK_EXPORT int bionic_sigdelset64(uint64_t *set, int s) { return bionic_sigdelset(set, s); }
+NDK_EXPORT int bionic_sigismember64(const uint64_t *set, int s) { return bionic_sigismember(set, s); }
+NDK_EXPORT int bionic_sigprocmask64(int how, const uint64_t *set, uint64_t *old) { return bionic_sigprocmask(how, set, old); }
+NDK_EXPORT int bionic_pthread_sigmask64(int how, const uint64_t *set, uint64_t *old) { return bionic_pthread_sigmask(how, set, old); }
+NDK_EXPORT int bionic_sigpending64(uint64_t *set) { return bionic_sigpending(set); }
+NDK_EXPORT int bionic_sigblock(int mask) { uint64_t s = (unsigned)mask, o; bionic_sigprocmask(0, &s, &o); return (int)o; }
+NDK_EXPORT int bionic_sigsetmask(int mask) { uint64_t s = (unsigned)mask, o; bionic_sigprocmask(2, &s, &o); return (int)o; }
+static int hold(int how, int sig) { uint64_t s = 0; return bionic_sigaddset(&s, sig) ? -1 : bionic_sigprocmask(how, &s, NULL); }
+NDK_EXPORT int bionic_sighold(int s) { return hold(0, s); }
+NDK_EXPORT int bionic_sigrelse(int s) { return hold(1, s); }
+NDK_EXPORT int bionic_sigignore(int s) { return bionic_signal(s, (void *)1) == (void *)-1 ? -1 : 0; }
+NDK_EXPORT int bionic_siginterrupt(int s, int flag) {
+    l_sigaction a;
+    if (bionic_sigaction(s, NULL, &a)) return -1;
+    a.flags = flag ? a.flags & ~0x10000000 : a.flags | 0x10000000;  // SA_RESTART
+    return bionic_sigaction(s, &a, NULL);
+}
+NDK_EXPORT int bionic_sigsuspend(const uint64_t *set) { sigset_t d = to_darwin_set(set); sigsuspend(&d); errno = 4; return -1; }
+NDK_EXPORT int bionic_sigsuspend64(const uint64_t *set) { return bionic_sigsuspend(set); }
+NDK_EXPORT int bionic_sigpause(int s) { uint64_t set; bionic_sigprocmask(2, NULL, &set); bionic_sigdelset(&set, s); return bionic_sigsuspend(&set); }
+NDK_EXPORT int bionic_sigwait(const uint64_t *set, int *sig) {
+    sigset_t d = to_darwin_set(set);
+    int ds, r = sigwait(&d, &ds);
+    if (r == 0) *sig = signal_to_linux(ds);
+    return ndk_errno_to_linux(r);
+}
+NDK_EXPORT int bionic_sigwait64(const uint64_t *set, int *sig) { return bionic_sigwait(set, sig); }
+NDK_EXPORT int bionic_sigtimedwait(const uint64_t *set, int *info, const struct timespec *timeout) {
+    int sig;
+    if (timeout) {  // (Darwin's sigwait has no timeout)
+        sigset_t want = to_darwin_set(set), have;
+        for (int64_t left = timeout->tv_sec * 1000000000LL + timeout->tv_nsec;; left -= 5000000) {
+            bool some = false;
+            sigpending(&have);
+            for (int s = 1; s < NSIG && !some; s++) some = sigismember(&want, s) && sigismember(&have, s);
+            if (some) break;
+            if (left <= 0) { errno = 11; return -1; }
+            usleep(5000);
+        }
+    }
+    int r = bionic_sigwait(set, &sig);
+    if (r) { errno = r; return -1; }
+    if (info) { memset(info, 0, 128); info[0] = sig; }  // siginfo_t
+    return sig;
+}
+NDK_EXPORT int bionic_sigtimedwait64(const uint64_t *set, int *info, const struct timespec *t) { return bionic_sigtimedwait(set, info, t); }
+NDK_EXPORT int bionic_sigwaitinfo(const uint64_t *set, int *info) { return bionic_sigtimedwait(set, info, NULL); }
+NDK_EXPORT int bionic_sigwaitinfo64(const uint64_t *set, int *info) { return bionic_sigtimedwait(set, info, NULL); }
+
 NDK_EXPORT int bionic_raise(int s) { int ds = ndk_signal_to_darwin(s); return ds ? raise(ds) : 0; }
 NDK_EXPORT int bionic_kill(int pid, int s) {
     if (pid != getpid() && pid != 0) { errno = 1; return -1; }  // EPERM: there are no other processes

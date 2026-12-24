@@ -5,6 +5,7 @@
 // (Google shows no sign-in page in browsers inside of apps. That is its decision: the browser says
 // what it is.)
 #import "SignInBrowser.h"
+#import "Runtime.h"
 
 #include <dlfcn.h>
 #import <WebKit/WebKit.h>
@@ -148,7 +149,7 @@ static NSArray<NSString*>* Watched() { return @[ @"estimatedProgress", @"URL", @
   // The runtime knows the app's links; it is asked off the main thread, for which it may wait itself.
   NSString* link = url.absoluteString;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    auto ask = reinterpret_cast<char* (*)(const char*)>(dlsym(RTLD_DEFAULT, "andropkg_sign_in_goes_to"));
+    auto ask = Runtime<char* (*)(const char*)>("andropkg_sign_in_goes_to");
     char* answer = ask ? ask(link.UTF8String) : nullptr;
     NSString* to = answer ? @(answer) : nil;
     free(answer);

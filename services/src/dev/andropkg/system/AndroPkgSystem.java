@@ -285,6 +285,7 @@ public final class AndroPkgSystem {
         try {
             android.system.Os.setenv("ANDROPKG_APP_DATA_HOST", hostData, true);
             android.system.Os.setenv("ANDROPKG_APP_DATA_PKG", appInfo.packageName, true);
+            android.system.Os.setenv("ANDROPKG_TARGET_SDK", String.valueOf(appInfo.targetSdkVersion), true);
         } catch (android.system.ErrnoException e) {
             throw new RuntimeException(e);
         }

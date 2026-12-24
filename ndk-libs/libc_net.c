@@ -7,8 +7,10 @@
 // interest list); an eventfd is a pipe whose read end is the fd (readable iff the counter is
 // non-zero) plus the counter.
 #include <arpa/inet.h>
+#include <arpa/nameser.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -16,6 +18,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <resolv.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
@@ -666,6 +669,7 @@ bool ndk_eventfd_nonblock(int fd, int set, int *flags) {
 void ndk_eventfd_close(int fd) {
     EventFd *e = eventfd_of(fd);
     if (!e) return;
+    ndk_timerfd_close(fd);
     pthread_mutex_lock(&g_eventfd_lock);
     g_eventfds[fd] = NULL;
     pthread_mutex_unlock(&g_eventfd_lock);
@@ -854,4 +858,307 @@ NDK_EXPORT int bionic_epoll_wait(int epfd, l_epoll_event *events, int max, int t
 }
 NDK_EXPORT int bionic_epoll_pwait(int epfd, l_epoll_event *events, int max, int timeout, const void *sigmask) {
     return bionic_epoll_wait(epfd, events, max, timeout);
+}
+
+// ---- libandroid's networks (android/multinetwork.h) ----------------------------------------------
+// iOS routes by itself and there is one network to choose: choosing it is all that can be done.
+static _Atomic uint64_t g_proc_network, g_proc_dns;
+NDK_EXPORT int bionic_android_setsocknetwork(uint64_t network, int fd) { return 0; }
+NDK_EXPORT int bionic_android_setprocnetwork(uint64_t network) { g_proc_network = network; return 0; }
+NDK_EXPORT int bionic_android_getprocnetwork(uint64_t *network) { *network = g_proc_network; return 0; }
+NDK_EXPORT int bionic_android_setprocdns(uint64_t network) { g_proc_dns = network; return 0; }
+NDK_EXPORT int bionic_android_getprocdns(uint64_t *network) { *network = g_proc_dns; return 0; }
+NDK_EXPORT int bionic_android_getaddrinfofornetwork(uint64_t network, const char *node, const char *service,
+                                                    const struct addrinfo *hints, struct addrinfo **res) {
+    return bionic_getaddrinfo(node, service, hints, res);
+}
+// Traffic counting per tag: nothing counts here.
+NDK_EXPORT int bionic_android_tag_socket(int fd, uint32_t tag) { return 0; }
+NDK_EXPORT int bionic_android_tag_socket_with_uid(int fd, uint32_t tag, uint32_t uid) { return 0; }
+NDK_EXPORT int bionic_android_untag_socket(int fd) { return 0; }
+
+// DNS questions of one's own: asked on a thread (libresolv), the answer waits in a socket.
+struct dns_question {
+    int fd;
+    int type, class;
+    size_t length;     // of a ready-made question
+    uint8_t *question;
+    char name[1025];
+};
+static void *ask_dns(void *arg) {
+    struct dns_question *q = arg;
+    struct { int32_t rcode; uint8_t answer[8192]; } *a = calloc(1, sizeof *a);
+    int n = q->question ? res_send(q->question, (int)q->length, a->answer, sizeof a->answer)
+                        : res_query(q->name, q->class, q->type, a->answer, sizeof a->answer);
+    if (n < 0 && !q->question && h_errno == HOST_NOT_FOUND) a->rcode = 3;  // NXDOMAIN
+    else a->rcode = n < 0 ? -110 /* ETIMEDOUT */ : a->answer[3] & 15;
+    if (n < 0) n = 0;
+    size_t size = sizeof a->rcode + (size_t)(n > (int)sizeof a->answer ? (int)sizeof a->answer : n);
+    for (size_t at = 0; at < size;) {
+        ssize_t w = write(q->fd, (char *)a + at, size - at);
+        if (w <= 0) break;
+        at += (size_t)w;
+    }
+    close(q->fd);
+    free(a);
+    free(q->question);
+    free(q);
+    return NULL;
+}
+static int start_dns(struct dns_question *q) {
+    int fds[2];
+    pthread_t t;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        free(q->question);
+        free(q);
+        return -24;  // EMFILE
+    }
+    int on = 1;
+    setsockopt(fds[1], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    q->fd = fds[1];
+    if (pthread_create(&t, NULL, ask_dns, q) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        free(q->question);
+        free(q);
+        return -11;  // EAGAIN
+    }
+    pthread_detach(t);
+    return fds[0];
+}
+NDK_EXPORT int bionic_android_res_nquery(uint64_t network, const char *name, int class, int type, uint32_t flags) {
+    if (!name || strlen(name) >= sizeof((struct dns_question *)0)->name) return -22;
+    struct dns_question *q = calloc(1, sizeof *q);
+    q->class = class;
+    q->type = type;
+    strcpy(q->name, name);
+    return start_dns(q);
+}
+NDK_EXPORT int bionic_android_res_nsend(uint64_t network, const uint8_t *msg, size_t length, uint32_t flags) {
+    if (!msg || length < 12 || length > 8192) return -22;
+    struct dns_question *q = calloc(1, sizeof *q);
+    q->question = malloc(length);
+    memcpy(q->question, msg, length);
+    q->length = length;
+    return start_dns(q);
+}
+NDK_EXPORT int bionic_android_res_nresult(int fd, int *rcode, uint8_t *answer, size_t size) {
+    int32_t code = 0;
+    uint8_t rest[8192];
+    size_t got = 0, n = 0;
+    ssize_t r;
+    while (got < sizeof code && (r = read(fd, (char *)&code + got, sizeof code - got)) > 0) got += (size_t)r;
+    while (got == sizeof code && n < sizeof rest && (r = read(fd, rest + n, sizeof rest - n)) > 0) n += (size_t)r;
+    close(fd);
+    if (got < sizeof code) return -5;  // EIO
+    if (code < 0) return code;
+    if (rcode) *rcode = code;
+    if (n > size) return -90;  // EMSGSIZE
+    memcpy(answer, rest, n);
+    return (int)n;
+}
+NDK_EXPORT void bionic_android_res_cancel(int fd) { close(fd); }
+
+// libc's own (resolv.h): the same BIND functions, under their Darwin names.
+NDK_EXPORT int bionic_res_init(void) { return res_init(); }
+NDK_EXPORT int bionic_res_query(const char *name, int class, int type, uint8_t *answer, int size) {
+    return res_query(name, class, type, answer, size);
+}
+NDK_EXPORT int bionic_res_search(const char *name, int class, int type, uint8_t *answer, int size) {
+    return res_search(name, class, type, answer, size);
+}
+NDK_EXPORT int bionic_res_mkquery(int op, const char *name, int class, int type, const uint8_t *data, int length,
+                                  const uint8_t *rr, uint8_t *out, int size) {
+    return res_mkquery(op, name, class, type, data, length, rr, out, size);
+}
+NDK_EXPORT int bionic_dn_expand(const uint8_t *msg, const uint8_t *end, const uint8_t *in, char *out, int size) {
+    return dn_expand(msg, end, in, out, size);
+}
+NDK_EXPORT int bionic_dn_comp(const char *in, uint8_t *out, int size, uint8_t **ptrs, uint8_t **last) {
+    return dn_comp(in, out, size, ptrs, last);
+}
+NDK_EXPORT int bionic_dn_skipname(const uint8_t *at, const uint8_t *end) { return dn_skipname(at, end); }
+
+// ---- interfaces: getifaddrs, names ----------------------------------------------------------------
+
+struct l_ifaddrs {
+    struct l_ifaddrs *next;
+    char *name;
+    unsigned flags;
+    void *addr, *netmask, *other;  // (sockaddrs in Linux's layout; `other`: broadcast or peer)
+    void *data;
+};
+struct ifaddrs_block {  // one allocation each
+    struct l_ifaddrs i;
+    uint8_t addr[28], netmask[28], other[28];
+    char name[IFNAMSIZ];
+};
+NDK_EXPORT int bionic_getifaddrs(struct l_ifaddrs **out) {
+    struct ifaddrs *all;
+    if (getifaddrs(&all) != 0) RET(-1);
+    struct l_ifaddrs *first = NULL, **last = &first;
+    for (struct ifaddrs *a = all; a; a = a->ifa_next) {
+        // (Addresses of the hardware, AF_LINK here, AF_PACKET there, are not for Android's apps either.)
+        if (!a->ifa_addr || (a->ifa_addr->sa_family != AF_INET && a->ifa_addr->sa_family != AF_INET6)) continue;
+        struct ifaddrs_block *b = calloc(1, sizeof *b);
+        socklen_t n = sizeof b->addr;
+        addr_to_linux(a->ifa_addr, b->addr, &n);
+        b->i.addr = b->addr;
+        if (a->ifa_netmask) {
+            struct sockaddr_storage m = {0};
+            memcpy(&m, a->ifa_netmask, a->ifa_netmask->sa_len < sizeof m ? a->ifa_netmask->sa_len : sizeof m);
+            m.ss_family = a->ifa_addr->sa_family;
+            n = sizeof b->netmask;
+            addr_to_linux((struct sockaddr *)&m, b->netmask, &n);
+            b->i.netmask = b->netmask;
+        }
+        if (a->ifa_dstaddr && a->ifa_flags & (IFF_BROADCAST | IFF_POINTOPOINT)) {
+            n = sizeof b->other;
+            addr_to_linux(a->ifa_dstaddr, b->other, &n);
+            b->i.other = b->other;
+        }
+        strlcpy(b->name, a->ifa_name, sizeof b->name);
+        b->i.name = b->name;
+        b->i.flags = (a->ifa_flags & 0x3ff) | (a->ifa_flags & IFF_MULTICAST ? 0x1000 : 0);  // (the lower ones are the same)
+        *last = &b->i;
+        last = &b->i.next;
+    }
+    freeifaddrs(all);
+    *out = first;
+    return 0;
+}
+NDK_EXPORT void bionic_freeifaddrs(struct l_ifaddrs *a) {
+    while (a) {
+        struct l_ifaddrs *next = a->next;
+        free(a);
+        a = next;
+    }
+}
+NDK_EXPORT unsigned bionic_if_nametoindex(const char *name) { unsigned r = if_nametoindex(name); if (!r) errno = 19; return r; }  // ENODEV
+NDK_EXPORT char *bionic_if_indextoname(unsigned i, char *name) { char *r = if_indextoname(i, name); if (!r) errno = 6; return r; }  // ENXIO
+NDK_EXPORT struct if_nameindex *bionic_if_nameindex(void) { return if_nameindex(); }
+NDK_EXPORT void bionic_if_freenameindex(struct if_nameindex *i) { if_freenameindex(i); }
+NDK_EXPORT const struct in6_addr bionic_in6addr_any = IN6ADDR_ANY_INIT, bionic_in6addr_loopback = IN6ADDR_LOOPBACK_INIT;
+
+// ---- several messages at once ----------------------------------------------------------------------
+
+typedef struct { l_msghdr hdr; unsigned len; } l_mmsghdr;
+NDK_EXPORT int bionic_sendmmsg(int fd, l_mmsghdr *m, unsigned n, int flags) {
+    for (unsigned i = 0; i < n; i++) {
+        ssize_t r = bionic_sendmsg(fd, &m[i].hdr, flags);
+        if (r < 0) return i ? (int)i : -1;
+        m[i].len = (unsigned)r;
+    }
+    return (int)n;
+}
+NDK_EXPORT int bionic_recvmmsg(int fd, l_mmsghdr *m, unsigned n, int flags, const struct timespec *timeout) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t end = timeout ? (now.tv_sec + timeout->tv_sec) * 1000000000LL + now.tv_nsec + timeout->tv_nsec : 0;
+    bool one = flags & 0x10000;  // MSG_WAITFORONE
+    flags &= ~0x10000;
+    for (unsigned i = 0; i < n; i++) {
+        ssize_t r = bionic_recvmsg(fd, &m[i].hdr, one && i ? flags | 0x40 : flags);  // MSG_DONTWAIT
+        if (r < 0) return i ? (int)i : -1;
+        m[i].len = (unsigned)r;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (timeout && now.tv_sec * 1000000000LL + now.tv_nsec >= end) return (int)i + 1;
+    }
+    return (int)n;
+}
+
+// ---- names, addresses, byte order ----------------------------------------------------------------------
+
+static int hostent_into(struct hostent *h, struct hostent *o, char *buf, size_t n, struct hostent **result, int *herr) {
+    *result = NULL;
+    if (!h) {
+        if (herr) *herr = h_errno;
+        return h_errno == TRY_AGAIN ? 11 : 2;  // EAGAIN, ENOENT
+    }
+    int names = 0, addrs = 0;
+    size_t text = strlen(h->h_name) + 1;
+    while (h->h_aliases && h->h_aliases[names]) text += strlen(h->h_aliases[names++]) + 1;
+    while (h->h_addr_list && h->h_addr_list[addrs]) addrs++;
+    size_t pad = -(uintptr_t)buf & 7;
+    if (pad + (size_t)(names + addrs + 2) * 8 + (size_t)(addrs * h->h_length) + text > n) return 34;  // ERANGE
+    char **p = (char **)(buf + pad), *at = (char *)(p + names + addrs + 2);
+    *o = *h;
+    o->h_aliases = p;
+    o->h_addr_list = p + names + 1;
+    for (int i = 0; i < addrs; i++, at += h->h_length) o->h_addr_list[i] = memcpy(at, h->h_addr_list[i], (size_t)h->h_length);
+    o->h_addr_list[addrs] = NULL;
+    for (int i = 0; i < names; i++) { o->h_aliases[i] = strcpy(at, h->h_aliases[i]); at += strlen(at) + 1; }
+    o->h_aliases[names] = NULL;
+    o->h_name = strcpy(at, h->h_name);
+    *result = o;
+    return 0;
+}
+static pthread_mutex_t g_hostent_lock = PTHREAD_MUTEX_INITIALIZER;
+NDK_EXPORT int bionic_gethostbyname2_r(const char *name, int af, struct hostent *o, char *buf, size_t n, struct hostent **result, int *herr) {
+    pthread_mutex_lock(&g_hostent_lock);
+    int r = hostent_into(bionic_gethostbyname2(name, af), o, buf, n, result, herr);
+    pthread_mutex_unlock(&g_hostent_lock);
+    return r;
+}
+NDK_EXPORT int bionic_gethostbyname_r(const char *name, struct hostent *o, char *buf, size_t n, struct hostent **result, int *herr) {
+    return bionic_gethostbyname2_r(name, L_AF_INET, o, buf, n, result, herr);
+}
+NDK_EXPORT int bionic_gethostbyaddr_r(const void *addr, socklen_t len, int type, struct hostent *o, char *buf, size_t n, struct hostent **result, int *herr) {
+    pthread_mutex_lock(&g_hostent_lock);
+    int r = hostent_into(bionic_gethostbyaddr(addr, len, type), o, buf, n, result, herr);
+    pthread_mutex_unlock(&g_hostent_lock);
+    return r;
+}
+NDK_EXPORT int *bionic___get_h_errno(void) { return &h_errno; }
+NDK_EXPORT uint32_t bionic_htonl(uint32_t v) { return __builtin_bswap32(v); }
+NDK_EXPORT uint32_t bionic_ntohl(uint32_t v) { return __builtin_bswap32(v); }
+NDK_EXPORT uint16_t bionic_htons(uint16_t v) { return __builtin_bswap16(v); }
+NDK_EXPORT uint16_t bionic_ntohs(uint16_t v) { return __builtin_bswap16(v); }
+NDK_EXPORT char *bionic_ether_ntoa_r(const uint8_t *a, char *b) {
+    snprintf(b, 18, "%02x:%02x:%02x:%02x:%02x:%02x", a[0], a[1], a[2], a[3], a[4], a[5]);
+    return b;
+}
+NDK_EXPORT char *bionic_ether_ntoa(const uint8_t *a) { static char b[18]; return bionic_ether_ntoa_r(a, b); }
+NDK_EXPORT uint8_t *bionic_ether_aton_r(const char *s, uint8_t *a) {
+    unsigned v[6];
+    if (sscanf(s, "%x:%x:%x:%x:%x:%x", v, v + 1, v + 2, v + 3, v + 4, v + 5) != 6) return NULL;
+    for (int i = 0; i < 6; i++) a[i] = (uint8_t)v[i];
+    return a;
+}
+NDK_EXPORT uint8_t *bionic_ether_aton(const char *s) { static uint8_t a[6]; return bionic_ether_aton_r(s, a); }
+
+// <arpa/nameser.h>: Darwin's resolver is the same BIND code, under names of its own.
+NDK_EXPORT unsigned bionic_ns_get16(const uint8_t *p) { return ns_get16(p); }
+NDK_EXPORT unsigned long bionic_ns_get32(const uint8_t *p) { return ns_get32(p); }
+NDK_EXPORT void bionic_ns_put16(unsigned v, uint8_t *p) { ns_put16((uint16_t)v, p); }
+NDK_EXPORT void bionic_ns_put32(unsigned long v, uint8_t *p) { ns_put32(v, p); }
+NDK_EXPORT uint16_t bionic__getshort(const uint8_t *p) { return (uint16_t)ns_get16(p); }
+NDK_EXPORT uint32_t bionic__getlong(const uint8_t *p) { return (uint32_t)ns_get32(p); }
+NDK_EXPORT void bionic___putshort(uint16_t v, uint8_t *p) { ns_put16(v, p); }
+NDK_EXPORT void bionic___putlong(uint32_t v, uint8_t *p) { ns_put32(v, p); }
+NDK_EXPORT int bionic_ns_initparse(const uint8_t *msg, int n, ns_msg *h) { RET(ns_initparse(msg, n, h)); }
+NDK_EXPORT int bionic_ns_skiprr(const uint8_t *p, const uint8_t *end, ns_sect s, int n) { RET(ns_skiprr(p, end, s, n)); }
+NDK_EXPORT int bionic_ns_parserr(ns_msg *h, ns_sect s, int n, ns_rr *rr) { RET(ns_parserr(h, s, n, rr)); }
+NDK_EXPORT int bionic_ns_msg_getflag(ns_msg h, int flag) { return ns_msg_getflag(h, flag); }
+NDK_EXPORT int bionic_ns_sprintrr(const ns_msg *h, const ns_rr *rr, const char *ctx, const char *origin, char *b, size_t n) { RET(ns_sprintrr(h, rr, ctx, origin, b, n)); }
+NDK_EXPORT int bionic_ns_format_ttl(unsigned long t, char *b, size_t n) { RET(ns_format_ttl(t, b, n)); }
+NDK_EXPORT int bionic_ns_name_ntop(const uint8_t *s, char *d, size_t n) { RET(ns_name_ntop(s, d, n)); }
+NDK_EXPORT int bionic_ns_name_pton(const char *s, uint8_t *d, size_t n) { RET(ns_name_pton(s, d, n)); }
+NDK_EXPORT int bionic_ns_name_unpack(const uint8_t *m, const uint8_t *e, const uint8_t *s, uint8_t *d, size_t n) { RET(ns_name_unpack(m, e, s, d, n)); }
+NDK_EXPORT int bionic_ns_name_pack(const uint8_t *s, uint8_t *d, int n, const uint8_t **p, const uint8_t **l) { RET(ns_name_pack(s, d, n, p, l)); }
+NDK_EXPORT int bionic_ns_name_uncompress(const uint8_t *m, const uint8_t *e, const uint8_t *s, char *d, size_t n) { RET(ns_name_uncompress(m, e, s, d, n)); }
+NDK_EXPORT int bionic_ns_name_compress(const char *s, uint8_t *d, size_t n, const uint8_t **p, const uint8_t **l) { RET(ns_name_compress(s, d, n, p, l)); }
+NDK_EXPORT int bionic_ns_name_skip(const uint8_t **p, const uint8_t *e) { RET(ns_name_skip(p, e)); }
+NDK_EXPORT int bionic_ns_samename(const char *a, const char *b) { RET(ns_samename(a, b)); }
+NDK_EXPORT int bionic_ns_makecanon(const char *s, char *d, size_t n) { RET(ns_makecanon(s, d, n)); }
+NDK_EXPORT int bionic___b64_ntop(const uint8_t *s, size_t n, char *d, size_t m) { return b64_ntop(s, n, d, m); }
+NDK_EXPORT int bionic___b64_pton(const char *s, uint8_t *d, size_t m) { return b64_pton(s, d, m); }
+NDK_EXPORT int bionic___dn_comp(const char *in, uint8_t *out, int size, uint8_t **ptrs, uint8_t **last) { return bionic_dn_comp(in, out, size, ptrs, last); }
+NDK_EXPORT int bionic___dn_skipname(const uint8_t *at, const uint8_t *end) { return bionic_dn_skipname(at, end); }
+NDK_EXPORT void *bionic___cmsg_nxthdr(void *msg, void *cmsg) {
+    l_msghdr *m = msg;
+    size_t *c = cmsg;  // {size_t len; int level, type;}
+    uint8_t *next = (uint8_t *)cmsg + ((*c + 7) & ~(size_t)7);
+    size_t used = (size_t)(next - (uint8_t *)m->control) + 16;
+    return used > m->controllen ? NULL : next;
 }

@@ -1217,8 +1217,12 @@ void RegisterImageReader(JNIEnv* env);  // image_reader.mm
 void RegisterRecorder(JNIEnv* env);  // media_recorder.mm
 }
 
+extern "C" __attribute__((visibility("default"))) int andropkg_media_ready;
+int andropkg_media_ready = 0;  // (as andropkg_runtime_ready)
+
 extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM* vm, void*) {
   gVm = vm;
+  __atomic_store_n(&andropkg_media_ready, 1, __ATOMIC_RELEASE);
   JNIEnv* env = nullptr;
   vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
   jclass mp = env->FindClass("android/media/MediaPlayer");

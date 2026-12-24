@@ -16,6 +16,9 @@
 	<string>The Android app wants to make sure that it is you.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>The Android app wants to know where you are.</string>
+	<!-- Asked when an Android app first listens to the barometer or the step counter. -->
+	<key>NSMotionUsageDescription</key>
+	<string>The Android app wants to count your steps or measure the air pressure.</string>
 	<!-- Asked at an Android app's first look around the local network (NsdManager), or its first
 	     connection to a device there. iOS looks only for the kinds of services listed. -->
 	<key>NSLocalNetworkUsageDescription</key>

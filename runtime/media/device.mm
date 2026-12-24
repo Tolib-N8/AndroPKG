@@ -21,6 +21,9 @@
 #include <dlfcn.h>
 
 #include <atomic>
+#include <errno.h>
+#include <math.h>
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <string>
@@ -358,7 +361,11 @@ void d_keepScreenOn(JNIEnv*, jclass, jboolean on) {
 void d_proximity(JNIEnv*, jclass, jboolean on) {  // off at the ear (PROXIMITY_SCREEN_OFF_WAKE_LOCK)
 #if TARGET_OS_IPHONE
   if (!Pretend()) {
-    dispatch_async(dispatch_get_main_queue(), ^{ UIDevice.currentDevice.proximityMonitoringEnabled = on; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+      static auto host = reinterpret_cast<void (*)(bool)>(dlsym(RTLD_DEFAULT, "andropkg_host_proximity_lock"));
+      if (host) host(on);  // (an app may listen to the sensor as well)
+      else UIDevice.currentDevice.proximityMonitoringEnabled = on;
+    });
     return;
   }
 #endif
@@ -753,4 +760,68 @@ void andropkg_bind_device(JNIEnv* env, jclass c) {
     WithEnv([](JNIEnv* env) { env->CallStaticVoidMethod(gDevice, gCall.clip); });
   }];
 #endif
+}
+
+// ---- the NDK's AThermal (libandroid): iOS's four states -------------------------------------------
+
+#define EXPORT extern "C" __attribute__((visibility("default")))
+typedef void (*AThermal_StatusCallback)(void* data, int status);
+
+namespace {
+struct ThermalListener {
+  AThermal_StatusCallback fn;
+  void* data;
+  bool operator==(const ThermalListener& o) const { return fn == o.fn && data == o.data; }
+};
+struct ThermalManager {
+  std::mutex lock;
+  std::vector<ThermalListener> listeners;
+};
+ThermalManager& Thermals() {
+  static ThermalManager* m = new ThermalManager();
+  return *m;
+}
+int ThermalStatus() {  // PowerManager.THERMAL_STATUS_NONE, LIGHT, SEVERE, CRITICAL (PowerImpl.Thermal)
+  static const int kStatus[] = {0, 1, 3, 4};
+  return kStatus[MIN(MAX(NSInteger(NSProcessInfo.processInfo.thermalState), 0), 3)];
+}
+}  // namespace
+
+EXPORT void* AThermal_acquireManager() { return &Thermals(); }
+EXPORT void AThermal_releaseManager(void*) {}
+EXPORT int AThermal_getCurrentThermalStatus(void* m) { return m ? ThermalStatus() : -1; }
+EXPORT float AThermal_getThermalHeadroom(void*, int) { return NAN; }  // (not known: apps go by the status)
+EXPORT int AThermal_registerThermalStatusListener(void* m, AThermal_StatusCallback fn, void* data) {
+  if (m == nullptr || fn == nullptr) return EINVAL;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil
+                                                     queue:nil usingBlock:^(NSNotification*) {
+      std::vector<ThermalListener> tell;
+      {
+        std::lock_guard<std::mutex> l(Thermals().lock);
+        tell = Thermals().listeners;
+      }
+      for (const ThermalListener& t : tell) t.fn(t.data, ThermalStatus());
+    }];
+  });
+  {
+    std::lock_guard<std::mutex> l(Thermals().lock);
+    ThermalListener it{fn, data};
+    auto& all = Thermals().listeners;
+    if (std::find(all.begin(), all.end(), it) != all.end()) return EINVAL;
+    all.push_back(it);
+  }
+  int now = ThermalStatus();  // a new listener hears the state at once
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ fn(data, now); });
+  return 0;
+}
+EXPORT int AThermal_unregisterThermalStatusListener(void* m, AThermal_StatusCallback fn, void* data) {
+  if (m == nullptr) return EINVAL;
+  std::lock_guard<std::mutex> l(Thermals().lock);
+  auto& all = Thermals().listeners;
+  auto it = std::find(all.begin(), all.end(), ThermalListener{fn, data});
+  if (it == all.end()) return EINVAL;
+  all.erase(it);
+  return 0;
 }

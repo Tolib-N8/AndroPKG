@@ -25,7 +25,7 @@ getenv setenv unsetenv putenv mkstemp mkstemps mkdtemp mktemp arc4random arc4ran
 arc4random_uniform l64a a64l
 # time.h (struct tm and time_t match)
 time difftime mktime timegm timelocal gmtime gmtime_r localtime localtime_r asctime asctime_r
-ctime ctime_r strftime strptime tzset clock
+ctime ctime_r strftime strptime clock times timespec_get wcsftime
 # libm (non-long-double; fenv only where fenv_t/fexcept_t are not involved)
 acos acosf acosh acoshf asin asinf asinh asinhf atan atan2 atan2f atanf atanh atanhf cbrt cbrtf
 ceil ceilf copysign copysignf cos cosf cosh coshf erf erfc erfcf erff exp exp2 exp2f expf expm1
@@ -46,5 +46,24 @@ deflateSetDictionary inflate inflateCopy inflateEnd inflateInit2_ inflateInit_ i
 inflateReset2 inflateSetDictionary inflateSync uncompress uncompress2 zError zlibVersion
 deflatePending deflatePrime deflateTune inflateGetDictionary inflateMark inflatePrime
 get_crc_table gzbuffer gzclearerr gzclose gzclose_r gzclose_w gzdirect gzdopen gzeof gzerror
-gzflush gzfread gzfwrite gzgetc gzgets gzoffset gzopen gzputc gzputs gzread gzrewind gzseek
-gzsetparams gztell gzungetc gzwrite
+gzflush gzfread gzfwrite gzgetc gzgets gzoffset gzputc gzputs gzread gzrewind gzseek
+gzsetparams gztell gzungetc gzwrite gzgetc_ adler32_z crc32_z deflateGetDictionary deflateResetKeep
+deflateSetHeader inflateBack inflateBackEnd inflateBackInit_ inflateCodesUsed inflateGetHeader
+inflateResetKeep inflateSyncPoint inflateUndermine inflateValidate zlibCompileFlags
+# regex.h, fnmatch.h, search.h, stdlib.h extras (the same BSD structures and flags)
+regcomp regexec regerror regfree fnmatch insque remque lfind lsearch hcreate hdestroy hsearch
+tsearch tfind tdelete twalk swab getsubopt initstate setstate dirname wcpcpy wcpncpy wcstoimax wcstoumax
+# unistd.h, netdb.h, arpa/inet.h
+alarm pause sync getpgrp getpgid getsid getloadavg
+inet_addr inet_aton inet_ntoa inet_lnaof inet_makeaddr inet_netof inet_network
+inet_nsap_addr inet_nsap_ntoa getservbyname getservbyport getservent getprotobyname getprotobynumber
+getprotoent setprotoent endprotoent herror hstrerror
+# execinfo.h, and the Itanium C++ ABI (libstdc++.so, unwind.h)
+backtrace backtrace_symbols backtrace_symbols_fd funopen
+_Unwind_Backtrace _Unwind_DeleteException _Unwind_FindEnclosingFunction _Unwind_ForcedUnwind
+_Unwind_GetCFA _Unwind_GetDataRelBase _Unwind_GetGR _Unwind_GetIP _Unwind_GetIPInfo
+_Unwind_GetLanguageSpecificData _Unwind_GetRegionStart _Unwind_GetTextRelBase _Unwind_RaiseException
+_Unwind_Resume _Unwind_Resume_or_Rethrow _Unwind_SetGR _Unwind_SetIP __register_frame __deregister_frame
+__cxa_guard_abort __cxa_guard_acquire __cxa_guard_release __cxa_pure_virtual
+_ZdaPv _ZdaPvRKSt9nothrow_t _ZdlPv _ZdlPvRKSt9nothrow_t _Znam _ZnamRKSt9nothrow_t _Znwm
+_ZnwmRKSt9nothrow_t _ZSt7nothrow
