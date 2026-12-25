@@ -1,8 +1,12 @@
 // andropkg: android.os.Process natives for a single iOS process. Scheduling groups, cgroups,
 // freezer and /proc don't exist on iOS; the calls succeed without effect, while time, memory
 // and signals to ourselves map onto Darwin.
+#include <TargetConditionals.h>
 #include <jni.h>
 #include <mach/mach.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <sys/sysctl.h>
@@ -68,6 +72,9 @@ jlong getTotalMemory(JNIEnv*, jclass) {
 }
 
 jlong getFreeMemory(JNIEnv*, jclass) {
+#if TARGET_OS_IPHONE  // what this app may still use: iOS ends it if it takes more
+  return static_cast<jlong>(os_proc_available_memory());
+#endif
   vm_statistics64_data_t vm;
   mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
   if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) !=

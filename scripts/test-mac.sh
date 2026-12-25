@@ -46,6 +46,10 @@ if [ -z "${ANDROPKG_NO_AOT:-}" ]; then  # (scripts/aot-profile.sh runs all of th
   for f in interpreted compiled; do grep "^check " "$log/aot-$f.log" | sort -u >"$log/aot-$f.txt"; done
   cmp -s "$log/aot-interpreted.txt" "$log/aot-compiled.txt" || fail "aot: the results differ" aot-compiled
   echo "ok   aot results"
+  mkdir -p build/tests/gc-compiled
+  cp build/tests/gc/classes.dex build/tests/gc-compiled/classes.dex
+  ANDROPKG_BCP=full scripts/aot-compile.sh -o build/tests/gc-compiled/oat/arm64 "$root/build/tests/gc-compiled/classes.dex"
+  run gc-compiled "^gc ok" -Xhidden-api-policy:disabled -cp "$root/build/tests/gc-compiled/classes.dex" GcTest 5
   # As on the iPhone: the compiler, then the app, in one process (runtime/aot/compiler.cc).
   run compile-and-run "WidgetsTest.*onCreate done" --compile "$root/build/apps/widgets.apk" widgets.apk "$log/one.odex" 10000000 \
     -Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 -cp build/services/services.dex \
@@ -74,6 +78,8 @@ if [ -z "${ANDROPKG_NO_AOT:-}" ]; then  # (scripts/aot-profile.sh runs all of th
   [ "$later" -lt 5 ] || fail "used-after: $later more methods were interpreted" used-after
   echo "ok   compiled by use ($n methods)"
 fi
+# Threads allocate while the app goes to the background and back, where the collector gives memory to iOS.
+run gc "^gc ok" -Xhidden-api-policy:disabled -cp build/tests/gc/classes.dex GcTest 3
 run looper "looper done" -cp build/tests/looper/classes.dex LooperTest
 run resources "resources ok" -cp build/tests/resources/classes.dex ResourcesTest
 apk() { echo -Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 -cp build/services/services.dex \
@@ -103,6 +109,24 @@ for want in "sqlite 1 rows: alpha;гамма;" "prefs name=andropkg" "http 200 b
   grep -q "$want" "$log/storage.log" || fail "storage: $want" storage
 done
 echo "ok   storage checks"
+# What ActivityManager tells of the process, the task and memory; what the app gives back when it is hidden.
+ANDROPKG_TEST_SCRIPT="wait 1000; bg; wait 2500; fg; wait 1000; lowmem; wait 6000; exit" \
+  run memory "\[memory\] first destroyed" $(apk memory)
+grep -q "FAILED\|false.*activities\|FATAL" "$log/memory.log" && fail "memory" memory
+for want in "class 256 large 512 low ram false" "phone total>1GB true available true threshold>0 true low false" \
+    "process dev.andropkg.test.memory mine true importance 100 packages \[dev.andropkg.test.memory\]" \
+    "pss>10MB true java>1MB true native>1MB true summary>0 true" "own pss>10MB true" \
+    "task top dev.andropkg.test.memory/.MainActivity base .MainActivity activities 1 id is mine true" \
+    "services 1" "service true started true foreground true mine true" "app trim 20" "activity trim 20, importance 400" \
+    "hidden, importance 400, gave back 50 MB true" "resumed 2, importance 100" "activity trim 15, importance 100" \
+    "app low memory" "second called by .MainActivity of dev.andropkg.test.memory" \
+    "second finished for 7 canceled true, to back true, root true" "second called by null of null" "app tasks 1" \
+    "app task: 2 activities, base .MainActivity, top .SecondActivity, intent android.intent.action.MAIN, id is mine true, running true" \
+    "second destroyed"; do
+  grep -q "\[memory\] $want" "$log/memory.log" || fail "memory: $want" memory
+done
+ANDROPKG_TEST_SCRIPT="wait 1000; lowmem; wait 6000; exit" run exit "\[memory\] first destroyed" $(apk memory)
+echo "ok   memory checks"
 # BACK (the iOS edge swipe) finishes the root activity when asked to (pre-Android-12 rule).
 ANDROPKG_TEST_BACK=1 run back "last activity gone" -Dandropkg.back.finishesRoot=1 $(apk widgets)
 # Windows: a centered dialog takes the tap on its button; a tap outside cancels the next one.

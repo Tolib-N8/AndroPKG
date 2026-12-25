@@ -24,7 +24,6 @@ static const JNINativeMethod kHardwareRendererMethods[] = {
     {"nSetIsHighEndGfx", "(Z)V", reinterpret_cast<void*>(hr_Z)},
     {"nSetIsLowRam", "(Z)V", reinterpret_cast<void*>(hr_Z)},
     {"nSetIsSystemOrPersistent", "(Z)V", reinterpret_cast<void*>(hr_Z)},
-    {"nTrimMemory", "(I)V", reinterpret_cast<void*>(hr_I)},
     {"nTrimCaches", "(I)V", reinterpret_cast<void*>(hr_I)},
     {"nOverrideProperty", "(Ljava/lang/String;Ljava/lang/String;)V", reinterpret_cast<void*>(hr_SS)},
     {"nDumpGlobalProfileInfo", "(Ljava/io/FileDescriptor;I)V", reinterpret_cast<void*>(hr_FdI)},

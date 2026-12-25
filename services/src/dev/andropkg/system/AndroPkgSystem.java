@@ -1,5 +1,6 @@
 package dev.andropkg.system;
 
+import android.app.ActivityManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -43,6 +44,7 @@ public final class AndroPkgSystem {
     static Object appThread;         // android.app.IApplicationThread
     static IInterface activityClientController;
     static final ActivityStack stack = new ActivityStack();
+    static final ActiveServices appServices = new ActiveServices();
     static final MediaSessionImpl mediaSessions = new MediaSessionImpl();
     static final ClipboardImpl clipboard = new ClipboardImpl();
     private static Broadcasts broadcasts;
@@ -534,7 +536,7 @@ public final class AndroPkgSystem {
         public void finishAttachApplication(long startSeq) {}
 
         // ---- services (ActiveServices) ----
-        private final ActiveServices serviceManager = new ActiveServices();
+        private final ActiveServices serviceManager = appServices;
 
         public ComponentName startService(Object caller, Intent service, String resolvedType, boolean requireForeground,
                 String callingPackage, String callingFeatureId, int userId) {
@@ -615,6 +617,27 @@ public final class AndroPkgSystem {
         public void setServiceForeground(ComponentName className, IBinder token, int id,
                 android.app.Notification notification, int flags, int foregroundServiceType) {
             Log.i(TAG, "service " + className.getShortClassName() + (id != 0 ? " in foreground" : " left foreground"));
+            serviceManager.setForeground(token, id == 0 ? -1 : Math.max(foregroundServiceType, 0));
+        }
+
+        public int getForegroundServiceType(ComponentName className, IBinder token) {
+            return serviceManager.foregroundType(token);
+        }
+
+        public Object getServices(int max, int flags) { return serviceManager.running(max); }
+
+        // ---- the app's process and the phone's memory ----
+        public Object getRunningAppProcesses() { return AppProcess.running(); }
+        public void getMyMemoryState(ActivityManager.RunningAppProcessInfo out) { AppProcess.describe(out); }
+        public void getMemoryInfo(ActivityManager.MemoryInfo out) { AppProcess.phoneMemory(out); }
+        public Object getProcessMemoryInfo(int[] pids) { return AppProcess.memoryOf(pids); }
+
+        public long[] getProcessPss(int[] pids) {
+            long[] pss = new long[pids.length];
+            for (int i = 0; i < pids.length; i++) {
+                if (pids[i] == android.os.Process.myPid()) pss[i] = android.os.Debug.getPss();
+            }
+            return pss;
         }
 
         public int getCurrentUser$() { return 0; }
@@ -681,6 +704,16 @@ public final class AndroPkgSystem {
         return chooser ? 0 : -92;  // ActivityManager.START_CLASS_NOT_FOUND -> ActivityNotFoundException
     }
 
+    /** IAppTask: ActivityManager.AppTask. */
+    private static final IBinder appTask = LocalService.create("android.app.IAppTask", new Object() {
+        public Object getTaskInfo() { return stack.recent(); }
+        public void finishAndRemoveTask() { stack.finishTask(); }
+        public int startActivity(IBinder who, String callingPackage, String feature, Intent intent, String type,
+                Bundle options) {
+            return AndroPkgSystem.startActivity(intent, type, null, null, -1);
+        }
+    });
+
     /** IActivityTaskManager. */
     static final class ActivityTaskManagerImpl {
         /** ActivityManager.getDeviceConfigurationInfo (IActivityTaskManager on 14): a touch screen, GLES 3.0 (EAGL). */
@@ -694,6 +727,19 @@ public final class AndroPkgSystem {
         }
 
         public Object getActivityClientController() { return activityClientController; }
+
+        // ---- the app's task ----
+        public Object getTasks(int max, boolean onlyVisible, boolean keepExtras, int display) { return stack.running(max); }
+
+        public Object getRecentTasks(int max, int flags, int userId) {
+            ActivityManager.RecentTaskInfo t = max > 0 ? stack.recent() : null;
+            return Hidden.newInstance(Hidden.cls("android.content.pm.ParceledListSlice"),
+                    t == null ? new java.util.ArrayList<>() : java.util.Collections.singletonList(t));
+        }
+
+        public Object getAppTasks(String callingPackage) {
+            return stack.recent() == null ? new java.util.ArrayList<IBinder>() : java.util.Collections.singletonList(appTask);
+        }
 
         // startActivity(IApplicationThread caller, String callingPackage, String callingFeatureId,
         //     Intent intent, String resolvedType, IBinder resultTo, String resultWho, int requestCode,
@@ -734,8 +780,29 @@ public final class AndroPkgSystem {
             return stack.navigateUpTo(token, dest, resultCode, data);
         }
 
+        public boolean finishActivityAffinity(IBinder token) { return stack.finishAffinity(token); }
+        public void finishSubActivity(IBinder token, String resultWho, int requestCode) {
+            stack.finishStarted(token, resultWho, requestCode);
+        }
+
+        public ComponentName getCallingActivity(IBinder token) { return stack.caller(token); }
+        public String getCallingPackage(IBinder token) {
+            ComponentName c = stack.caller(token);
+            return c == null ? null : c.getPackageName();
+        }
+        public int getLaunchedFromUid(IBinder token) {
+            return stack.isRoot(token) ? -1 /* INVALID_UID */ : android.os.Process.myUid();
+        }
+
+        public boolean isTopOfTask(IBinder token) { return stack.isTop(token); }
+        public boolean willActivityBeVisible(IBinder token) { return stack.isShown(token); }
+
+        // Activity.moveTaskToBack: iOS lets no app do that. It stays, as with BACK on its first
+        // screen (below); told "no", apps end themselves instead.
+        public boolean moveActivityTaskToBack(IBinder token, boolean nonRoot) { return nonRoot || stack.isRoot(token); }
+
         public int getTaskForActivity(IBinder token, boolean onlyRoot) {
-            return !onlyRoot || stack.isRoot(token) ? 1 /* the app's one task */ : -1;
+            return !onlyRoot || stack.isRoot(token) ? ActivityStack.TASK : -1;
         }
 
         // onBackPressed(IBinder token, IRequestFinishCallback callback): Activity.onBackPressed

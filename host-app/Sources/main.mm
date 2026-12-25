@@ -21,6 +21,8 @@
 #include <pthread.h>
 #include <sys/stat.h>
 
+#include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -43,7 +45,8 @@ static void Log(NSString* s) {
 // The Android display is the native screen (same pixel size), so a frame maps 1:1.
 static UIImageView* g_frame_view;
 // The runtime renders with Metal and presents to this layer (over g_frame_view's image, which
-// then stays empty); frames reach FrameSink only when they are kept. ANDROPKG_NO_GPU: CPU.
+// then stays empty); frames reach FrameSink only when they are kept (ANDROPKG_KEEP_FRAME: the first
+// one). ANDROPKG_NO_GPU: CPU.
 static CAMetalLayer* g_metal_layer;
 static bool GpuRendering() {
   static const bool on = getenv("ANDROPKG_NO_GPU") == nullptr;
@@ -209,9 +212,27 @@ extern "C" __attribute__((visibility("default"), used)) void andropkg_host_test_
   });
 }
 
+static void FirstFrame(int w, int h) {
+  rusage used = {};
+  getrusage(RUSAGE_SELF, &used);
+  Log([NSString stringWithFormat:@"first frame %dx%d after %.0f ms (%.0f ms of processor time)", w, h,
+                                 (CFAbsoluteTimeGetCurrent() - g_run_started) * 1000,
+                                 (used.ru_utime.tv_sec + used.ru_stime.tv_sec) * 1e3 +
+                                     (used.ru_utime.tv_usec + used.ru_stime.tv_usec) / 1e3]);
+}
+
 static void FrameSink(const void* rgba, int w, int h, int stride, void*) {
   // Runs on the app's UI thread (an ART thread, no run loop): drain per frame.
   @autoreleasepool {
+  static int frames = 0;
+  if (frames++ == 0) FirstFrame(w, h);
+  if (rgba == nullptr) {  // g_metal_layer shows it
+    dispatch_async(dispatch_get_main_queue(), ^{
+      g_frame_view.hidden = NO;
+      g_status_label.hidden = YES;
+    });
+    return;
+  }
   CFDataRef data = CFDataCreate(nullptr, static_cast<const UInt8*>(rgba), static_cast<CFIndex>(stride) * h);
   if (data == nullptr) return;
   CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
@@ -224,20 +245,11 @@ static void FrameSink(const void* rgba, int w, int h, int stride, void*) {
   CGColorSpaceRelease(cs);
   CGDataProviderRelease(provider);
   CFRelease(data);
-  static int frames = 0;
   // Keep the first frame (scripts/runner-ios.sh pulls it for checking); with a test tap,
   // keep the latest so the result of the tap can be checked too.
-  if (frames++ == 0 || getenv("ANDROPKG_TEST_TAP")) {
+  if (frames == 1 || getenv("ANDROPKG_TEST_TAP")) {
     NSString* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
     [UIImagePNGRepresentation(image) writeToFile:[caches stringByAppendingPathComponent:@"frame.png"] atomically:YES];
-    if (frames == 1) {
-      rusage used = {};
-      getrusage(RUSAGE_SELF, &used);
-      Log([NSString stringWithFormat:@"first frame %dx%d after %.0f ms (%.0f ms of processor time)", w, h,
-                                     (CFAbsoluteTimeGetCurrent() - g_run_started) * 1000,
-                                     (used.ru_utime.tv_sec + used.ru_stime.tv_sec) * 1e3 +
-                                         (used.ru_utime.tv_usec + used.ru_stime.tv_usec) / 1e3]);
-    }
   }
   dispatch_async(dispatch_get_main_queue(), ^{
     if (!g_metal_layer) g_frame_view.image = image;  // with Metal the layer shows the frames
@@ -788,7 +800,9 @@ static void OpenShortcut(UIApplicationShortcutItem* item) {
   self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
   [NSNotificationCenter.defaultCenter addObserverForName:UISceneDidEnterBackgroundNotification object:scene
                                                    queue:nil usingBlock:^(NSNotification*) {
-                                                     RunInBackground(g_busy);
+                                                     // The app saves its state now, and says when it is done
+                                                     // (dev.andropkg.system.AppProcess).
+                                                     RunInBackground(g_busy || AndropkgRuntime("andropkg_app_visibility"));
                                                      SetAppVisible(0);
                                                    }];
   [NSNotificationCenter.defaultCenter addObserverForName:UISceneWillEnterForegroundNotification object:scene
@@ -862,6 +876,43 @@ static UIEdgeInsets SafeArea(CGSize screen) {
   return UIEdgeInsetsMake(top, 0, 34, 0);
 }
 
+// The mapped memory that counts (written to, or compressed), by its kind (VM_MEMORY_*), largest first.
+static NSString* MemoryByKind() {
+  std::map<unsigned, uint64_t> pages;
+  vm_address_t at = 0;
+  vm_size_t size = 0;
+  for (natural_t depth = 0;; ) {
+    vm_region_submap_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (vm_region_recurse_64(mach_task_self(), &at, &size, &depth, reinterpret_cast<vm_region_recurse_info_t>(&info),
+                             &count) != KERN_SUCCESS) break;
+    if (info.is_submap) {
+      depth++;
+      continue;
+    }
+    unsigned kind = info.user_tag <= VM_MEMORY_MALLOC_MEDIUM && info.user_tag ? VM_MEMORY_MALLOC : info.user_tag;
+    pages[kind] += info.pages_dirtied + info.pages_swapped_out;
+    at += size;
+  }
+  std::vector<std::pair<uint64_t, unsigned>> kinds;
+  for (auto [kind, n] : pages) kinds.push_back({n * vm_page_size >> 20, kind});
+  std::sort(kinds.rbegin(), kinds.rend());
+  NSMutableArray* parts = [NSMutableArray new];
+  for (auto [mb, kind] : kinds) {
+    if (mb < 2) break;
+    NSString* name = kind == 0                  ? @"mapped"
+        : kind == VM_MEMORY_MALLOC              ? @"malloc"
+        : kind == VM_MEMORY_JAVA                ? @"ART"
+        : kind == VM_MEMORY_STACK               ? @"stacks"
+        : kind == VM_MEMORY_DYLIB               ? @"libraries"
+        : kind == VM_MEMORY_IOSURFACE           ? @"surfaces"
+        : kind == VM_MEMORY_IOACCELERATOR       ? @"GPU"
+                                                : [NSString stringWithFormat:@"kind %u", kind];
+    [parts addObject:[NSString stringWithFormat:@"%@ %llu", name, mb]];
+  }
+  return [parts componentsJoinedByString:@", "];
+}
+
 @interface AppDelegate : UIResponder <UIApplicationDelegate, UNUserNotificationCenterDelegate>
 @end
 @implementation AppDelegate
@@ -929,14 +980,21 @@ static UIEdgeInsets SafeArea(CGSize screen) {
       task_vm_info_data_t vm = {};
       mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
       if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS) {
-        Log([NSString stringWithFormat:@"memory: footprint %llu MB, limit left %llu MB", vm.phys_footprint >> 20,
-                                       static_cast<unsigned long long>(os_proc_available_memory()) >> 20]);
+        Log([NSString stringWithFormat:@"memory: footprint %llu MB, limit left %llu MB; graphics %lld MB, %@",
+                                       vm.phys_footprint >> 20,
+                                       static_cast<unsigned long long>(os_proc_available_memory()) >> 20,
+                                       vm.ledger_tag_graphics_footprint >> 20, MemoryByKind()]);
       }
     });
     dispatch_resume(timer);
     static dispatch_source_t keep;
     keep = timer;
   }
+  [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil
+                                                   queue:nil usingBlock:^(NSNotification*) {
+                                                     auto warn = Runtime<void (*)()>("andropkg_low_memory");
+                                                     if (warn) warn();
+                                                   }];
   // An APK to run (the runner's ANDROPKG_APK, a test's ANDROPKG_DEX/MAIN, a converted IPA's
   // AndroPkgAPK) starts right away; otherwise the launcher lists the apps first.
   g_launcher = !getenv("ANDROPKG_APK") && !getenv("ANDROPKG_DEX") && !getenv("ANDROPKG_MAIN") &&

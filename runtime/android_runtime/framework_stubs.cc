@@ -8,6 +8,10 @@
 #include <sys/event.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <string>
+#include <utility>
+
 #include "jni_util.h"
 
 #define M(name, sig, fn) {name, sig, reinterpret_cast<void*>(fn)}
@@ -160,8 +164,27 @@ jlong dbg_getPssPid(JNIEnv* env, jclass, jint, jlongArray uss, jlongArray memtra
   return kb;
 }
 jlong dbg_getRssPid(JNIEnv*, jclass, jint, jlongArray) { return FootprintKb(); }
-void dbg_getMemoryInfo(JNIEnv*, jclass, jobject) {}  // (fields stay 0)
-jboolean dbg_getMemoryInfoPid(JNIEnv*, jclass, jint, jobject) { return JNI_FALSE; }
+// The Java heap, malloc's, and the rest of the footprint. (All of it is this process's own.)
+void dbg_getMemoryInfo(JNIEnv* env, jclass, jobject info) {
+  jclass runtime = env->FindClass("java/lang/Runtime");
+  jobject r = env->CallStaticObjectMethod(runtime, env->GetStaticMethodID(runtime, "getRuntime", "()Ljava/lang/Runtime;"));
+  jlong java = env->CallLongMethod(r, env->GetMethodID(runtime, "totalMemory", "()J")) -
+               env->CallLongMethod(r, env->GetMethodID(runtime, "freeMemory", "()J"));
+  const jint dalvik = static_cast<jint>(java / 1024), native = static_cast<jint>(HeapStats().size_in_use / 1024);
+  const jint other = std::max<jint>(static_cast<jint>(FootprintKb()) - dalvik - native, 0);
+  jclass c = env->GetObjectClass(info);
+  const std::pair<const char*, jint> kParts[] = {{"dalvik", dalvik}, {"native", native}, {"other", other}};
+  for (const auto& [part, kb] : kParts) {
+    for (const char* kind : {"Pss", "PrivateDirty", "Rss"}) {
+      env->SetIntField(info, env->GetFieldID(c, (std::string(part) + kind).c_str(), "I"), kb);
+    }
+  }
+}
+jboolean dbg_getMemoryInfoPid(JNIEnv* env, jclass c, jint pid, jobject info) {
+  if (pid != getpid()) return JNI_FALSE;
+  dbg_getMemoryInfo(env, c, info);
+  return JNI_TRUE;
+}
 void dbg_getMemInfo(JNIEnv*, jclass, jlongArray) {}
 jlong dbg_minusOne(JNIEnv*, jclass) { return -1; }
 jboolean dbg_false(JNIEnv*, jclass) { return JNI_FALSE; }

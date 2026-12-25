@@ -96,7 +96,7 @@ final class Broadcasts {
             for (ActivityInfo info : manifest) {
                 Intent i = new Intent(in).setComponent(new ComponentName(info.packageName, info.name));
                 Hidden.call(AndroPkgSystem.appThread, "scheduleReceiver", i, info, compat, 0, null, null,
-                        false /* ordered */, true /* assumeDelivered */, 0, 2 /* TOP */, Process.myUid(),
+                        false /* ordered */, true /* assumeDelivered */, 0, AppProcess.state(), Process.myUid(),
                         AndroPkgSystem.appInfo.packageName);
             }
             if (resultTo != null) Hidden.call(resultTo, "performReceive", new Intent(in), 0, null, null, false, false, 0);

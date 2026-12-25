@@ -60,6 +60,14 @@ void WhenDone(std::function<void()> fn);
 // pool: the readback's Metal objects are autoreleased, and ART threads have no pool of their own.
 sk_sp<SkImage> RasterImageOf(const sk_sp<SkImage>& image);
 
+/// Gives memory back, as HWUI does at a level of ComponentCallbacks2.TRIM_MEMORY_*; all of what can be
+/// made anew while the app is in the background.
+void Trim(int level);
+
+/// iOS lets no app use the GPU in the background, and pictures given to it there come out damaged. Gone:
+/// what it was given is finished, and what it holds is let go of. Back: likewise with what came since.
+void SetVisible(bool visible);
+
 /// The Metal device's allocated memory (diagnostics).
 int64_t AllocatedKB();
 

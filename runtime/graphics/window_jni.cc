@@ -86,7 +86,8 @@ using FrameSink = void (*)(const void* rgba, int width, int height, int stride_b
 static std::atomic<FrameSink> gSink{nullptr};
 static void* gSinkCtx = nullptr;
 
-/// Called by the host app: every posted window frame (RGBA8888, premultiplied) goes to `sink`.
+/// Called by the host app: the display's frames (RGBA8888, premultiplied) go to `sink`. Those that a layer
+/// shows only if they are kept; of the first one it is told in any case (`rgba` null).
 extern "C" __attribute__((visibility("default"))) void andropkg_set_frame_sink(FrameSink sink, void* ctx) {
   gSinkCtx = ctx;
   gSink = sink;
@@ -105,6 +106,7 @@ void InjectStylus(int action, float x, float y, float pressure, float tilt, floa
 void InjectJoystick(int device, const int* axes, const float* values, int count);
 void InputDeviceChanged(const char* description);
 void SetHostVisible(bool visible);
+void LowMemory();
 void SetDeviceRotation(int rotation);
 void HostTurned();
 void LinkOpened();
@@ -132,6 +134,9 @@ extern "C" __attribute__((visibility("default"))) void andropkg_app_visibility(i
   if (visible) andropkg_notifications_refresh();
   SetHostVisible(visible != 0);
 }
+
+/// iOS is short of memory, or this app near its limit (UIApplicationDidReceiveMemoryWarning).
+extern "C" __attribute__((visibility("default"))) void andropkg_low_memory() { LowMemory(); }
 
 /// Another iOS app opened a link of this one's: the URL is in the environment, ANDROPKG_LINK,
 /// where an app that is only now starting finds it, too (dev.andropkg.system.HostApp).
@@ -1179,7 +1184,7 @@ extern "C" void andropkg_fix_pointer_dispatch(JNIEnv* env);  // (runtime/art/fra
 
 // Host input for the focused window, delivered on its Looper: a touch, or keyboard text.
 struct TouchEvent {
-  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink, kPhone, kDevice, kEdit, kCovers } kind = kTouch;
+  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink, kPhone, kDevice, kEdit, kCovers, kLowMemory } kind = kTouch;
   int keycode = 0;
   int device = kTouchscreen, source = kSourceTouchscreen, meta = 0;
   int repeat = 0, scancode = 0, flags = 0;  // keys
@@ -1222,7 +1227,7 @@ struct {
 // dev.andropkg.system.HostApp: the host app's foreground/background state.
 struct {
   jclass clazz;
-  jmethodID setVisible, deviceTurned, openLink, phoneChanged, inputDevice, fallbackKey, keyboardCovers;
+  jmethodID setVisible, deviceTurned, openLink, phoneChanged, inputDevice, fallbackKey, keyboardCovers, lowMemory;
 } gHostApp;
 
 jclass LoadServicesClass(JNIEnv* env, const char* name) {
@@ -1247,6 +1252,7 @@ bool InitHostApp(JNIEnv* env) {
   gHostApp.deviceTurned = env->GetStaticMethodID(c, "deviceTurned", "()V");
   gHostApp.phoneChanged = env->GetStaticMethodID(c, "phoneChanged", "(Ljava/lang/String;)V");
   gHostApp.openLink = env->GetStaticMethodID(c, "openLink", "()V");
+  gHostApp.lowMemory = env->GetStaticMethodID(c, "lowMemory", "()V");
   gHostApp.inputDevice = env->GetStaticMethodID(c, "inputDevice", "(Ljava/lang/String;)V");
   gHostApp.keyboardCovers = env->GetStaticMethodID(c, "keyboardCovers", "(I)V");
   gHostApp.fallbackKey = env->GetStaticMethodID(c, "fallbackKey", "(III)J");
@@ -1312,6 +1318,11 @@ class InputReceiver : public android::MessageHandler {
       if (e.kind == TouchEvent::kLink) {
         if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.openLink);
         queue_->raiseAndClearException(env, "HostApp.openLink");
+        continue;
+      }
+      if (e.kind == TouchEvent::kLowMemory) {
+        if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.lowMemory);
+        queue_->raiseAndClearException(env, "HostApp.lowMemory");
         continue;
       }
       if (e.kind == TouchEvent::kPhone || e.kind == TouchEvent::kDevice) {
@@ -1818,13 +1829,16 @@ void ComposeLocked() {
     children[w] = LayerTree(w->layer).Take();
     anyChildren |= !children[w].empty();
   }
+  if (!gHostVisible) return;  // (nobody looks, and iOS lets no app use the GPU)
   if (andropkg_gpu::Enabled()) {
     std::lock_guard<std::recursive_mutex> gpuLock(andropkg_gpu::Mutex());
-    // A copy in memory only when someone looks at it: no layer (the Mac), tests, the first
-    // frame (the runner checks it), test taps.
-    static uint64_t gpuFrames = 0;
+    // A copy in memory only when someone looks at it: no layer (the Mac), tests, test taps, and
+    // the first frame when the runner wants to check it.
+    static uint64_t shown = 0;
     static const bool keepFrames = TestsEnabled() || getenv("ANDROPKG_TEST_TAP") || getenv("ANDROPKG_FRAME_PNG");
-    bool readback = !andropkg_gpu::PresentsToLayer() || keepFrames || gpuFrames++ == 0;
+    static const bool keepFirst = getenv("ANDROPKG_KEEP_FRAME") != nullptr;
+    const bool first = shown++ == 0;
+    bool readback = !andropkg_gpu::PresentsToLayer() || keepFrames || (first && keepFirst);
     SkCanvas* canvas = andropkg_gpu::BeginFrame(gDisplayW, gDisplayH, readback);
     if (canvas != nullptr) {
       canvas->clear(SK_ColorBLACK);
@@ -1857,7 +1871,12 @@ void ComposeLocked() {
       }
       if (readback) gScreen.assign(static_cast<size_t>(gDisplayW) * gDisplayH, 0);
       andropkg_gpu::EndFrame(readback ? gScreen.data() : nullptr);
-      if (readback) Present(gScreen.data(), gDisplayW, gDisplayH, gDisplayW * 4);
+      if (readback) {
+        Present(gScreen.data(), gDisplayW, gDisplayH, gDisplayW * 4);
+        if (andropkg_gpu::PresentsToLayer() && !keepFrames) std::vector<uint32_t>().swap(gScreen);
+      } else if (FrameSink sink = first ? gSink.load() : nullptr) {
+        sink(nullptr, gDisplayW, gDisplayH, 0, gSinkCtx);
+      }
       return;
     }
   }
@@ -2586,7 +2605,8 @@ void PostHostEvent(const TouchEvent& e) {
 }
 
 void SetHostVisible(bool visible) {
-  gHostVisible = visible;
+  if (visible) andropkg_gpu::SetVisible(true);
+  if (gHostVisible.exchange(visible) != visible && !visible) andropkg_gpu::SetVisible(false);
   TouchEvent e;
   e.kind = TouchEvent::kVisibility;
   e.action = visible ? 1 : 0;
@@ -2596,6 +2616,12 @@ void SetHostVisible(bool visible) {
 void LinkOpened() {
   TouchEvent e;
   e.kind = TouchEvent::kLink;
+  PostHostEvent(e);
+}
+
+void LowMemory() {
+  TouchEvent e;
+  e.kind = TouchEvent::kLowMemory;
   PostHostEvent(e);
 }
 
@@ -2676,7 +2702,7 @@ namespace {
 //     pad CODE[,MS] | stick AXIS=VALUE ... (the controller with id 10) |
 //     notify KEY|last open|dismiss|N [answer] (what the user does with a notification) |
 //     link URL (another iOS app opens it) | phone NAME=VALUE ... (andropkg_phone_changed) |
-//     bg | fg | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
+//     bg | fg | lowmem (iOS warns of it) | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
 //     shot PATH (the screen as shown now, as PNG) | log TEXT
 
 void Tap(float x, float y) {
@@ -2831,6 +2857,8 @@ void RunTestScript(std::string script) {
       SetDeviceRotation(atoi(arg.c_str()) / 90);
     } else if (op == "bg" || op == "fg") {
       SetHostVisible(op == "fg");
+    } else if (op == "lowmem") {
+      LowMemory();
     } else if (op == "shot") {
       // A relative path is under $TMPDIR (on iOS: the app container's tmp/).
       std::string path = arg;
@@ -3121,6 +3149,8 @@ struct Drawing {
     if (outer) Drew();
   }
 };
+
+void hr_trimMemory(JNIEnv*, jclass, jint level) { andropkg_gpu::Trim(level); }
 
 jlong hr_createProxy(JNIEnv*, jclass, jboolean, jlong root) {
   Drawing d;
@@ -4179,6 +4209,7 @@ int register_andropkg_window(JNIEnv* env) {
   ZeroFillNatives(env, "android/graphics/HardwareRenderer");
   register_android_view_ThreadedRenderer(env);  // the process-wide config natives, as before
   static const JNINativeMethod kHardwareRenderer[] = {
+      M("nTrimMemory", "(I)V", hr_trimMemory),
       M("nCreateRootRenderNode", "()J", hr_createRootRenderNode),
       M("nCreateProxy", "(ZJ)J", hr_createProxy),
       M("nDeleteProxy", "(J)V", hr_deleteProxy),

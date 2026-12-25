@@ -165,6 +165,8 @@ itself is 2 to 7 times faster than ART's portable one:
 
 The first launch after an installation takes longer: about 0.8 to 1 s to the first frame.
 
+A small app uses about 150 MB of memory, and 75 MB in the background.
+
 Real apps, measured before there was machine code:
 
 | | |
@@ -226,7 +228,7 @@ scripts/package-ipa.sh --version 1.0
 | `ANDROPKG_RENDER_SCALE=3` | Render at native resolution. |
 | `ANDROPKG_LOG_THROWS=<lines>` | Log every thrown exception, with stack depth `<lines>`. |
 | `ANDROPKG_LOG_MEDIA=1` | Trace MediaCodec, MediaExtractor and MediaPlayer. |
-| `ANDROPKG_LOG_MEMORY=1` | Log the app footprint and GPU memory. |
+| `ANDROPKG_LOG_MEMORY=1` | Log the app footprint, what it consists of, and GPU memory. |
 | `ANDROPKG_LOG_RENDERNODES=1` | Dump the RenderNode trees drawn by software canvases. |
 | `ANDROPKG_NO_VDEX_CACHE=1` | Use the verification caches read-only (`=2`: not at all). |
 | `ANDROPKG_NO_PREVERIFY=1` | Build without verifying classes ahead of time. |

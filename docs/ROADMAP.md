@@ -89,6 +89,14 @@ These questions decided whether the approach could work at all.
 - ✅ **Render scale.** Android renders at 2 px/pt on 3× screens.
 - ✅ **GPU memory.** Metal objects on ART threads are released in autorelease pools, and a
   regression test guards against leaks.
+- ✅ **Memory goes back to iOS**, which ends the largest apps first. ART zeroed what it had collected
+  and kept it; now it keeps 16 MB for what the app allocates next, and nothing in the background.
+  A small app: 264 MB before, 151 now, 75 in the background (iPhone 16 Pro; 57 of the 151 are
+  Metal's own while something moves).
+  - An app hears of it when it is hidden and when iOS warns that memory is short
+    (`onTrimMemory`, `onLowMemory`), and then the GPU's copies of pictures and glyphs go, too.
+  - `ActivityManager` tells it the truth: a heap of 256 MB, or 512 (it was 16, so apps kept tiny
+    caches), the memory that iOS still lets it have, its processes, services and tasks.
 - ✅ **Verification cache and preverification.** Without dex2oat, every class an app or the
   framework used was verified on each launch (79% of Spotify's main thread at startup).
   `scripts/preverify.sh` now verifies every class of the framework and of the app ahead of
