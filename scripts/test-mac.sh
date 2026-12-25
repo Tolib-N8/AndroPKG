@@ -137,7 +137,9 @@ echo "ok   windows dialog tap"
 # App components: services, broadcasts, pending intents, toasts, WebView.
 run components "\[components\] bound service destroyed" $(apk components)
 for want in "service started n=7 id=1" "service destroyed" "bound: pong" "dynamic receiver got dev.andropkg.test.PING" \
-    "manifest receiver got dev.andropkg.test.PING" "manifest receiver got PI" "webview page finished"; do
+    "manifest receiver got dev.andropkg.test.PING" "manifest receiver got PI" "webview page finished" \
+    "ordered, all: 44 from 7 3 manifest -5" "ordered, aborted: 41 from 3" \
+    "setting content://settings/system/screen_off_timeout is 45000"; do
   grep -q "\[components\] $want" "$log/components.log" || fail "components: $want" components
 done
 grep -q "toast: hello from components" "$log/components.log" || fail "components: toast" components
@@ -171,6 +173,17 @@ for want in "tone_aac loops: without a gap" "tone_opus loops: without a gap" "lo
   grep -q "\[fx\] $want" "$log/effects.log" || fail "effects: $want" effects
 done
 echo "ok   effects checks"
+# The audio service: focus, calls and other apps' sound, headphones, volume, who plays and who records; the phone's
+# part is played by the app itself.
+ANDROPKG_TEST_MIC=1 run audio "\[audio\] done" $(apk audio)
+grep -q "\[audio\] WRONG" "$log/audio.log" && fail "audio" audio
+for want in "both pause for c: \[a -2, b -2\]" "a call: \[a -2\]" "but later: 2" "after the call: \[c 1\]" \
+    "headphones: \[HEADSET_PLUG 1 Blue ones 0, added 4, to 4\]" "pulled out: \[AUDIO_BECOMING_NOISY, " \
+    "the phone's button: \[VOLUME_CHANGED_ACTION 3 5>12, volume_music_speaker\]" "a game: \[plays 14\]" \
+    "starts: \[records 6 16000\]" "media keys: \[next, pause\]"; do
+  grep -q "\[audio\] $want" "$log/audio.log" || fail "audio: $want" audio
+done
+echo "ok   audio checks"
 # NDK: Android arm64 ELF libraries (C + C++ on libc++_shared) through the converter + NDK layer.
 scripts/prepare-native-libs.sh build/apps/ndk.apk build/android-root/data/app/ndk/lib macos >/dev/null
 run ndk "\[ndk\] done" $(apk ndk)

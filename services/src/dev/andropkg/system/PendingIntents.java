@@ -154,7 +154,7 @@ final class PendingIntents {
                 break;
         }
         if (finishedReceiver != null) {
-            Hidden.call(finishedReceiver, "performReceive", intent, 0, null, null, false, false, 0);
+            Broadcasts.receive(finishedReceiver, intent, code, null, null, false, false);
         }
         return resultTo == null ? 0 : started;
     }

@@ -494,7 +494,10 @@ std::atomic<uint32_t> gVersion{1};  // of gEffects
 std::vector<std::pair<void (*)(void*), void*>> gWatchers;
 std::atomic<int> gNextId{1000};     // (sessions and effects are of one kind of id)
 
+std::recursive_mutex gTelling;  // whoever is unwatched meanwhile waits; before gLock
+
 void Tell() {  // (not under gLock)
+  std::lock_guard<std::recursive_mutex> t(gTelling);
   std::vector<std::pair<void (*)(void*), void*>> watchers;
   {
     std::lock_guard<std::mutex> l(gLock);
@@ -1375,6 +1378,7 @@ EXPORT void andropkg_effects_watch(void (*fn)(void*), void* ctx) {
 }
 
 EXPORT void andropkg_effects_unwatch(void* ctx) {
+  std::lock_guard<std::recursive_mutex> t(gTelling);
   std::lock_guard<std::mutex> l(gLock);
   gWatchers.erase(std::remove_if(gWatchers.begin(), gWatchers.end(), [ctx](auto& w) { return w.second == ctx; }), gWatchers.end());
 }

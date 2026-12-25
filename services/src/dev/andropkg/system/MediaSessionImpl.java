@@ -1,13 +1,18 @@
 package dev.andropkg.system;
 
+import android.content.Intent;
 import android.graphics.Bitmap;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.media.MediaMetadata;
-import android.os.SystemClock;
-import java.io.ByteArrayOutputStream;
+import android.media.VolumeProvider;
 import android.media.session.PlaybackState;
 import android.os.Bundle;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
+import android.view.KeyEvent;
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -74,6 +79,31 @@ final class MediaSessionImpl {
         return LocalService.create("android.media.session.ISession", s).iface;
     }
 
+    /** A headset's button, or AudioManager.dispatchMediaKeyEvent. */
+    public void dispatchMediaKeyEvent(String pkg, boolean asSystemService, KeyEvent event, boolean needWakeLock) {
+        Session s = active();
+        if (s != null) s.command("onMediaButton", mediaButton(event), 0, null);
+    }
+
+    private static Intent mediaButton(KeyEvent event) {
+        return new Intent(Intent.ACTION_MEDIA_BUTTON).putExtra(Intent.EXTRA_KEY_EVENT, event);
+    }
+
+    public void dispatchAdjustVolume(String pkg, String opPkg, int stream, int direction, int flags) {
+        Session s = active();
+        if (s != null && s.remote) s.adjustVolume(direction);
+        else AudioServiceImpl.INSTANCE.adjustStreamVolume(stream, direction, flags, pkg);
+    }
+
+    /** A volume key that the app has not taken. */
+    public void dispatchVolumeKeyEvent(String pkg, String opPkg, boolean asSystemService, KeyEvent event, int stream, boolean musicOnly) {
+        if (event.getAction() != KeyEvent.ACTION_DOWN) return;
+        int key = event.getKeyCode();
+        int direction = key == KeyEvent.KEYCODE_VOLUME_UP ? AudioManager.ADJUST_RAISE
+                : key == KeyEvent.KEYCODE_VOLUME_DOWN ? AudioManager.ADJUST_LOWER : AudioManager.ADJUST_TOGGLE_MUTE;
+        dispatchAdjustVolume(pkg, opPkg, stream, direction, AudioManager.FLAG_SHOW_UI);
+    }
+
     public List<Object> getSessions(Object componentName, int userId) {
         List<Object> tokens = new ArrayList<>();
         synchronized (this) {
@@ -118,9 +148,60 @@ final class MediaSessionImpl {
             else if (hostReady && active() == null) nativeNowPlayingClear();
         }
         public void setFlags(int f) { flags = f; }
-        public void setExtras(Bundle b) { extras = b; }
+        public void setExtras(Bundle b) {
+            extras = b;
+            for (Object cb : callbacks()) Hidden.call(cb, "onExtrasChanged", b);
+        }
         public void setLaunchPendingIntent(Object pi) { launchIntent = pi; }
-        public void setQueueTitle(CharSequence t) { queueTitle = t; }
+        public void setQueueTitle(CharSequence t) {
+            queueTitle = t;
+            for (Object cb : callbacks()) Hidden.call(cb, "onQueueTitleChanged", t);
+        }
+        public void sendEvent(String event, Bundle data) {
+            for (Object cb : callbacks()) Hidden.call(cb, "onEvent", event, data);
+        }
+        // (Who starts the app at a headset's button: here it only comes to one that runs.)
+        public void setMediaButtonReceiver(Object pi) {}
+        public void setMediaButtonBroadcastReceiver(Object component) {}
+
+        // The volume: the phone's, or that of a device the app plays on.
+        volatile boolean remote;
+        private AudioAttributes attributes = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build();
+        private int volumeControl, maxVolume, currentVolume;
+        private String volumeId;
+
+        public void setPlaybackToLocal(AudioAttributes a) {
+            remote = false;
+            attributes = a;
+            volumeInfoChanged();
+        }
+        public void setPlaybackToRemote(int control, int max, String id) {
+            remote = true;
+            volumeControl = control;
+            maxVolume = max;
+            volumeId = id;
+            volumeInfoChanged();
+        }
+        public void setCurrentVolume(int volume) {
+            currentVolume = volume;
+            volumeInfoChanged();
+        }
+        private void volumeInfoChanged() {
+            Object info = volumeInfo();
+            for (Object cb : callbacks()) Hidden.call(cb, "onVolumeInfoChanged", info);
+        }
+        private int stream() {
+            int s = attributes.getVolumeControlStream();
+            return s < 0 ? AudioManager.STREAM_MUSIC : s;
+        }
+        Object volumeInfo() {
+            AudioServiceImpl audio = AudioServiceImpl.INSTANCE;
+            return Hidden.newInstance(Hidden.cls("android.media.session.MediaController$PlaybackInfo"),
+                    remote ? 2 : 1 /* PLAYBACK_TYPE_REMOTE, _LOCAL */, remote ? volumeControl : VolumeProvider.VOLUME_CONTROL_ABSOLUTE,
+                    remote ? maxVolume : audio.getStreamMaxVolume(stream()),
+                    remote ? currentVolume : audio.getStreamVolume(stream()), attributes, remote ? volumeId : null);
+        }
+        void adjustVolume(int direction) { command("onAdjustVolume", direction); }
 
         // MediaSession.setQueue() streams the items through a binder of the session's own
         // (several transactions for long queues), as MediaSessionRecord hands out.
@@ -249,6 +330,32 @@ final class MediaSessionImpl {
             public void fastForward(String caller) { command("onFastForward"); }
             public void rewind(String caller) { command("onRewind"); }
             public void seekTo(String caller, long pos) { command("onSeekTo", pos); }
+            public void prepare(String caller) { command("onPrepare"); }
+            public void prepareFromMediaId(String caller, String id, Bundle b) { command("onPrepareFromMediaId", id, b); }
+            public void prepareFromSearch(String caller, String query, Bundle b) { command("onPrepareFromSearch", query, b); }
+            public void prepareFromUri(String caller, Object uri, Bundle b) { command("onPrepareFromUri", uri, b); }
+            public void playFromMediaId(String caller, String id, Bundle b) { command("onPlayFromMediaId", id, b); }
+            public void playFromSearch(String caller, String query, Bundle b) { command("onPlayFromSearch", query, b); }
+            public void playFromUri(String caller, Object uri, Bundle b) { command("onPlayFromUri", uri, b); }
+            public void skipToQueueItem(String caller, long id) { command("onSkipToTrack", id); }
+            public void setPlaybackSpeed(String caller, float speed) { command("onSetPlaybackSpeed", speed); }
+            public void rate(String caller, Object rating) { command("onRate", rating); }
+            public void sendCustomAction(String caller, String action, Bundle b) { command("onCustomAction", action, b); }
+            public void sendCommand(String caller, String what, Bundle b, Object receiver) { command("onCommand", what, b, receiver); }
+            public boolean sendMediaButton(String caller, KeyEvent event) {
+                command("onMediaButtonFromController", mediaButton(event));
+                return true;
+            }
+
+            public Object getVolumeAttributes() { return volumeInfo(); }
+            public void adjustVolume(String caller, String opPkg, int direction, int flags) {
+                if (remote) Session.this.adjustVolume(direction);
+                else AudioServiceImpl.INSTANCE.adjustStreamVolume(stream(), direction, flags, caller);
+            }
+            public void setVolumeTo(String caller, String opPkg, int value, int flags) {
+                if (remote) command("onSetVolumeTo", value);
+                else AudioServiceImpl.INSTANCE.setStreamVolume(stream(), value, flags, caller);
+            }
         }
     }
 }

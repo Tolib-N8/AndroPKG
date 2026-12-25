@@ -7,11 +7,6 @@
 // pause/resume, and maxStreams with priority-based stealing, as the real SoundPool does.
 #import <AudioToolbox/AudioToolbox.h>
 #import <Foundation/Foundation.h>
-#include <dlfcn.h>
-#include <TargetConditionals.h>
-#if TARGET_OS_IPHONE
-#import <AVFoundation/AVFoundation.h>
-#endif
 #include <jni.h>
 
 #include <algorithm>
@@ -22,6 +17,7 @@
 #include <vector>
 
 #include "audio_effects.h"
+#include "audio_session.h"
 #include "decoder.h"
 #include "jni_defaults.h"
 
@@ -51,12 +47,6 @@ class ScopedEnv {
   JNIEnv* env_ = nullptr;
   bool attached_ = false;
 };
-
-void ActivateAudioSession() {
-  // (audio_input.mm, in libandroid_runtime)
-  static auto* play = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_audio_session_play"));
-  if (play) play();
-}
 
 struct Sample {
   std::vector<float> pcm;  // interleaved, `channels` per frame
@@ -92,11 +82,13 @@ class Pool {
     if (AudioQueueNewOutput(&f, &Pool::Callback, this, nullptr, nullptr, 0, &queue_) == noErr) {
       for (auto& b : buffers_) AudioQueueAllocateBuffer(queue_, kBufferFrames * 8, &b);
     }
+    member_ = andropkg_audio::api().join(0, [](void* self, int event) { static_cast<Pool*>(self)->OnSession(event); }, this);
   }
 
   ~Pool() { andropkg_effects::api().source_free(effects_); }
 
   void Release(JNIEnv* env) {
+    andropkg_audio::api().leave(member_);
     {
       std::lock_guard<std::mutex> l(lock_);
       streams_.clear();
@@ -147,6 +139,12 @@ class Pool {
     int id;
     {
       std::lock_guard<std::mutex> l(lock_);
+      start = !running_ && queue_;
+    }
+    bool sounds = !start || andropkg_audio::api().start(member_);
+    start = false;
+    {
+      std::lock_guard<std::mutex> l(lock_);
       auto it = samples_.find(sample_id);
       if (it == samples_.end() || !it->second->ready) return 0;
       if (int(streams_.size()) >= max_) {
@@ -165,17 +163,12 @@ class Pool {
       s.loop = loop;
       s.rate = std::clamp(rate, 0.5f, 2.0f);
       s.step = double(s.sample->rate) / kOutRate * s.rate;
+      if (!sounds) held_ = true;
+      if (held_ && loop == 0) return id;  // (iOS does not let it sound now, and later it would come too late)
       streams_.push_back(s);
-      if (!running_ && queue_) {
-        running_ = start = true;
-        idle_buffers_ = 0;
-        for (auto& b : buffers_) FillLocked(b);
-      }
+      start = StartLocked();
     }
-    if (start) {
-      ActivateAudioSession();
-      AudioQueueStart(queue_, nullptr);
-    }
+    if (start) AudioQueueStart(queue_, nullptr);
     return id;
   }
 
@@ -210,6 +203,33 @@ class Pool {
   void Mute(bool m) { muted_ = m; }
 
  private:
+  /// True: the queue is to be started.
+  bool StartLocked() {
+    if (running_ || held_ || !queue_ || streams_.empty()) return false;
+    running_ = true;
+    idle_buffers_ = 0;
+    for (auto& b : buffers_) FillLocked(b);
+    return true;
+  }
+
+  void OnSession(int event) {
+    if (event == ANDROPKG_AUDIO_ROUTE) return;
+    bool on = event == ANDROPKG_AUDIO_BACK, start = false;
+    {
+      std::lock_guard<std::mutex> l(lock_);
+      held_ = !on;
+      if (!on) {
+        streams_.erase(std::remove_if(streams_.begin(), streams_.end(), [](const Stream& s) { return s.loop == 0; }),
+                       streams_.end());
+      } else {
+        start = running_ || StartLocked();
+      }
+    }
+    if (!on) AudioQueuePause(queue_);
+    else if (start) AudioQueueStart(queue_, nullptr);
+    else andropkg_audio::api().stop(member_);
+  }
+
   void Post(jobject weak, int msg, int a1, int a2) {
     ScopedEnv env;
     jobject self = env->NewLocalRef(weak);
@@ -233,7 +253,10 @@ class Pool {
         stop = true;
       }
     }
-    if (stop) AudioQueueStop(p->queue_, false);
+    if (stop) {
+      AudioQueueStop(p->queue_, false);
+      andropkg_audio::api().stop(p->member_);
+    }
   }
 
   void FillLocked(AudioQueueBufferRef b) {
@@ -287,6 +310,8 @@ class Pool {
   std::vector<Stream> streams_;
   int next_sample_ = 1, next_stream_ = 1, idle_buffers_ = 0;
   bool running_ = false, released_ = false;
+  bool held_ = false;  // by the audio session
+  void* member_ = nullptr;
   std::atomic<bool> muted_{false};
 };
 

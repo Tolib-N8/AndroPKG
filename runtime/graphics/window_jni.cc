@@ -79,6 +79,7 @@ void andropkg_bind_skcanvas(JNIEnv* env, jobject canvas, SkCanvas* sk);
 }
 
 void andropkg_notifications_refresh();  // notifications.mm
+extern "C" void andropkg_audio_returned(void);  // audio_session.mm
 
 // ---- host frame sink ------------------------------------------------------------------
 
@@ -132,6 +133,7 @@ extern "C" __attribute__((visibility("default"))) void andropkg_device_turned(in
 /// The host app moved to the background (0) or foreground (1).
 extern "C" __attribute__((visibility("default"))) void andropkg_app_visibility(int visible) {
   if (visible) andropkg_notifications_refresh();
+  if (visible) andropkg_audio_returned();
   SetHostVisible(visible != 0);
 }
 
@@ -2702,7 +2704,7 @@ namespace {
 //     pad CODE[,MS] | stick AXIS=VALUE ... (the controller with id 10) |
 //     notify KEY|last open|dismiss|N [answer] (what the user does with a notification) |
 //     link URL (another iOS app opens it) | phone NAME=VALUE ... (andropkg_phone_changed) |
-//     bg | fg | lowmem (iOS warns of it) | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
+//     audio EVENT (andropkg_test_audio) | bg | fg | lowmem (iOS warns of it) | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
 //     shot PATH (the screen as shown now, as PNG) | log TEXT
 
 void Tap(float x, float y) {
@@ -2743,6 +2745,7 @@ extern "C" void andropkg_sensor_push(int type, const float* values, int count);
 extern "C" void andropkg_sensor_push_accuracy(int type, const float* values, int count, int accuracy);
 extern "C" void andropkg_media_command(const char* cmd, long long arg);
 extern "C" void andropkg_test_notify(const char* arg);
+extern "C" void andropkg_test_audio(const char* command);
 
 // Accelerometer samples at 50 Hz for `ms`; with `shake`, the x axis swings +-2.5 g.
 void PushAccel(float x, float y, float z, int ms, bool shake) {
@@ -2844,6 +2847,8 @@ void RunTestScript(std::string script) {
       size_t sp2 = arg.find(' ');
       std::string c = arg.substr(0, sp2);
       andropkg_media_command(c.c_str(), sp2 == std::string::npos ? 0 : atoll(arg.c_str() + sp2 + 1));
+    } else if (op == "audio") {
+      andropkg_test_audio(arg.c_str());
     } else if (op == "notify") {
       andropkg_test_notify(arg.c_str());
     } else if (op == "link") {

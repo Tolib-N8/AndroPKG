@@ -32,7 +32,8 @@ void andropkg_effects_process_pcm(void* source, void* pcm, int is_float, int cha
 
 /// Whether the source's session (or the output mix) has effects.
 int andropkg_effects_wanted(void* source);
-/// Calls `fn` whenever an effect is made, on the thread that made it, until ctx is unwatched.
+/// Calls `fn` whenever an effect is made or a pre-processing one changes, on the thread that did it,
+/// until ctx is unwatched (not from `fn`): no call follows then.
 void andropkg_effects_watch(void (*fn)(void* ctx), void* ctx);
 void andropkg_effects_unwatch(void* ctx);
 

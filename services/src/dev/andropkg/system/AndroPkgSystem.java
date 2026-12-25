@@ -403,7 +403,7 @@ public final class AndroPkgSystem {
         services.put("wifi", LocalService.create("android.net.wifi.IWifiManager", new ConnectivityManagerImpl.Wifi()));
         services.put("bluetooth_manager", LocalService.create("android.bluetooth.IBluetoothManager", new BluetoothImpl.Manager()));
         services.put("servicediscovery", LocalService.create("android.net.nsd.INsdManager", new NsdManagerImpl()));
-        services.put("audio", LocalService.create("android.media.IAudioService", new AudioServiceImpl()));
+        services.put("audio", LocalService.create("android.media.IAudioService", AudioServiceImpl.INSTANCE));
         services.put("speech_recognition", LocalService.create("android.speech.IRecognitionServiceManager", new Speech.Recognizers()));
         services.put("shortcut", LocalService.create("android.content.pm.IShortcutService", Shortcuts.INSTANCE));
         services.put("print", LocalService.create("android.print.IPrintManager", PrintManagerImpl.INSTANCE));
@@ -411,7 +411,7 @@ public final class AndroPkgSystem {
         services.put("uri_grants", LocalService.create("android.app.IUriGrantsManager", new DocumentsImpl.UriGrants()));
         services.put("media.camera", LocalService.create("android.hardware.ICameraService", CameraServiceImpl.INSTANCE));
         services.put("media_session", LocalService.create("android.media.session.ISessionManager", mediaSessions));
-        services.put("media_router", LocalService.create("android.media.IMediaRouterService", new MediaRouterImpl()));
+        services.put("media_router", LocalService.create("android.media.IMediaRouterService", MediaRouterImpl.INSTANCE));
         services.put("graphicsstats", LocalService.create("android.view.IGraphicsStats", new GraphicsStatsImpl()));
         services.put("media_metrics", LocalService.create("android.media.metrics.IMediaMetricsManager", new MediaMetricsImpl()));
         services.put("clipboard", LocalService.create("android.content.IClipboard", clipboard));
@@ -591,7 +591,12 @@ public final class AndroPkgSystem {
                 Object resultTo, int resultCode, String resultData, Bundle map, String[] requiredPermissions,
                 String[] excludedPermissions, String[] excludePackages, int appOp, Bundle options, boolean serialized,
                 boolean sticky, int userId) {
-            return broadcasts.send(intent, sticky, resultTo);
+            if (!serialized) return broadcasts.send(intent, sticky, resultTo);
+            return broadcasts.sendOrdered(intent, resultTo, resultCode, resultData, map);
+        }
+
+        public void finishReceiver(IBinder who, int resultCode, String resultData, Bundle map, boolean abort, int flags) {
+            broadcasts.finished(resultCode, resultData, map, abort);
         }
 
         public Object getIntentSenderWithFeature(int type, String packageName, String featureId, IBinder token,

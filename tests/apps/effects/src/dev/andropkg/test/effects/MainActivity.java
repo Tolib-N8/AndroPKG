@@ -299,6 +299,13 @@ public class MainActivity extends Activity {
         t.release();
     }
 
+    /** (AVPlayer starts a film over with a gap.) */
+    private int loudest() throws InterruptedException {
+        int most = -9600;
+        for (int i = 0; i < 10; i++, Thread.sleep(50)) most = Math.max(most, rms());
+        return most;
+    }
+
     /** How fast the player gets on. */
     private static double speed(MediaPlayer mp) throws InterruptedException {
         long start = System.nanoTime();
@@ -360,12 +367,12 @@ public class MainActivity extends Activity {
             mp.start();
             boolean came = some.await(5, TimeUnit.SECONDS);
             Thread.sleep(600);
-            int before = rms();
+            int before = loudest();
             Equalizer eq = new Equalizer(0, mp.getAudioSessionId());  // (made while it plays)
             for (short i = 0; i < 5; i++) eq.setBandLevel(i, (short) -1500);
             eq.setEnabled(true);
             Thread.sleep(1500);
-            int quieter = rms();
+            int quieter = loudest();
             check(name, came && ffts.get() > 0 && before > -4000 && quieter < before - 600 && quieter > -9000, "waves " + (waves.get() > 4)
                     + " ffts " + (ffts.get() > 4) + ", rms " + before + " then " + quieter);
             if (name.equals("movie")) {
@@ -395,8 +402,8 @@ public class MainActivity extends Activity {
             eq.release();
             mp.release();
         }
-        Thread.sleep(700);
-        int silence = rms();
+        int silence = 0;  // (AVPlayer's tap was up to a second ahead)
+        for (int i = 0; i < 20 && silence != -9600; i++, Thread.sleep(100)) silence = rms();
         SoundPool pool = new SoundPool.Builder().setMaxStreams(2).build();
         CountDownLatch loaded = new CountDownLatch(1);
         pool.setOnLoadCompleteListener((p, id, status) -> loaded.countDown());

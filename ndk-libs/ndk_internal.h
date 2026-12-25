@@ -70,6 +70,14 @@ void ndk_log(int prio, const char *fmt, ...) __attribute__((format(printf, 2, 3)
 void *ndk_effects_new(int *session, int delay_ms);  // *session 0: a new one; below 0: none
 void ndk_effects_free(void *source);
 void ndk_effects_run(void *source, void *pcm, bool is_float, int channels, int frames, int rate);
+// A stream's place in the audio session (aaudio.c). iOS may silence the app: a call, Siri, an alarm.
+// The stream runs on then, unheard, as on Android: instead of sound(true), take() is called at its pace.
+typedef struct NdkSession NdkSession;
+NdkSession *ndk_session_new(bool (*sound)(void *ctx, bool on), void (*take)(void *ctx), void *ctx, int frames, int rate);
+bool ndk_session_start(NdkSession *s);  // calls sound(true), or take() from now on; false: sound() failed
+void ndk_session_stop(NdkSession *s);   // no call of either follows
+void ndk_session_free(NdkSession *s);
+int ndk_audio_device(bool input);       // the AudioDeviceInfo id in use
 enum { NDK_LOG_DEBUG = 3, NDK_LOG_INFO = 4, NDK_LOG_WARN = 5, NDK_LOG_ERROR = 6 };
 
 // ---- errno (libc_errno.c) ------------------------------------------------------------------

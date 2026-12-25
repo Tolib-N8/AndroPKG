@@ -32,6 +32,8 @@
 #include <vector>
 
 #include "audio_effects.h"
+#include "audio_session.h"
+#include "volume_shaper.h"
 #include "decoder.h"
 #include "jni_defaults.h"
 
@@ -54,7 +56,7 @@ jmethodID gPostEvent;     // static postEventFromNative(Object, int, int, int, O
 
 enum {
   MEDIA_PREPARED = 1, MEDIA_PLAYBACK_COMPLETE = 2, MEDIA_SEEK_COMPLETE = 4, MEDIA_STARTED = 6,
-  MEDIA_PAUSED = 7, MEDIA_STOPPED = 8, MEDIA_ERROR = 100, MEDIA_SET_VIDEO_SIZE = 5,
+  MEDIA_PAUSED = 7, MEDIA_STOPPED = 8, MEDIA_ERROR = 100, MEDIA_SET_VIDEO_SIZE = 5, MEDIA_AUDIO_ROUTING_CHANGED = 10000,
 };
 constexpr int kErrorUnknown = 1, kErrorIo = -1004, kErrorUnsupported = -1010;
 
@@ -78,12 +80,6 @@ class ScopedEnv {
   JNIEnv* env_ = nullptr;
   bool attached_ = false;
 };
-
-void ActivateAudioSession() {
-  // (audio_input.mm, in libandroid_runtime)
-  static auto* play = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "andropkg_audio_session_play"));
-  if (play) play();
-}
 
 /// MIME type from the first bytes, or nil if AVFoundation cannot play it.
 NSString* SniffMime(const uint8_t* b, size_t n, bool* unsupported) {
@@ -179,7 +175,7 @@ class PcmBackend {
     {
       std::lock_guard<std::recursive_mutex> l(lock_);
       since_ = NowLocked() - heard_;
-      since_ns_ = playing_ ? Clock() : 0;
+      since_ns_ = playing_ && !held_ ? Clock() : 0;
       speed_ = speed;
     }
     AudioQueueSetParameter(queue_, kAudioQueueParam_PlayRate, speed);
@@ -193,10 +189,25 @@ class PcmBackend {
       if (playing_) return;
       if (finished_) RewindLocked();
       playing_ = true;
-      since_ns_ = Clock();
       PrimeLocked();
+      if (held_) return;
+      since_ns_ = Clock();
     }
     AudioQueueStart(queue_, nullptr);
+  }
+
+  /// iOS does not let it sound: it stands still.
+  void Hold(bool on) {
+    {
+      std::lock_guard<std::recursive_mutex> l(lock_);
+      if (held_ == on) return;
+      if (on) since_ = NowLocked() - heard_;
+      held_ = on;
+      if (!playing_) return;
+      since_ns_ = on ? 0 : Clock();
+    }
+    if (on) AudioQueuePause(queue_);
+    else AudioQueueStart(queue_, nullptr);
   }
 
   void Pause() {
@@ -350,7 +361,7 @@ class PcmBackend {
   int64_t at_ = 0, heard_ = 0;  // positions in frames: of the decoder, of what has been played
   int64_t since_ = 0, since_ns_ = 0;  // how much of the next buffer had been, and when; 0: it is not played
   float speed_ = 1;
-  bool stretch_ = false;
+  bool stretch_ = false, held_ = false;
   std::atomic<bool> playing_{false}, looping_{false};
   bool eos_ = false, finished_ = false;
   Ended ended_;
@@ -419,6 +430,12 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
   int sendTo_;  // an auxiliary effect
   float sendLevel_;
   void* watch_;  // of the effects that the app makes
+  void* member_;  // of the audio session
+  std::atomic<bool> held_;  // by it
+  std::mutex pcmLock_;  // pcm_, for other threads than the app's
+  std::unique_ptr<andropkg_media::VolumeShapers> shapers_;
+  std::atomic<float> shaped_;
+  std::atomic<bool> watchesRoute_;
 }
 @property(nonatomic, strong) AVPlayerItemVideoOutput* videoOutput;
 @property(nonatomic) int videoWidth;
@@ -445,8 +462,32 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
     _volume = 1.f;
     _speed = _pitch = 1.f;
     _durationMs = -1;
+    shaped_ = 1;
+    __weak AndropkgPlayer* weakSelf = self;
+    shapers_ = std::make_unique<andropkg_media::VolumeShapers>([weakSelf](float v) {
+      AndropkgPlayer* me = weakSelf;
+      if (!me) return;
+      me->shaped_ = v;
+      [me applyVolume];
+    });
   }
   return self;
+}
+
+- (std::shared_ptr<PcmBackend>)pcm {
+  std::lock_guard<std::mutex> l(pcmLock_);
+  return pcm_;
+}
+
+- (void)setPcm:(std::shared_ptr<PcmBackend>)pcm {
+  std::lock_guard<std::mutex> l(pcmLock_);
+  pcm_.swap(pcm);
+}
+
+- (void)applyVolume {
+  float v = _volume * shaped_;
+  _player.volume = v;
+  if (auto pcm = [self pcm]) pcm->SetVolume(v);
 }
 
 - (void)post:(int)what arg1:(int)a1 arg2:(int)a2 {
@@ -468,7 +509,7 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
   videoTimer_ = nil;
   _videoOutput = nil;
   if (pcm_) pcm_->Stop();
-  pcm_.reset();
+  [self setPcm:nullptr];
   if (_endObserver) [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
   _endObserver = nil;
   if (_timeObserver) [_player removeTimeObserver:_timeObserver];
@@ -476,7 +517,7 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
   [_player pause];
   _player = nil;
   _item = nil;
-  _playing = NO;
+  [self stopped];
   if (_tempPath) unlink(_tempPath.fileSystemRepresentation);
   _tempPath = nil;
 }
@@ -492,19 +533,20 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
     pcm = nullptr;  // (AVPlayer knows more: more than two channels, for one)
   }
   if (pcm) {
-    pcm->SetVolume(_volume);
+    pcm->SetVolume(_volume * shaped_);
     if (_speed != 1 || _pitch != 1) pcm->SetSpeed(_speed, _pitch);
     pcm->SetLooping(_looping);
+    pcm->Hold(held_);
     __weak AndropkgPlayer* weakSelf = self;
     pcm->OnEnded([weakSelf] {
       AndropkgPlayer* me = weakSelf;
       if (!me) return;
-      me.playing = NO;
+      [me stopped];
       me.ended = YES;
       [me post:MEDIA_PLAYBACK_COMPLETE arg1:0 arg2:0];
     });
     _durationMs = pcm->DurationMs();
-    pcm_ = pcm;
+    [self setPcm:pcm];
     return 0;
   }
   NSMutableDictionary* opts = [NSMutableDictionary dictionary];
@@ -528,7 +570,7 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
   [self setUpVideo:asset];
   _player = [AVPlayer playerWithPlayerItem:_item];
   _player.actionAtItemEnd = AVPlayerActionAtItemEndPause;
-  _player.volume = _volume;
+  _player.volume = _volume * shaped_;
   __weak AndropkgPlayer* weakSelf = self;
   _endObserver = [[NSNotificationCenter defaultCenter]
       addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
@@ -626,12 +668,28 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
     return;
   }
   _ended = YES;
-  _playing = NO;
+  [self stopped];
   [self post:MEDIA_PLAYBACK_COMPLETE arg1:0 arg2:0];
 }
 
+- (void)stopped {
+  _playing = NO;
+  shapers_->Playing(false);
+  andropkg_audio::api().stop(member_);
+}
+
+// From the audio session.
+- (void)hold:(BOOL)on {
+  if (on == held_.exchange(on)) return;
+  shapers_->Playing(!on && _playing);
+  if (auto pcm = [self pcm]) pcm->Hold(on);
+  if (on) [_player pause];
+  else if (_playing) [_player playImmediatelyAtRate:_speed];
+}
+
 - (void)start {
-  ActivateAudioSession();
+  [self hold:!andropkg_audio::api().start(member_)];
+  shapers_->Playing(!held_);
   if (pcm_) {
     _ended = NO;
     _playing = YES;
@@ -643,7 +701,7 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
   if (_ended) [_player seekToTime:kCMTimeZero];  // start() after completion replays
   _ended = NO;
   _playing = YES;
-  [_player playImmediatelyAtRate:_speed];
+  if (!held_) [_player playImmediatelyAtRate:_speed];
   [self post:MEDIA_STARTED arg1:0 arg2:0];
 }
 @end
@@ -676,9 +734,14 @@ void EnsurePlayerIds(JNIEnv* env) {
   gPostEvent = env->GetStaticMethodID(gMediaPlayerClass, "postEventFromNative", "(Ljava/lang/Object;IIILjava/lang/Object;)V");
 }
 
-// A new effect, maybe for a player that plays already.
 struct Watch {
   __weak AndropkgPlayer* player;
+  static void Session(void* self, int event) {
+    AndropkgPlayer* p = static_cast<Watch*>(self)->player;
+    if (event != ANDROPKG_AUDIO_ROUTE) [p hold:event == ANDROPKG_AUDIO_LOST];
+    else if (p && p->watchesRoute_) [p post:MEDIA_AUDIO_ROUTING_CHANGED arg1:0 arg2:0];
+  }
+  // A new effect, maybe for a player that plays already.
   static void Made(void* self) {
     AndropkgPlayer* p = static_cast<Watch*>(self)->player;
     if (p) dispatch_async([AndropkgPlayer queue], ^{ [p tapEffects]; });
@@ -694,6 +757,7 @@ void mp_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attribution*/, 
   p->effects_ = Effects(effects.source(p->session_, 0), effects.source_free);
   p->watch_ = new Watch{p};
   effects.watch(Watch::Made, p->watch_);
+  p->member_ = andropkg_audio::api().join(0, Watch::Session, p->watch_);
   env->SetLongField(thiz, gNativeContext, reinterpret_cast<jlong>((__bridge_retained void*)p));
 }
 
@@ -703,10 +767,10 @@ void mp_release(JNIEnv* env, jobject thiz) {
   env->SetLongField(thiz, gNativeContext, 0);
   AndropkgPlayer* p = (__bridge_transfer AndropkgPlayer*)reinterpret_cast<void*>(ctx);
   andropkg_effects::api().unwatch(p->watch_);
-  // (One that is being told right now.)
-  auto* watch = static_cast<Watch*>(p->watch_);
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ delete watch; });
   [p teardown];
+  andropkg_audio::api().leave(p->member_);
+  p->member_ = nullptr;
+  delete static_cast<Watch*>(p->watch_);
   if (p->weak_) env->DeleteGlobalRef(p->weak_);
   p->weak_ = nullptr;
 }
@@ -834,15 +898,16 @@ void mp_start(JNIEnv* env, jobject thiz) {
 
 void mp_pause(JNIEnv* env, jobject thiz) {
   AndropkgPlayer* p = GetOrThrow(env, thiz);
+  if (p) p->shapers_->Playing(false);
   if (p && p->pcm_) {
     p->pcm_->Pause();
-    p.playing = NO;
+    [p stopped];
     [p post:MEDIA_PAUSED arg1:0 arg2:0];
     return;
   }
   if (!p || !p.player) return;
   [p.player pause];
-  p.playing = NO;
+  [p stopped];
   [p post:MEDIA_PAUSED arg1:0 arg2:0];
 }
 
@@ -850,14 +915,14 @@ void mp_stop(JNIEnv* env, jobject thiz) {
   AndropkgPlayer* p = GetOrThrow(env, thiz);
   if (p && p->pcm_) {
     p->pcm_->Stop();
-    p.playing = NO;
+    [p stopped];
     [p post:MEDIA_STOPPED arg1:0 arg2:0];
     return;
   }
   if (!p || !p.player) return;
   [p.player pause];
   [p.player seekToTime:kCMTimeZero];
-  p.playing = NO;
+  [p stopped];
   [p post:MEDIA_STOPPED arg1:0 arg2:0];
 }
 
@@ -903,8 +968,7 @@ jint mp_getDuration(JNIEnv* env, jobject thiz) {
 void mp_setVolume(JNIEnv* env, jobject thiz, jfloat l, jfloat r) {
   if (AndropkgPlayer* p = GetOrThrow(env, thiz)) {
     p.volume = std::max(l, r);
-    p.player.volume = p.volume;
-    if (p->pcm_) p->pcm_->SetVolume(p.volume);
+    [p applyVolume];
   }
 }
 
@@ -933,7 +997,7 @@ void mp_setPlaybackParams(JNIEnv* env, jobject thiz, jobject params) {
   if (speed > 0) p.speed = speed;
   if (p->pcm_) p->pcm_->SetSpeed(p.speed, p.pitch);
   if (speed == 0) mp_pause(env, thiz);
-  else if (p.playing && p.player) p.player.rate = p.speed;
+  else if (p.playing && p.player && !p->held_) p.player.rate = p.speed;
   else if (!p.playing) mp_start(env, thiz);
 }
 
@@ -955,6 +1019,21 @@ jint mp_invoke(JNIEnv* env, jobject, jobject /*request*/, jobject reply) {
   env->CallVoidMethod(reply, env->GetMethodID(c, "writeInt", "(I)V"), 0);
   env->DeleteLocalRef(c);
   return 0;
+}
+
+jint mp_applyShaper(JNIEnv* env, jobject thiz, jobject configuration, jobject operation) {
+  AndropkgPlayer* p = Get(env, thiz);
+  return p ? p->shapers_->Apply(env, configuration, operation) : -38;
+}
+jobject mp_shaperState(JNIEnv* env, jobject thiz, jint id) {
+  AndropkgPlayer* p = Get(env, thiz);
+  return p ? p->shapers_->State(env, id) : nullptr;
+}
+
+jint mp_routedDevice(JNIEnv*, jobject) { return andropkg_audio::api().output(); }
+jboolean mp_setOutputDevice(JNIEnv*, jobject, jint) { return JNI_TRUE; }  // (iOS has one for all of an app)
+void mp_watchRoute(JNIEnv* env, jobject thiz, jboolean on) {
+  if (AndropkgPlayer* p = Get(env, thiz)) p->watchesRoute_ = on;
 }
 
 jint mp_getAudioStreamType(JNIEnv*, jobject) { return 3; /* STREAM_MUSIC */ }
@@ -1023,6 +1102,11 @@ const JNINativeMethod kMediaPlayer[] = {
     M("getPlaybackParams", "()Landroid/media/PlaybackParams;", mp_getPlaybackParams),
     M("native_invoke", "(Landroid/os/Parcel;Landroid/os/Parcel;)I", mp_invoke),
     M("_getAudioStreamType", "()I", mp_getAudioStreamType),
+    M("native_applyVolumeShaper", "(Landroid/media/VolumeShaper$Configuration;Landroid/media/VolumeShaper$Operation;)I", mp_applyShaper),
+    M("native_getVolumeShaperState", "(I)Landroid/media/VolumeShaper$State;", mp_shaperState),
+    M("native_getRoutedDeviceId", "()I", mp_routedDevice),
+    M("native_setOutputDevice", "(I)Z", mp_setOutputDevice),
+    M("native_enableDeviceCallback", "(Z)V", mp_watchRoute),
     M("getAudioSessionId", "()I", mp_getAudioSessionId),
     M("native_setAudioSessionId", "(I)V", mp_setAudioSessionId),
     M("attachAuxEffect", "(I)V", mp_attachAuxEffect),

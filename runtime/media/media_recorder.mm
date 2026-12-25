@@ -267,7 +267,7 @@ class Recorder {
     }
     if (audio()) {
       auto open = Host<decltype(&andropkg_mic_open)>("andropkg_mic_open");
-      mic_ = open ? open(audioTrack_.rate, audioTrack_.channels, 0, OnSound, this) : nullptr;
+      mic_ = open ? open(audioTrack_.rate, audioTrack_.channels, 0, config.audioSource, 0, OnSound, this) : nullptr;
       if (!mic_) {
         Stop();
         return Fail(why, "the microphone does not start (is RECORD_AUDIO granted?)");

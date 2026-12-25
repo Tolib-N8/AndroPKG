@@ -1,6 +1,7 @@
 package dev.andropkg.system;
 
 import android.content.pm.ProviderInfo;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Process;
@@ -12,6 +13,7 @@ import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * The "settings" content provider (Settings.Global/Secure/System) in process. Settings is read
@@ -55,21 +57,30 @@ final class SettingsProvider {
         int sep = method.indexOf('_');
         if (sep < 0) return null;
         String op = method.substring(0, sep);
-        Map<String, String> t = table(method.substring(sep + 1).toLowerCase());
+        String name = method.substring(sep + 1).toLowerCase();
+        Map<String, String> t = table(name);
         Bundle result = new Bundle();
         switch (op) {
             case "GET":
                 result.putString("value", t.containsKey(arg) ? t.get(arg) : live(arg));
                 return result;
             case "PUT":
-                t.put(arg, extras == null ? null : extras.getString("value"));
+                String value = extras == null ? null : extras.getString("value");
+                if (!Objects.equals(t.put(arg, value), value)) changed(name, arg);
                 return result;
             case "DELETE":
-                result.putInt("result", t.remove(arg) == null ? 0 : 1);
+                boolean was = t.remove(arg) != null;
+                if (was) changed(name, arg);
+                result.putInt("result", was ? 1 : 0);
                 return result;
             default:
                 return null;
         }
+    }
+
+    /** Whoever watches Settings.<table>.getUriFor(name), or the whole table. */
+    private static void changed(String table, String name) {
+        ContentServiceImpl.INSTANCE.changed(new Uri.Builder().scheme("content").authority(AUTHORITY).appendPath(table).appendPath(name).build());
     }
 
     /** What is not the same for everyone, or may change. */
