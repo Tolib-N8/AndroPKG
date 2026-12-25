@@ -20,6 +20,7 @@
 
 #include <dlfcn.h>
 #include <net/if.h>
+#include <net/if_dl.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 
@@ -30,6 +31,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "host_permissions.h"
@@ -737,13 +739,15 @@ Traffic CountTraffic() {
     if_msghdr head;
     memcpy(&head, &list[at], sizeof head);
     if (head.ifm_msglen == 0) break;
-    if (head.ifm_type == kInfo2 && at + sizeof(if_msghdr2) <= size) {
+    if (head.ifm_type == kInfo2 && head.ifm_msglen >= sizeof(if_msghdr2) && at + sizeof(if_msghdr2) <= size) {
       if_msghdr2 m;
       memcpy(&m, &list[at], sizeof m);
-      char name[IF_NAMESIZE] = "";
-      if_indextoname(m.ifm_index, name);
-      const bool mobile = strncmp(name, "pdp_ip", 6) == 0;
-      if (mobile || strncmp(name, "en", 2) == 0) {
+      // (Its name comes right after. if_indextoname() would ask for all interfaces again, for each.)
+      sockaddr_dl link = {};
+      memcpy(&link, list.data() + at + sizeof m, std::min(sizeof link, std::min(size - at, size_t{head.ifm_msglen}) - sizeof m));
+      const std::string_view name(link.sdl_data, std::min(size_t{link.sdl_nlen}, sizeof link.sdl_data));
+      const bool mobile = name.substr(0, 6) == "pdp_ip";
+      if (mobile || name.substr(0, 2) == "en") {
         const int64_t n[4] = {(int64_t)m.ifm_data.ifi_ibytes, (int64_t)m.ifm_data.ifi_ipackets,
                               (int64_t)m.ifm_data.ifi_obytes, (int64_t)m.ifm_data.ifi_opackets};
         for (int i = 0; i < 4; i++) {
@@ -759,8 +763,15 @@ Traffic CountTraffic() {
 
 Traffic gTrafficAtStart;
 
+// Where it is counted: it takes milliseconds, and the start does not wait for it.
+dispatch_queue_t TrafficQueue() {
+  static dispatch_queue_t q = dispatch_queue_create("andropkg.traffic", DISPATCH_QUEUE_SERIAL);
+  return q;
+}
+
 jlongArray d_traffic(JNIEnv* env, jclass, jboolean since_start) {
-  const Traffic t = CountTraffic();
+  __block Traffic t;
+  dispatch_sync(TrafficQueue(), ^{ t = CountTraffic(); });
   jlong n[8];
   for (int i = 0; i < 4; i++) {
     n[i] = t.all[i] - (since_start ? gTrafficAtStart.all[i] : 0);
@@ -812,7 +823,7 @@ void andropkg_bind_device(JNIEnv* env, jclass c) {
   gCall.clip = env->GetStaticMethodID(c, "onClipChanged", "()V");
   env->GetJavaVM(&gVm);
   gDevice = static_cast<jclass>(env->NewGlobalRef(c));
-  gTrafficAtStart = CountTraffic();
+  dispatch_async(TrafficQueue(), ^{ gTrafficAtStart = CountTraffic(); });
 #if TARGET_OS_IPHONE
   if (Pretend()) return;
   [NSNotificationCenter.defaultCenter addObserverForName:UIPasteboardChangedNotification object:nil queue:nil

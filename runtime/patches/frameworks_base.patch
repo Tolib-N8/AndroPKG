@@ -1005,10 +1005,20 @@ index 6744c6c..6fce6f9 100644
  #else
      int descriptor = jniGetFDFromFileDescriptor(env, fileDescriptor);
 diff --git a/libs/hwui/jni/Typeface.cpp b/libs/hwui/jni/Typeface.cpp
-index 209b35c..346adbb 100644
+index 209b35c..107024e 100644
 --- a/libs/hwui/jni/Typeface.cpp
 +++ b/libs/hwui/jni/Typeface.cpp
-@@ -145,6 +145,9 @@ static void Typeface_registerGenericFamily(JNIEnv *env, jobject, jstring familyN
+@@ -34,6 +34,9 @@
+ #include "SkData.h"
+ #include "SkTypeface.h"
+ #include "fonts/Font.h"
++#if defined(ANDROPKG)
++#include "andropkg/paths.h"
++#endif
+ 
+ #ifdef __ANDROID__
+ #include <sys/stat.h>
+@@ -145,6 +148,9 @@ static void Typeface_registerGenericFamily(JNIEnv *env, jobject, jstring familyN
      ScopedUtfChars familyNameChars(env, familyName);
      minikin::SystemFonts::registerFallback(familyNameChars.c_str(),
                                             toTypeface(ptr)->fFontCollection);
@@ -1018,6 +1028,18 @@ index 209b35c..346adbb 100644
  }
  
  #ifdef __ANDROID__
+@@ -187,7 +193,11 @@ static sk_sp<SkData> makeSkDataCached(const std::string& path, bool hasVerity) {
+     std::lock_guard lock{mutex};
+     sk_sp<SkData>& entry = cache[path];
+     if (entry.get() == nullptr) {
++#if defined(ANDROPKG)
++        entry = SkData::MakeFromFileName(andropkg::TranslateAndroidPath(path.c_str()).c_str());
++#else
+         entry = SkData::MakeFromFileName(path.c_str());
++#endif
+     }
+     return entry;
+ }
 diff --git a/libs/hwui/jni/android_graphics_DisplayListCanvas.cpp b/libs/hwui/jni/android_graphics_DisplayListCanvas.cpp
 index f060bb3..91fd2be 100644
 --- a/libs/hwui/jni/android_graphics_DisplayListCanvas.cpp

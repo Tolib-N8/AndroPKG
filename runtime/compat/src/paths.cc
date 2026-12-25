@@ -6,8 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <TargetConditionals.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include <map>
+#include <mutex>
+#include <string>
 
 // True if `path` is `prefix` or below it ("/storage" matches "/storage" and "/storage/x").
 static bool Under(const char* path, const char* prefix, size_t n) {
@@ -167,6 +172,14 @@ extern "C" const char* andropkg_translate_path(const char* path, char* buf, size
 
   for (const char* p : kPartitions) {
     if (Under(path, p, strlen(p))) {
+      // (Typeface reads the list when its class is initialized, and looks for each file. services/.../FontMap.java
+      // has all of it already, and puts a list of nothing in its place for the moment.)
+      if (strcmp(path, "/system/etc/fonts.xml") == 0) {
+        if (const char* other = getenv("ANDROPKG_FONTS_XML")) {  // (Os.setenv() has translated it)
+          int n = snprintf(buf, len, "%s", other);
+          return (n > 0 && static_cast<size_t>(n) < len) ? buf : path;
+        }
+      }
       int n = snprintf(buf, len, "%s%s", root, path);
       return (n > 0 && static_cast<size_t>(n) < len) ? buf : path;
     }
@@ -174,15 +187,38 @@ extern "C" const char* andropkg_translate_path(const char* path, char* buf, size
   return path;
 }
 
+// realpath() of one of the few directories that everything lies in; empty as long as it isn't there.
+static std::string RealDirectory(const char* dir) {
+  static std::mutex& lock = *new std::mutex;
+  static auto& known = *new std::map<std::string, std::string>;
+  std::lock_guard<std::mutex> l(lock);
+  auto it = known.find(dir);
+  if (it != known.end()) return it->second;
+  char real[PATH_MAX];
+  if (realpath(dir, real) == nullptr) return "";
+  return known[dir] = real;
+}
+
 // `path` below the directory `host` (or what that one resolves to): the rest of it, else null.
 static const char* Below(const char* path, const char* host) {
   size_t n = strlen(host);
   while (n > 1 && host[n - 1] == '/') n--;
   if (n > 1 && Under(path, host, n)) return path + n;
-  char real[PATH_MAX];
-  if (realpath(host, real) == nullptr) return nullptr;
-  n = strlen(real);
-  return n > 1 && Under(path, real, n) ? path + n : nullptr;
+  const std::string real = RealDirectory(host);
+  n = real.size();
+  return n > 1 && Under(path, real.c_str(), n) ? path + n : nullptr;
+}
+
+extern "C" char* andropkg_realpath(const char* path) {
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+  const char* root = getenv("ANDROPKG_ANDROID_ROOT");
+  const size_t n = root != nullptr ? strlen(root) : 0;
+  if (n > 1 && Under(path, root, n) && strstr(path + n, "/.") == nullptr) {
+    const std::string real = RealDirectory(root);
+    if (!real.empty()) return strdup((real + (path + n)).c_str());
+  }
+#endif
+  return realpath(path, nullptr);
 }
 
 extern "C" const char* andropkg_android_path(const char* asked, const char* host, char* buf, size_t len) {

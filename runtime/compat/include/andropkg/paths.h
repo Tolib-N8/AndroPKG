@@ -13,6 +13,9 @@ const char* andropkg_translate_path(const char* path, char* buf, size_t len);
 /// The other way, for what the system says a path resolves to (realpath): `host` as the Android
 /// path that apps know, when it was `asked` for by one ("/sdcard/x" -> "/storage/emulated/0/x").
 const char* andropkg_android_path(const char* asked, const char* host, char* buf, size_t len);
+/// realpath(path, NULL), which takes iOS a third of a millisecond, without asking for what lies in the
+/// app's bundle: nothing there is a link, but it isn't said whether the file exists.
+char* andropkg_realpath(const char* path);
 #ifdef __cplusplus
 }
 

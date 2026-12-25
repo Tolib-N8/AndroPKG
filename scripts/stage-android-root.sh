@@ -21,17 +21,23 @@ while read -r dev; do
   [ -n "$dev" ] || continue
   mkdir -p "$out$(dirname "$dev")"
   cp "$pb/bootclasspath/$(basename "$dev")" "$out$dev"
-  # Preverified classes (scripts/preverify.sh boot): <dir>/oat/arm64/<jar>.vdex
+  # Preverified classes (scripts/preverify.sh boot): <dir>/oat/arm64/<jar>.vdex. (boot.vdex has them, too.)
   v="$root/build/android-root$(dirname "$dev")/oat/arm64/$(basename "$dev" .jar).vdex"
-  if [ -z "${ANDROPKG_NO_PREVERIFY:-}" ] && [ -f "$v" ]; then
+  if [ -n "${ANDROPKG_NO_AOT:-}" ] && [ -z "${ANDROPKG_NO_PREVERIFY:-}" ] && [ -f "$v" ]; then
     mkdir -p "$out$(dirname "$dev")/oat/arm64"; cp "$v" "$out$(dirname "$dev")/oat/arm64/"
-  fi
-  c="$code$(dirname "$dev")/oat/arm64/$(basename "$dev" .jar)"
-  if [ -z "${ANDROPKG_NO_AOT:-}" ] && [ -f "$c.odex" ]; then
-    mkdir -p "$out$(dirname "$dev")/oat/arm64"; cp "$c.odex" "$c.vdex" "$out$(dirname "$dev")/oat/arm64/"
   fi
 done < "$pb/bootclasspath.txt"
 cp "$pb/bootclasspath.txt" "$out/bootclasspath.txt"
+if [ -z "${ANDROPKG_NO_AOT:-}" ]; then
+  mkdir -p "$out/system/framework/oat/arm64"
+  cp "$code"/system/framework/oat/arm64/boot.*dex "$out/system/framework/oat/arm64/"
+fi
+# The boot image: the framework's classes, ready to use (ANDROPKG_NO_IMAGE=1: without it).
+if [ -z "${ANDROPKG_NO_IMAGE:-}" ]; then
+  "$root/scripts/boot-image.sh" --if-changed
+  mkdir -p "$out/system/framework/arm64"
+  cp -c "$root/build/android-root/system/framework/arm64/boot.art" "$out/system/framework/arm64/"
+fi
 cp "$pb/framework-res.apk" "$out/system/framework/"
 cp "$pb/build.prop" "$out/system/build.prop"
 mkdir -p "$out/system/etc" "$out/system/fonts"
@@ -54,6 +60,7 @@ compile() {
     echo "$n: could not be compiled, it will be interpreted" >&2; rm -f "$2/oat/arm64/${n%.*}.odex"; }
 }
 compile "$root/build/services/services.dex" "$out/system/framework" andropkg-services.dex
+"$root/scripts/start-files.sh" "$out"
 # ANDROPKG_STAGE_ONLY=<name>: only that app (an IPA of one app, scripts/convert-ipa.sh; the
 # runner's --apk). ANDROPKG_STAGE_ONLY=- : no apps (the runner's plain-Java tests). Unset: all.
 # The apps of an earlier staging are removed: the iPhone gets what is asked for, nothing more.
