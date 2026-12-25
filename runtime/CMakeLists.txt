@@ -225,7 +225,8 @@ add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.
             ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/service_discovery.cc
             ${CMAKE_CURRENT_SOURCE_DIR}/media/bluetooth.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/bluetooth_peripheral.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/speech.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/contacts.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/calendar.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_effects.cc)
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/calendar.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/face_detector.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_effects.cc)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/tags.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/media_extractor.cc

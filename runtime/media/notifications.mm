@@ -246,7 +246,8 @@ void Answered(const Answer& a) {
       return;
     }
   }
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ Deliver(a); });
+  const Answer copy = a;  // (a block keeps a reference as it is)
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ Deliver(copy); });
 }
 
 }  // namespace

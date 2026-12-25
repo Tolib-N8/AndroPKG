@@ -134,6 +134,21 @@ ANDROPKG_TEST_SCRIPT="wait 800; tap 540,1200; wait 1200; tap 30,2300" \
   run windows "\[windows\] second dialog cancelled by outside touch" $(apk windows)
 grep -q "\[windows\] dialog button clicked" "$log/windows.log" || fail "windows dialog tap" windows
 echo "ok   windows dialog tap"
+# The task: an activity without history, one moved to the front, results of finish(); the order of the windows
+# of activities and their dialogs. (The app is debuggable.)
+ANDROPKG_TEST_SCRIPT="until early dialog; wait 700; pixel 540,1200; pixel 540,300; back; until over; wait 2000; pixel 300,1201; pixel 800,1200; \
+pixel 800,300; back; wait 1500; pixel 300,1202" run stack "\[stack\] Main destroy" $(apk stack)
+was=$(sed -n 's/.*\[stack\] //p' "$log/stack.log" | tr '\n' ';')
+for want in "Splash create;Splash resume;Main stop;Splash pause;First create;First resume;Splash stop;Splash destroy;" \
+    "First stop;Second pause;First restart;First new intent 7;First resume;Second stop;First pause;Second restart;Second resume;First stop;First destroy;" \
+    "Second pause;Main restart;Main resume;Second stop;Second destroy;main in front, 2;" \
+    "Over create;Over resume;Over pause;Main resume;Over stop;Over destroy;"; do
+  case "$was" in *"$want"*) ;; *) fail "stack: not $want" stack ;; esac
+done
+for want in "540,1200 = ff0000" "540,300 = ff00ff" "300,1201 = 00ffff" "800,1200 = ffff00" "800,300 = 808080" "300,1202 = ffff00"; do
+  grep -q "test: pixel $want" "$log/stack.log" || fail "stack: pixel $want" stack
+done
+echo "ok   stack checks"
 # App components: services, broadcasts, pending intents, toasts, WebView.
 run components "\[components\] bound service destroyed" $(apk components)
 for want in "service started n=7 id=1" "service destroyed" "bound: pong" "dynamic receiver got dev.andropkg.test.PING" \
@@ -143,13 +158,41 @@ for want in "service started n=7 id=1" "service destroyed" "bound: pong" "dynami
   grep -q "\[components\] $want" "$log/components.log" || fail "components: $want" components
 done
 grep -q "toast: hello from components" "$log/components.log" || fail "components: toast" components
+# Components that are off, switched on and off by the app; again over the same data: that lasts.
+for want in "started from .MainActivity, set are 00000" "found \[\]\[\]false\[MainActivity\].MainActivity" \
+    "with those that are off \[OffReceiver\]\[OffService\]true\[MainActivity,OtherIcon\].MainActivity" "service null, type null" \
+    "now found \[OffReceiver\]\[OffService\]true\[OtherIcon\].OtherIcon" "now service true, type text/off" \
+    "not set: IllegalArgumentException" "not set: SecurityException" "the service got an intent" "the receiver got a broadcast" \
+    "changed package:dev.andropkg.test.components 1 OtherIcon true"; do
+  grep -q "\[components\] states: $want" "$log/components.log" || fail "components' states: $want" components
+done
+grep -q "got too early" "$log/components.log" && fail "components: one that is off was started" components
+run components-again "\[components\] states: at last \[\]\[\]false\[MainActivity\].MainActivity" $(apk components)
+grep -q "states: started from .OtherIcon, set are 11112" "$log/components-again.log" || fail "components' states are not kept" components-again
 echo "ok   components checks"
 # Platform services: connectivity, notification channels, asset fds, sensors, startActivities.
 ANDROPKG_TEST_SCRIPT="wait 300; accel 1,2,9.8" run platform "\[platform\] done" $(apk platform)
 for want in "network internet=true" "network callback available" "channel Channel one importance=2" \
-    "asset fd length=25" "accelerometer Accelerometer" "accel 1,2,10" "second created n=1" "second new intent n=2" "hardware bitmap pixel=ff00ff00" "parcel bitmap 4x4 pixel=ff00ff00" "software renderNode ffff0000,ff0000ff" "renderNode layer effect ff00ff00" "nsd manager=true" "nsd discover=true" "debug heap>0=true pss>0=true" "notification posted=true" "cache zip entries>0=true" "imagedecoder file=8x6 bytes=8x6" "proc status tracer=0 threads>0=true" "webview package=com.google.android.webview" "webview storage ok"; do
+    "asset fd length=25" "accelerometer Accelerometer" "accel 1,2,10" "second created n=1" "second new intent n=2" "hardware bitmap pixel=ff00ff00" "parcel bitmap 4x4 pixel=ff00ff00" "software renderNode ffff0000,ff0000ff" "renderNode layer effect ff00ff00" "nsd manager=true" "nsd discover=true" "debug heap>0=true pss>0=true" "notification posted=true" "cache zip entries>0=true" "imagedecoder file=8x6 bytes=8x6" "proc status tracer=0 threads>0=true" "webview package=com.google.android.webview" "webview storage ok" \
+    "shared memory cafebeef 10000 closed truetrue" "memory file 5000 read 4 2340 stream 4001 3 purged false" "faces in grey 0 null"; do
   grep -q "\[platform\] $want" "$log/platform.log" || fail "platform: $want" platform
 done
+# (The package manager: this app as far as it is asked, Android's own package, permissions, certificates, an APK in a file.)
+for want in "package asked for nothing: null null null null, times true" \
+    "package 2 activities, services null, 1 signature, features android.hardware.camera 0, defines dev.andropkg.test.platform.OWN 2" \
+    "package permissions [ACCESS_NETWORK_STATE=true, READ_PHONE_STATE=true, READ_MEDIA_IMAGES=true, WRITE_SECURE_SETTINGS=false, OWN=true, NOBODYS=false, READ_MEDIA_VISUAL_USER_SELECTED=true]" \
+    "signatures 0 -3 -4 -3, certificate true true false" 'archive dev.andropkg.test.platform 2 "Platform" signed true, assets of ' \
+    "android 14 34 uid 1000=1000 system true, 911 permissions, signed 1 c8a2e9, says OK, of 1000: [android]" \
+    'permission camera 1 "take pictures and videos" in "Camera", own 2 of dev.andropkg.test.platform, none, 16 groups' \
+    "permissions ACCESS_NETWORK_STATE+ READ_PHONE_STATE+ WRITE_SECURE_SETTINGS- VIBRATE- OWN+ NOBODYS- READ_MEDIA_VISUAL_USER_SELECTED+" "asked 77 [0, -1]"; do
+  grep -qF -- "[platform] $want" "$log/platform.log" || fail "platform: $want" platform
+done
+# (DnsResolver: an answer, or an error where there is no network; never for the question that was cancelled.)
+for want in "example.com \(answered, addresses code 0\|failed: \)" "no-such-name.invalid \(answered, nothing code 3\|failed: \)" \
+    "raw \(answered true code 0\|failed: \)"; do
+  grep -q "\[platform\] dns $want" "$log/platform.log" || fail "platform: dns $want" platform
+done
+grep -q "dns cancelled" "$log/platform.log" && fail "platform: a cancelled dns question was answered" platform
 echo "ok   platform checks"
 # Sound: MediaPlayer (raw resource, file + prepareAsync + seek, Ogg Opus), SoundPool (WAV + Ogg
 # Vorbis), streaming/static AudioTrack, MediaMetadataRetriever, audio focus, MediaSession.

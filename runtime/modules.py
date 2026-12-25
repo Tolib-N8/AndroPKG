@@ -252,6 +252,11 @@ TARGETS = [
                "frameworks/base/core/jni/android_util_CharsetUtils.cpp",
                "frameworks/base/core/jni/android_util_jar_StrictJarFile.cpp",
                "frameworks/base/core/jni/android_content_res_Configuration.cpp",
+               "frameworks/base/core/jni/android_content_res_ObbScanner.cpp",
+               # Memory with a descriptor (libcutils' ashmem-host.cpp: a file without a name)
+               "frameworks/base/core/jni/android_os_SharedMemory.cpp",
+               "frameworks/base/core/jni/android_os_MemoryFile.cpp",
+               "frameworks/base/core/jni/android_util_MemoryIntArray.cpp",
                # NDK libandroid pieces that only need androidfw (ndk-libs resolves them by name)
                "frameworks/base/native/android/asset_manager.cpp",
                "frameworks/base/native/android/configuration.cpp",

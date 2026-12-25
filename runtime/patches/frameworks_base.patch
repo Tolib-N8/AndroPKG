@@ -1,16 +1,29 @@
 diff --git a/core/jni/android_content_res_ApkAssets.cpp b/core/jni/android_content_res_ApkAssets.cpp
-index 87f9652..4c2618b 100644
+index 87f9652..7f54cf2 100644
 --- a/core/jni/android_content_res_ApkAssets.cpp
 +++ b/core/jni/android_content_res_ApkAssets.cpp
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,9 @@
  
  #include "android_content_res_ApkAssets.h"
  #include "core_jni_helpers.h"
 +#include "andropkg/paths.h"
++#include <map>
++#include <mutex>
  #include "jni.h"
  #include "nativehelper/ScopedUtfChars.h"
  
-@@ -225,30 +226,32 @@ static jlong NativeLoad(JNIEnv* env, jclass /*clazz*/, const format_type_t forma
+@@ -219,36 +222,43 @@ class LoaderAssetsProvider : public AssetsProvider {
+   std::string debug_name_;
+ };
+ 
++// andropkg: the paths that translated ones were loaded by, which is what Java is to hear of them (PackageParser looks
++// for the APK that it has just loaded by its path).
++static std::mutex gAndropkgPathsLock;
++static std::map<jlong, std::string> gAndropkgPaths;
++
+ static jlong NativeLoad(JNIEnv* env, jclass /*clazz*/, const format_type_t format,
+                         jstring java_path, const jint property_flags, jobject assets_provider) {
+   ScopedUtfChars path(env, java_path);
    if (path.c_str() == nullptr) {
      return 0;
    }
@@ -48,15 +61,40 @@ index 87f9652..4c2618b 100644
        apk_assets = ApkAssets::Load(std::move(assets), property_flags);
        break;
      }
-@@ -259,7 +262,7 @@ static jlong NativeLoad(JNIEnv* env, jclass /*clazz*/, const format_type_t forma
-   }
- 
-   if (apk_assets == nullptr) {
--    const std::string error_msg = base::StringPrintf("Failed to load asset path %s", path.c_str());
-+    const std::string error_msg = base::StringPrintf("Failed to load asset path %s", andropkg_path.c_str());
+@@ -263,7 +273,12 @@ static jlong NativeLoad(JNIEnv* env, jclass /*clazz*/, const format_type_t forma
      jniThrowException(env, "java/io/IOException", error_msg.c_str());
      return 0;
    }
+-  return CreateGuardedApkAssets(std::move(apk_assets));
++  const jlong ptr = CreateGuardedApkAssets(std::move(apk_assets));
++  if (andropkg_path != path.c_str()) {
++    std::lock_guard<std::mutex> g(gAndropkgPathsLock);
++    gAndropkgPaths[ptr] = path.c_str();
++  }
++  return ptr;
+ }
+ 
+ static jlong NativeLoadFromFd(JNIEnv* env, jclass /*clazz*/, const format_type_t format,
+@@ -404,10 +419,19 @@ static jlong NativeLoadEmpty(JNIEnv* env, jclass /*clazz*/, jint flags, jobject
+ }
+ 
+ static void NativeDestroy(JNIEnv* /*env*/, jclass /*clazz*/, jlong ptr) {
++  {
++    std::lock_guard<std::mutex> g(gAndropkgPathsLock);
++    gAndropkgPaths.erase(ptr);
++  }
+   DeleteGuardedApkAssets(ApkAssetsFromLong(ptr));
+ }
+ 
+ static jstring NativeGetAssetPath(JNIEnv* env, jclass /*clazz*/, jlong ptr) {
++    {
++        std::lock_guard<std::mutex> g(gAndropkgPathsLock);
++        auto it = gAndropkgPaths.find(ptr);
++        if (it != gAndropkgPaths.end()) return env->NewStringUTF(it->second.c_str());
++    }
+     auto scoped_apk_assets = ScopedLock(ApkAssetsFromLong(ptr));
+     auto apk_assets = scoped_apk_assets->get();
+     if (auto path = apk_assets->GetPath()) {
 diff --git a/core/jni/android_database_CursorWindow.cpp b/core/jni/android_database_CursorWindow.cpp
 index 2435406..919a260 100644
 --- a/core/jni/android_database_CursorWindow.cpp
@@ -253,6 +291,18 @@ index cdc9852..6b73937 100644
  
  static jclass egldisplayClass;
  static jclass eglsurfaceClass;
+diff --git a/core/jni/android_os_MemoryFile.cpp b/core/jni/android_os_MemoryFile.cpp
+index 8d91e63..2884b48 100644
+--- a/core/jni/android_os_MemoryFile.cpp
++++ b/core/jni/android_os_MemoryFile.cpp
+@@ -18,6 +18,7 @@
+ #include <utils/Log.h>
+ 
+ #include <cutils/ashmem.h>
++#include <linux/ashmem.h>  // andropkg: (cutils has it included for bionic only)
+ #include "core_jni_helpers.h"
+ #include <nativehelper/JNIPlatformHelp.h>
+ #include <unistd.h>
 diff --git a/core/jni/android_os_SystemProperties.cpp b/core/jni/android_os_SystemProperties.cpp
 index 7f3b32e..007ee7a 100644
 --- a/core/jni/android_os_SystemProperties.cpp
@@ -599,7 +649,7 @@ index 2a6dc7b..e361929 100644
  status_t CursorWindow::clear() {
      if (mReadOnly) {
 diff --git a/libs/hwui/RenderNode.cpp b/libs/hwui/RenderNode.cpp
-index 1c39db3..b347d21 100644
+index 1c39db3..603359f 100644
 --- a/libs/hwui/RenderNode.cpp
 +++ b/libs/hwui/RenderNode.cpp
 @@ -24,6 +24,10 @@
@@ -620,7 +670,7 @@ index 1c39db3..b347d21 100644
 +#ifdef ANDROPKG
 +    // andropkg: on whichever thread (the finalizer's): the layers of the tree under it go with it,
 +    // and one of its own that a software canvas or a renderer without a window gave it.
-+    std::unique_lock<std::recursive_mutex> gpu(andropkg_gpu::Mutex(), std::defer_lock);
++    std::unique_lock<andropkg_gpu::Lock> gpu(andropkg_gpu::Mutex(), std::defer_lock);
 +    if (hasLayer() || mDisplayList) gpu.lock();
 +    if (hasLayer()) setLayerSurface(nullptr);
 +#endif

@@ -76,7 +76,7 @@ final class PackageInstallerScreen {
             return;
         }
         String pkg = pi.packageName, label = label(pi.applicationInfo, file, pm);
-        PackageInfo had = pkg.equals(AndroPkgSystem.appInfo.packageName) ? AndroPkgSystem.packageInfo
+        PackageInfo had = pkg.equals(AndroPkgSystem.appInfo.packageName) ? ParsedPackages.own(0)
                 : PackageInstallerImpl.packageInfo(pkg, 0);
         Log.i(TAG, "opened " + pkg + " " + pi.versionName + (had != null ? " over " + had.versionName : ""));
         if (had != null && had.getLongVersionCode() > pi.getLongVersionCode()) {  // (INSTALL_FAILED_VERSION_DOWNGRADE)

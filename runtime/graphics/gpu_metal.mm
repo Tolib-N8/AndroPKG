@@ -68,8 +68,8 @@ State& S() {
 
 bool Enabled() { return S().context != nullptr; }
 
-std::recursive_mutex& Mutex() {
-  static std::recursive_mutex m;
+Lock& Mutex() {
+  static Lock m;
   return m;
 }
 
@@ -183,7 +183,7 @@ static id<MTLTexture> WithoutAlpha(id<MTLTexture> t) {
 
 sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer, bool alpha) {
   @autoreleasepool {
-  std::lock_guard<std::recursive_mutex> g(Mutex());
+  std::lock_guard<Lock> g(Mutex());
   State& s = S();
   auto pb = static_cast<CVPixelBufferRef>(pixel_buffer);
   if (!s.context || pb == nullptr || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) return nullptr;
@@ -210,7 +210,7 @@ sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer, bool alpha) {
 
 sk_sp<SkImage> ImageFromSurface(void* io_surface, bool alpha) {
   @autoreleasepool {
-  std::lock_guard<std::recursive_mutex> g(Mutex());
+  std::lock_guard<Lock> g(Mutex());
   State& s = S();
   auto surface = static_cast<IOSurfaceRef>(io_surface);
   if (!s.context || surface == nullptr) return nullptr;
@@ -252,7 +252,7 @@ void WhenDone(std::function<void()> fn) {
 
 sk_sp<SkImage> RasterImageOf(const sk_sp<SkImage>& image) {
   @autoreleasepool {
-  std::lock_guard<std::recursive_mutex> g(Mutex());
+  std::lock_guard<Lock> g(Mutex());
   State& s = S();
   if (!s.context) return nullptr;
   sk_sp<SkImage> raster = image->makeRasterImage();
@@ -287,7 +287,7 @@ struct Buffers::Impl {
 
 Buffers::Buffers() : impl(new Impl) {}
 Buffers::~Buffers() {
-  std::lock_guard<std::recursive_mutex> g(Mutex());
+  std::lock_guard<Lock> g(Mutex());
   impl->Release();
   delete impl;
 }
@@ -346,7 +346,7 @@ void Trim(int level) {
   constexpr int kRunningCritical = 15, kBackground = 40;
   if (level < kRunningCritical) return;
   @autoreleasepool {
-  std::lock_guard<std::recursive_mutex> g(Mutex());
+  std::lock_guard<Lock> g(Mutex());
   State& s = S();
   const bool all = level >= kBackground || !s.visible;
   if (s.context && all) {
@@ -370,7 +370,7 @@ void SetVisible(bool visible) {
   State& s = S();
   if (s.visible.exchange(visible) == visible || !s.context) return;
   // (This is the host's main thread, which a thread that draws may be waiting for.)
-  std::unique_lock<std::recursive_mutex> g(Mutex(), std::try_to_lock);
+  std::unique_lock<Lock> g(Mutex(), std::try_to_lock);
   for (int i = 0; i < 150 && !g.owns_lock(); i++) {
     usleep(2000);
     (void)g.try_lock();
@@ -384,7 +384,7 @@ int64_t AllocatedKB() { return S().device ? (int64_t)(S().device.currentAllocate
 }  // namespace andropkg_gpu
 
 extern "C" __attribute__((visibility("default"))) void andropkg_set_metal_layer(void* layer) {
-  std::lock_guard<std::recursive_mutex> g(andropkg_gpu::Mutex());
+  std::lock_guard<andropkg_gpu::Lock> g(andropkg_gpu::Mutex());
   andropkg_gpu::State& s = andropkg_gpu::S();
   if (!s.context) return;
   s.layer = (__bridge CAMetalLayer*)layer;

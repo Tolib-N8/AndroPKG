@@ -102,6 +102,10 @@ extern int register_android_text_Hyphenator(JNIEnv* env);
 extern int register_android_util_CharsetUtils(JNIEnv* env);
 extern int register_android_util_jar_StrictJarFile(JNIEnv* env);
 extern int register_android_content_res_Configuration(JNIEnv* env);
+extern int register_android_content_res_ObbScanner(JNIEnv* env);
+extern int register_android_os_SharedMemory(JNIEnv* env);
+extern int register_android_os_MemoryFile(JNIEnv* env);
+extern int register_android_util_MemoryIntArray(JNIEnv* env);
 }  // namespace android
 
 // hwui's android.graphics.* JNI (frameworks/base/libs/hwui/apex/jni_runtime.cpp).
@@ -152,6 +156,10 @@ static const RegJni kRegistrations[] = {
     {"android_util_CharsetUtils", register_android_util_CharsetUtils},
     {"android_util_jar_StrictJarFile", register_android_util_jar_StrictJarFile},
     {"android_content_res_Configuration", register_android_content_res_Configuration},
+    {"ObbScanner", register_android_content_res_ObbScanner},
+    {"SharedMemory", register_android_os_SharedMemory},
+    {"MemoryFile", register_android_os_MemoryFile},
+    {"MemoryIntArray", register_android_util_MemoryIntArray},
     {"Parcel (andropkg)", register_andropkg_parcel},
     {"android.graphics (hwui)", register_hwui_graphics},
     {"window system (andropkg)", register_andropkg_window},

@@ -80,6 +80,24 @@ final class ActivityStack {
         AndroPkgSystem.schedule(r.token, null, stopItem());
     }
 
+    /** Stops what `r`, now in front, hides; those not meant to be come back to (noHistory) are over. */
+    private void hideBelow(Record r) {
+        if (r.translucent) return;
+        for (Record below : new ArrayList<>(stack)) {
+            if (below == r) continue;
+            boolean noHistory = (below.intent.getFlags() & Intent.FLAG_ACTIVITY_NO_HISTORY) != 0
+                    || (below.info.flags & ActivityInfo.FLAG_NO_HISTORY) != 0;
+            if (noHistory) finish(below.token, 0, null);  // (ActivityRecord.stopIfPossible)
+            else stop(below);
+        }
+    }
+
+    /** Pauses `r` for good: it is destroyed next. (One that is paused or stopped already is not brought back for it.) */
+    private static void pauseToFinish(Record r) {
+        if (!r.paused) AndroPkgSystem.schedule(r.token, null, pauseItem(true));
+        r.paused = true;
+    }
+
     /** Resumes `r` with the results waiting for it; not while the host shows something over it. */
     private void resume(Record r) {
         if (r.waiting) return;
@@ -193,6 +211,13 @@ final class ActivityStack {
         if (top() != null) resume(top());
     }
 
+    /** The activities of the task, the top one last. */
+    synchronized List<IBinder> tokens() {
+        List<IBinder> tokens = new ArrayList<>();
+        for (Record r : stack) tokens.add(r.token);
+        return tokens;
+    }
+
     synchronized boolean isRoot(IBinder token) {
         return !stack.isEmpty() && stack.get(0).token == token;
     }
@@ -219,20 +244,25 @@ final class ActivityStack {
             }
             return null;
         }
+        ActivityInfo best = null;
+        long found = -1;
         for (Object a : AndroPkgSystem.components("activities")) {
             @SuppressWarnings("unchecked")
             List<Object> filters = (List<Object>) Hidden.getField(a, "intents");
-            for (Object f : filters) {
-                int match = ((IntentFilter) f).match(intent.getAction(), intent.getType(), intent.getScheme(),
-                        intent.getData(), intent.getCategories(), TAG);
-                if (match >= 0) {
-                    ActivityInfo info = (ActivityInfo) Hidden.getField(a, "info");
-                    info.applicationInfo = AndroPkgSystem.appInfo;
-                    return info;
-                }
+            for (Object o : filters) {
+                IntentFilter f = (IntentFilter) o;
+                int match = f.match(intent.getAction(), intent.getType(), intent.getScheme(), intent.getData(),
+                        intent.getCategories(), TAG);
+                if (match < 0) continue;
+                // The highest priority; then one that is meant to be found like this; then the closest match.
+                long rank = (f.getPriority() + 1000L) << 33 | (f.hasCategory(Intent.CATEGORY_DEFAULT) ? 1L << 32 : 0) | match;
+                if (rank <= found) continue;
+                found = rank;
+                best = (ActivityInfo) Hidden.getField(a, "info");
             }
         }
-        return null;
+        if (best != null) best.applicationInfo = AndroPkgSystem.appInfo;
+        return best;
     }
 
     /**
@@ -241,6 +271,7 @@ final class ActivityStack {
      *   CLEAR_TASK (+NEW_TASK): the task is emptied first (TaskStackBuilder does this).
      *   CLEAR_TOP / singleTask / singleInstance: an existing instance becomes the top; it gets
      *     onNewIntent if it is single-top (flag or launchMode), else it is recreated.
+     *   REORDER_TO_FRONT: an existing instance is moved to the top and gets onNewIntent.
      *   SINGLE_TOP / singleTop: the top instance gets onNewIntent instead of a new copy.
      */
     synchronized int start(ActivityInfo info, Intent intent, IBinder resultTo, String resultWho, int requestCode) {
@@ -273,6 +304,22 @@ final class ActivityStack {
         } else if (singleTop && top() != null && top().info.name.equals(info.name)) {
             deliverNewIntent(top(), intent);
             return 3;
+        } else if ((flags & Intent.FLAG_ACTIVITY_REORDER_TO_FRONT) != 0) {
+            for (int i = stack.size() - 1; i >= 0; i--) {
+                Record r = stack.get(i);
+                if (!r.info.name.equals(info.name)) continue;
+                Record prev = top();
+                if (r != prev) {
+                    Log.i(TAG, "to front " + info.name + " over " + prev.info.name);
+                    stack.remove(r);
+                    stack.add(r);
+                    WindowManagerImpl.toFront(r.token);
+                    pause(prev);
+                }
+                deliverNewIntent(r, intent);
+                hideBelow(r);
+                return 3;
+            }
         }
         Record caller = resultTo != null ? find(resultTo) : null;
         Record r;
@@ -290,7 +337,7 @@ final class ActivityStack {
         alive.add(r.token);
         Log.i(TAG, "start " + info.name + (prev != null ? " over " + prev.info.name : "")
                 + (doomed.isEmpty() ? "" : " (clearing " + doomed.size() + ")"));
-        if (prev != null && doomed.contains(prev)) AndroPkgSystem.schedule(prev.token, null, pauseItem(true));
+        if (prev != null && doomed.contains(prev)) pauseToFinish(prev);
         else if (prev != null) pause(prev);
         // As ActivityRecord.occludesParent: a translucent or floating activity (dialogs, login
         // overlays, trampolines) leaves the ones under it visible (paused, not stopped) down to
@@ -307,10 +354,9 @@ final class ActivityStack {
                 true /* isForward */, null, new Binder() /* assistToken */,
                 AndroPkgSystem.activityClientController, new Binder() /* shareableActivityToken */, false, null);
         AndroPkgSystem.schedule(r.token, launch, resumeItem(true));
+        hideBelow(r);
         for (Record below : stack) {
-            if (below == r || doomed.contains(below)) continue;
-            if (!r.translucent) stop(below);
-            else if (!below.stopped) configure(below, false);
+            if (below != r && !below.stopped) configure(below, false);
         }
         DisplayRotation.announce();
         for (Record d : doomed) destroy(d);
@@ -323,7 +369,7 @@ final class ActivityStack {
         Record prev = top();
         stack.removeAll(doomed);
         Log.i(TAG, "clear " + doomed.size() + " above " + newTop.info.name);
-        AndroPkgSystem.schedule(prev.token, null, pauseItem(true));
+        pauseToFinish(prev);
         resume(newTop);
         for (int i = doomed.size() - 1; i >= 0; i--) destroy(doomed.get(i));
     }
@@ -359,7 +405,7 @@ final class ActivityStack {
         stack.remove(r);
         Log.i(TAG, "finish " + r.info.name);
         Record next = top();
-        AndroPkgSystem.schedule(r.token, null, pauseItem(true));
+        pauseToFinish(r);
         // As ActivityRecord.sendResult: the result waits at the activity that asked for it and
         // arrives when that one resumes (whichever activity finishes, top or not).
         if (r.resultTo != null && r.requestCode >= 0 && stack.contains(r.resultTo)) {
@@ -429,7 +475,7 @@ final class ActivityStack {
         Log.i(TAG, "finish " + doomed.size() + " of " + stack.size() + " activities");
         stack.removeAll(doomed);
         if (doomed.contains(prev)) {
-            AndroPkgSystem.schedule(prev.token, null, pauseItem(true));
+            pauseToFinish(prev);
             if (top() != null && !hidden) resume(top());
         }
         for (Record r : doomed) destroy(r);
@@ -699,7 +745,7 @@ final class ActivityStack {
 
     /**
      * Activity.requestPermissions: Android shows its permission dialogs over the activity. Here
-     * iOS asks the user, about what is its to allow (HostPermissions); the rest is granted.
+     * iOS asks the user, about what is its to allow (HostPermissions); of the rest, the app has what it can have.
      */
     synchronized boolean requestPermissions(Intent intent, IBinder resultTo, String resultWho, int requestCode) {
         final Record caller = pauseForResult(resultTo);
@@ -714,7 +760,7 @@ final class ActivityStack {
                 deliverResult(caller, resultWho, requestCode, -1, data);
             }
         };
-        HostPermissions.request(names, answer);
+        HostPermissions.requestForApp(names, answer);
         return true;
     }
 

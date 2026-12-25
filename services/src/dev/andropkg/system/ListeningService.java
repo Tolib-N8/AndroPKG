@@ -89,6 +89,8 @@ public final class ListeningService extends RecognitionService {
         private String last = "";
         private volatile long lastHeard;  // when it understood something new
 
+        private boolean allowed = HostPermissions.check(HostPermissions.MICROPHONE) == 0;
+
         Listening(Intent intent, Listener to) {
             this.intent = intent;
             this.to = to;
@@ -123,7 +125,7 @@ public final class ListeningService extends RecognitionService {
         }
 
         void start() {
-            if (file() == null && HostPermissions.check(HostPermissions.MICROPHONE) != 0) {
+            if (file() == null && !allowed) {
                 error(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS);
                 return;
             }
@@ -344,6 +346,7 @@ public final class ListeningService extends RecognitionService {
                                     ? RecognizerIntent.RESULT_NO_MATCH : RecognizerIntent.RESULT_SERVER_ERROR, null);
                 }
             });
+            listening[0].allowed = HostPermissions.hostAllows(HostPermissions.MICROPHONE);
             listening[0].start();
         }));
     }

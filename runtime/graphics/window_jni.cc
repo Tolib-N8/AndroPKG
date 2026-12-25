@@ -47,6 +47,7 @@
 #include <android/hardware_buffer_jni.h>
 #include "surface_consumer.h"
 #include "web_layers.h"
+#include "../media/attached_env.h"
 #include <CoreVideo/CoreVideo.h>
 #include "include/core/SkSurface.h"
 #include "include/core/SkBitmap.h"
@@ -210,8 +211,16 @@ namespace {
 bool WritePngTo(const char* path, const void* rgba, int w, int h, int stride) {
   SkPixmap pm(SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType), rgba,
               static_cast<size_t>(stride));
-  SkFILEWStream out(path);
-  return out.isValid() && SkPngEncoder::Encode(&out, pm, {});
+  // Whole or not at all: the process may end meanwhile.
+  const std::string part = std::string(path) + ".part";
+  {
+    SkPngEncoder::Options fast;  // (every frame of a test is written)
+    fast.fFilterFlags = SkPngEncoder::FilterFlag::kNone;
+    fast.fZLibLevel = 1;
+    SkFILEWStream out(part.c_str());
+    if (!out.isValid() || !SkPngEncoder::Encode(&out, pm, fast)) return false;
+  }
+  return rename(part.c_str(), path) == 0;
 }
 
 // The last frame shown (tests: "shot" in ANDROPKG_TEST_SCRIPT).
@@ -366,7 +375,7 @@ struct Dropped {
   }
   ~Dropped() {
     if (images.empty()) return;
-    std::lock_guard<std::recursive_mutex> g(andropkg_gpu::Mutex());
+    std::lock_guard<andropkg_gpu::Lock> g(andropkg_gpu::Mutex());
     images.clear();
   }
 };
@@ -1833,7 +1842,7 @@ void ComposeLocked() {
   }
   if (!gHostVisible) return;  // (nobody looks, and iOS lets no app use the GPU)
   if (andropkg_gpu::Enabled()) {
-    std::lock_guard<std::recursive_mutex> gpuLock(andropkg_gpu::Mutex());
+    std::lock_guard<andropkg_gpu::Lock> gpuLock(andropkg_gpu::Mutex());
     // A copy in memory only when someone looks at it: no layer (the Mac), tests, test taps, and
     // the first frame when the runner wants to check it.
     static uint64_t shown = 0;
@@ -1924,7 +1933,7 @@ void ComposeLocked() {
 // What was drawn into a surface that no layer shows any more: a window's buffers are large. (The
 // surface itself stays: whoever draws into it may outlive the layer.)
 void Empty(WindowSurface* s) {
-  std::lock_guard<std::recursive_mutex> gpu(andropkg_gpu::Mutex());
+  std::lock_guard<andropkg_gpu::Lock> gpu(andropkg_gpu::Mutex());
   std::lock_guard<std::mutex> g(s->lock);
   s->gpuFrame.reset();
   s->videoImage.reset();
@@ -2231,6 +2240,26 @@ void wm_setWindow(JNIEnv*, jclass, jint id, jlong sc, jint fx, jint fy, jint fw,
   if (wasShown || visible) ComposeLocked();
 }
 
+// WindowManagerImpl.nativeSetOrder: all windows, the topmost last.
+void wm_setOrder(JNIEnv* env, jclass, jintArray jids) {
+  std::vector<jint> ids(static_cast<size_t>(env->GetArrayLength(jids)));
+  env->GetIntArrayRegion(jids, 0, static_cast<jsize>(ids.size()), ids.data());
+  std::lock_guard<std::mutex> g(gWmLock);
+  auto shown = [] {
+    std::vector<int> v;
+    for (HostWindow* w : VisibleTopDownLocked()) v.push_back(w->id);
+    return v;
+  };
+  const std::vector<int> before = shown();
+  for (size_t i = 0; i < ids.size(); i++) {
+    auto it = gWindows.find(ids[i]);
+    if (it != gWindows.end()) it->second.z = static_cast<int>(i);
+  }
+  if (shown() == before) return;
+  UpdateFocusLocked();
+  ComposeLocked();
+}
+
 // WindowManagerImpl.nativeSetDisplay: the display has this size and rotation now.
 void wm_setDisplay(JNIEnv*, jclass, jint w, jint h, jint rotation) {
   std::lock_guard<std::mutex> g(gWmLock);
@@ -2287,6 +2316,7 @@ void andropkg_graphics::RegisterWindowManager(void* jniEnv) {
   static const JNINativeMethod kMethods[] = {
       {"nativeSetWindow", "(IJIIIIIIIIIIFZ)V", reinterpret_cast<void*>(wm_setWindow)},
       {"nativeRemoveWindow", "(I)V", reinterpret_cast<void*>(wm_removeWindow)},
+      {"nativeSetOrder", "([I)V", reinterpret_cast<void*>(wm_setOrder)},
       {"nativeSetDisplay", "(III)V", reinterpret_cast<void*>(wm_setDisplay)},
       {"nativeDisplayDrawn", "()V", reinterpret_cast<void*>(wm_displayDrawn)},
       {"nativeDeviceRotation", "()I", reinterpret_cast<void*>(wm_deviceRotation)},
@@ -2694,7 +2724,7 @@ namespace {
 //   ANDROPKG_TEST_TAP=x,y [+ ANDROPKG_TEST_TYPE=text], ANDROPKG_TEST_SWIPE=x1,y1,x2,y2,
 //   ANDROPKG_TEST_BACK=1, ANDROPKG_TEST_BACKGROUND=1 — one action each;
 //   ANDROPKG_TEST_SCRIPT="cmd; cmd; ..." — a scenario, with commands
-//     wait MS | tap X,Y | swipe X1,Y1,X2,Y2 | type TEXT | del | enter | key CODE | back |
+//     wait MS | tap X,Y | press TEXT (what shows it) | until TEXT (is there: a minute at most) | views (logs them) | swipe X1,Y1,X2,Y2 | type TEXT | del | enter | key CODE | back |
 //     ime type TEXT|enter|back N|correct N,TEXT|mark TEXT|unmark|select A,B|away (what the user does with
 //     iOS's keyboard; the display is covered by it with ANDROPKG_TEST_KEYBOARD=<height>) |
 //     accel X,Y,Z | shake (accelerometer samples) | mediacmd play|pause|toggle|next|previous|seek MS |
@@ -2756,6 +2786,30 @@ void PushAccel(float x, float y, float z, int ms, bool shake) {
   }
 }
 
+// dev.andropkg.system.TestViews: touches what shows `text`, once it is there; "": logs all that is on the screen.
+void TestPress(const std::string& text, int tries = 25, bool touch = true) {
+  AttachedEnv env(android::AndroidRuntime::getJavaVM());
+  if (!env) return;
+  jclass c = LoadServicesClass(env.get(), "dev.andropkg.system.TestViews");
+  if (c == nullptr) return;
+  if (text.empty()) {
+    env->CallStaticVoidMethod(c, env->GetStaticMethodID(c, "dump", "()V"));
+    return;
+  }
+  jmethodID find = env->GetStaticMethodID(c, "find", "(Ljava/lang/String;)J");
+  jstring what = env->NewStringUTF(text.c_str());
+  for (int i = 0; i < tries; i++, usleep(200 * 1000)) {
+    jlong at = env->CallStaticLongMethod(c, find, what);
+    if (env->ExceptionCheck()) return;
+    if (at == -1) continue;
+    const int x = static_cast<int>(at >> 32), y = static_cast<int>(at);
+    ALOGI("test: \"%s\" is at %d,%d", text.c_str(), x, y);
+    if (touch) Tap(static_cast<float>(x), static_cast<float>(y));
+    return;
+  }
+  ALOGW("test: \"%s\" is not on the screen", text.c_str());
+}
+
 void RunTestScript(std::string script) {
   usleep(300 * 1000);
   size_t pos = 0;
@@ -2782,6 +2836,12 @@ void RunTestScript(std::string script) {
         static const auto hit = reinterpret_cast<void (*)(float, float)>(dlsym(RTLD_DEFAULT, "andropkg_host_test_hit"));
         if (hit) hit(x, y);  // (logs the view that iOS finds there)
       }
+    } else if (op == "press") {
+      TestPress(arg);
+    } else if (op == "until") {
+      TestPress(arg, 300, /*touch=*/false);
+    } else if (op == "views") {
+      TestPress("");
     } else if (op == "hold" && sscanf(arg.c_str(), "%f,%f", &x, &y) == 2) {
       InjectTouch(0, x, y);
       usleep(900 * 1000);
@@ -3138,7 +3198,7 @@ void DropSurface(JNIEnv* env, RendererProxy* p) {
 // The GPU's lock, where there is one, and that this thread draws: transactions made meanwhile
 // (a SurfaceView that moves with the tree) are applied with the frame.
 struct Drawing {
-  std::unique_lock<std::recursive_mutex> gpu{andropkg_gpu::Mutex(), std::defer_lock};
+  std::unique_lock<andropkg_gpu::Lock> gpu{andropkg_gpu::Mutex(), std::defer_lock};
   void* pool = objc_autoreleasePoolPush();
   bool outer = !std::exchange(tDrawing, true);
   Drawing() { Lock(); }
@@ -3760,7 +3820,7 @@ int UpdateTexImage(Texture* t, bool gpuHeld = false) {
   t->context = context;
   if (LatchLocked(t, gpuHeld)) return 0;
   g.unlock();
-  std::lock_guard<std::recursive_mutex> gpu(andropkg_gpu::Mutex());
+  std::lock_guard<andropkg_gpu::Lock> gpu(andropkg_gpu::Mutex());
   return UpdateTexImage(t, true);
 }
 

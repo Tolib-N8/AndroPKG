@@ -65,5 +65,12 @@ for app in "$root"/tests/apps/*/; do
     done
     (cd "$w" && zip -q -r "$root/build/apps/$name.apk" lib)
   fi
+  if [ -f "$app/SIGNED" ]; then  # SIGNED marker: with a key made here (the others have no certificate)
+    key="$root/build/test-key.jks"
+    [ -f "$key" ] || "$J/bin/keytool" -genkeypair -keystore "$key" -storepass android -keypass android -alias test \
+      -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=andropkg test" 2>/dev/null
+    JAVA_HOME=$J PATH="$J/bin:$PATH" "$BT/apksigner" sign --ks "$key" --ks-pass pass:android --v4-signing-enabled false \
+      "$root/build/apps/$name.apk"
+  fi
 done
 ls -la "$out/services.dex" "$root"/build/apps/*.apk

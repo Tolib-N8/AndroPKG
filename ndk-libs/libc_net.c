@@ -247,12 +247,28 @@ NDK_EXPORT int bionic_bind(int fd, const void *addr, socklen_t len) {
     if (n < 0) return -1;
     RET(bind(fd, (struct sockaddr *)&ss, (socklen_t)n));
 }
+// Linux "connects" a UDP socket to port 0, too: whether that works tells if there is a route to the
+// address (resolvers order their answers by it). Darwin wants a port: any will do, nothing is sent.
+static int connect_to_no_port(int fd, struct sockaddr_storage *ss, socklen_t len) {
+    int type = 0;
+    socklen_t tl = sizeof type;
+    in_port_t *port = ss->ss_family == AF_INET ? &((struct sockaddr_in *)ss)->sin_port
+                    : ss->ss_family == AF_INET6 ? &((struct sockaddr_in6 *)ss)->sin6_port : NULL;
+    if (port && *port == 0 && getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_DGRAM) {
+        *port = htons(9);
+        return connect(fd, (struct sockaddr *)ss, len);
+    }
+    errno = EADDRNOTAVAIL;
+    return -1;
+}
+
 NDK_EXPORT int bionic_connect(int fd, const void *addr, socklen_t len) {
     if (is_unix_name(addr, len)) RET(andropkg_unix_connect(fd, (const char *)addr + 2, len - 2));
     struct sockaddr_storage ss;
     int n = addr_to_darwin(addr, len, &ss);
     if (n < 0) return -1;
     int r = connect(fd, (struct sockaddr *)&ss, (socklen_t)n);
+    if (r != 0 && errno == EADDRNOTAVAIL) r = connect_to_no_port(fd, &ss, (socklen_t)n);
     if (net_trace()) {
         int e = errno;
         char b[96];
@@ -990,6 +1006,7 @@ NDK_EXPORT int bionic_android_untag_socket(int fd) { return 0; }
 struct dns_question {
     int fd;
     int type, class;
+    bool once;         // ANDROID_RESOLV_NO_RETRY
     size_t length;     // of a ready-made question
     uint8_t *question;
     char name[1025];
@@ -997,11 +1014,19 @@ struct dns_question {
 static void *ask_dns(void *arg) {
     struct dns_question *q = arg;
     struct { int32_t rcode; uint8_t answer[8192]; } *a = calloc(1, sizeof *a);
-    int n = q->question ? res_send(q->question, (int)q->length, a->answer, sizeof a->answer)
-                        : res_query(q->name, q->class, q->type, a->answer, sizeof a->answer);
-    if (n < 0 && !q->question && h_errno == HOST_NOT_FOUND) a->rcode = 3;  // NXDOMAIN
-    else a->rcode = n < 0 ? -110 /* ETIMEDOUT */ : a->answer[3] & 15;
-    if (n < 0) n = 0;
+    struct __res_state state = {0};  // (res_query() and the like share one: not for two threads)
+    int n = -1;
+    if (res_ninit(&state) == 0) {
+        uint8_t made[1280];
+        const uint8_t *question = q->question ? q->question : made;
+        int length = q->question ? (int)q->length
+                                 : res_nmkquery(&state, 0 /* QUERY */, q->name, q->class, q->type, NULL, 0, NULL, made, sizeof made);
+        if (q->once) state.retry = 1;
+        if (length > 0) n = res_nsend(&state, question, length, a->answer, sizeof a->answer);
+        res_ndestroy(&state);
+    }
+    a->rcode = n < 12 ? -110 /* ETIMEDOUT */ : a->answer[3] & 15;
+    if (n < 12) n = 0;
     size_t size = sizeof a->rcode + (size_t)(n > (int)sizeof a->answer ? (int)sizeof a->answer : n);
     for (size_t at = 0; at < size;) {
         ssize_t w = write(q->fd, (char *)a + at, size - at);
@@ -1040,6 +1065,7 @@ NDK_EXPORT int bionic_android_res_nquery(uint64_t network, const char *name, int
     struct dns_question *q = calloc(1, sizeof *q);
     q->class = class;
     q->type = type;
+    q->once = flags & 1;
     strcpy(q->name, name);
     return start_dns(q);
 }
@@ -1049,6 +1075,7 @@ NDK_EXPORT int bionic_android_res_nsend(uint64_t network, const uint8_t *msg, si
     q->question = malloc(length);
     memcpy(q->question, msg, length);
     q->length = length;
+    q->once = flags & 1;
     return start_dns(q);
 }
 NDK_EXPORT int bionic_android_res_nresult(int fd, int *rcode, uint8_t *answer, size_t size) {
@@ -1068,13 +1095,24 @@ NDK_EXPORT int bionic_android_res_nresult(int fd, int *rcode, uint8_t *answer, s
 }
 NDK_EXPORT void bionic_android_res_cancel(int fd) { close(fd); }
 
-// libc's own (resolv.h): the same BIND functions, under their Darwin names.
-NDK_EXPORT int bionic_res_init(void) { return res_init(); }
+// libc's own (resolv.h): the same BIND functions, under their Darwin names. bionic has a state for
+// each thread, Darwin one for all: each question gets its own here.
+NDK_EXPORT int bionic_res_init(void) { return 0; }
+typedef int ask_fn(res_state, const char *, int, int, uint8_t *, int);
+static int ask_now(ask_fn *ask, const char *name, int class, int type, uint8_t *answer, int size) {
+    struct __res_state state = {0};
+    if (res_ninit(&state) != 0) return -1;
+    int n = ask(&state, name, class, type, answer, size);
+    int why = state.res_h_errno;
+    res_ndestroy(&state);
+    if (n < 0) h_errno = why;
+    return n;
+}
 NDK_EXPORT int bionic_res_query(const char *name, int class, int type, uint8_t *answer, int size) {
-    return res_query(name, class, type, answer, size);
+    return ask_now(res_nquery, name, class, type, answer, size);
 }
 NDK_EXPORT int bionic_res_search(const char *name, int class, int type, uint8_t *answer, int size) {
-    return res_search(name, class, type, answer, size);
+    return ask_now(res_nsearch, name, class, type, answer, size);
 }
 NDK_EXPORT int bionic_res_mkquery(int op, const char *name, int class, int type, const uint8_t *data, int length,
                                   const uint8_t *rr, uint8_t *out, int size) {

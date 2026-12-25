@@ -72,6 +72,7 @@ public class MainActivity extends Activity {
         }
         ordered();
         settings();
+        States.run(this);
         Toast.makeText(this, "hello from components", Toast.LENGTH_SHORT).show();
         if (System.getProperty("andropkg.test.autofinish") != null) {
             getWindow().getDecorView().postDelayed(this::finish, 3000);

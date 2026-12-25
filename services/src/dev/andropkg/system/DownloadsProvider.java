@@ -623,7 +623,7 @@ public final class DownloadsProvider extends ContentProvider {
             size = c.getLong(c.getColumnIndexOrThrow("total_bytes"));
         }
         if (visibility != NOTIFY_COMPLETED && visibility != NOTIFY_ONLY_COMPLETION) return;
-        if (HostPermissions.check(HostPermissions.NOTIFICATIONS) != 0) return;
+        if (!HostPermissions.hostAllows(HostPermissions.NOTIFICATIONS)) return;  // (it is Android's, not the app's)
         String text = ok ? android.text.format.Formatter.formatFileSize(app, size)
                 : app.getString(app.getResources().getIdentifier("httpError", "string", "android"));  // (a network error)
         Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(ContentUris.withAppendedId(ALL, id), mime)
