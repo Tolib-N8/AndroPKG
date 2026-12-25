@@ -70,6 +70,8 @@ int gTurn = 0;  // how often gInterrupted has changed: Java hears of it later, a
 bool gOwed = false;  // other apps are to hear that they can go on
 int gOutput = 2, gInput = 3;
 std::atomic<bool> gMuted{false};
+std::atomic<int> gLatency{0};          // of the output, in microseconds
+std::atomic<uint64_t> gLatencyAt{0};  // when it was asked for, in nanoseconds
 
 // Only on the queue:
 bool gActive = false, gLooked = false;
@@ -260,6 +262,16 @@ bool OthersPlay() {
 void Devices(bool unplugged);
 void VolumeChanged();
 
+void MeasureLatency() {
+  double seconds = 0;
+#if TARGET_OS_IPHONE
+  seconds = AVAudioSession.sharedInstance.outputLatency;
+#endif
+  if (const char* ms = getenv("ANDROPKG_TEST_LATENCY")) seconds = atof(ms) / 1000;
+  gLatency = int(std::clamp(seconds, 0., 2.) * 1e6);
+  gLatencyAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
 /// Makes the session what it is to be, and active. False: iOS does not let it. On the queue.
 bool Apply(bool again = false) {
   Look l = WantedLook();
@@ -281,6 +293,7 @@ bool Apply(bool again = false) {
     SetRoute(l);
     Devices(false);
   }
+  MeasureLatency();
   return true;
 }
 
@@ -785,6 +798,12 @@ EXPORT int andropkg_audio_output(void) {
 EXPORT int andropkg_audio_input(void) {
   std::lock_guard<std::mutex> g(gLock);
   return gInput;
+}
+EXPORT int andropkg_audio_latency(void) {
+  // (It may settle only some time after another device has come.)
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), before = gLatencyAt;
+  if (now - before > NSEC_PER_SEC && gLatencyAt.compare_exchange_strong(before, now)) dispatch_async(Queue(), ^{ MeasureLatency(); });
+  return gLatency;
 }
 EXPORT int andropkg_microphone_muted(void) { return gMuted; }
 

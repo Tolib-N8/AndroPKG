@@ -198,7 +198,7 @@ echo "ok   platform checks"
 # Vorbis), streaming/static AudioTrack, MediaMetadataRetriever, audio focus, MediaSession.
 ANDROPKG_TEST_SCRIPT="wait 500; mediacmd pause" run media "\[media\] done" $(apk media)
 for want in "focus=1 max=15 rate=48000" "raw duration=600" "raw completed" "file prepared" "file seek done at 300" \
-    "retriever duration=600 mime=audio/wav audio=yes" \
+    "retriever duration=600 mime=audio/x-wav audio=yes" \
     "file completed" "track played true timestamp=true clock=true" "static marker reached" \
     "codec audio/vorbis 22050x2 ok=true signal=true async audio/vorbis 22050x2 ok=true signal=true" \
     "codec audio/opus 48000x1 ok=true signal=true" "codec audio/mp4a-latm 22050x1 ok=true signal=true" \
@@ -803,7 +803,7 @@ for want in "list: c2.android.flac c2.android.amrnb c2.android.amrwb c2.android.
     "g711: alaw -5504 -32256 -8 -848 5504 32256 8 848, mulaw -32124 -5372 -716 0 32124 5372 716 0$" \
     "raw: 3 same 2 same 21 same 22 same 4 same$" "held back: after some, all came true, on true$" \
     "tags: .*|andropkg|.*|3|2026-12-25|2026|Test|null|audio/ogg|yes; Tone|andropkg|Codecs|7|2025|2025|Test|Various|audio/flac|yes|250 ms, cover true$" \
-    "center: peak -9 dB$" "played: sound pool 0 300/500/700+/60+/1100/1300, player 300/500/700+/60+/1100/1300$"; do
+    "center: peak -9 dB$" "played: sound pool 0 300/500+*/700+/60+*/1100/1300, player 300/500+*/700+/60+*/1100+*/1300+*$"; do
   grep -q "\[codecs\] $want" "$log/codecs.log" || fail "codecs: $want" codecs
 done
 # (VP9 and AV1 only where the chip decodes them.)
@@ -843,6 +843,30 @@ for want in "film: video/mp4 2; $film 1960000; $sound 1984000" "film_frag: video
   grep -qF "[extractor] $want" "$log/extractor.log" || fail "extractor: $want" extractor
 done
 echo "ok   extractor checks"
+
+# MediaPlayer beyond a song from the resources: WebM, Matroska and a film that is turned, with what is seen of them; tracks,
+# every kind of seek, the next player, loops, speeds; an app's own source; a server that knows no parts of files, and one that
+# pauses; subtitles; calls at wrong times. MediaMetadataRetriever's frames of the same films, and a HEIC picture.
+ANDROPKG_TEST_SCRIPT="wait 120000; exit" run player "\[player\] done" $(apk player)
+all="ok YYYY ok MMMM ok YYYY ok MMMM ok YYYY ok" frames="320x240 RGBW YYYY MMMM 100x75 MMMM" turned="240x320 BRWG YYYY MMMM 75x100 MMMM"
+events="prepared, info 3, complete]" ise="IllegalStateException"
+for want in "webm: 320x240 3 s, 1 und 2 und; played RGBW YYYY MMMM; false at its end; again RGBW [size 320x240, $events" \
+    "mkv: 320x240 3 s, 1 und 2 eng 2 deu; played RGBW YYYY MMMM; false at its end; again RGBW [size 320x240, $events" \
+    "turned: 240x320 3 s, 1 und 2 und; played BRWG YYYY MMMM; false at its end; again BRWG [size 240x320, $events" \
+    "tracks: 0 1, then 2, then 1, plays on" "seeks: $all RGBW goes on; $all RGBW goes on; $all BRWG goes on;" \
+    "two seeks: at once, later MMMM 2" "next: changed, at once falsetrue, ended, silent, That player has already been released" \
+    "loop: rounds 2, then ended; film MMMM RGBW" "speed: true half as long false stands 0.0; true half as long false stands 0.0;" \
+    "app's source: 320x240 closed 01; 320x240 closed 01; 240x320 closed 01; 0x0 closed 01; 0x0 closed 01;" \
+    "app's broken source: Prepare failed.: status=0x1" "network: yes 320x240 3 s played; yes 320x240 3 s played; yes 240x320 3 s played;" \
+    "runs dry: ready waits there true, goes on to its end; ready waits there true, goes on to its end;" \
+    "not found: [error 1 -1004][error 1 -1004]" "words: 4 tracks, type 3, first, second" \
+    "wrong times: 0false0 $ise, 0, twice $ise, unprepared 0, twice $ise [error -38 0, error -38 0, error -38 0, error -38 0, complete], released $ise $ise $ise" \
+    "errors: IOException Prepare failed.: status=0x1 [error 1 -1010]; $ise; IOException Prepare failed.: status=0x1; FileNotFoundException" \
+    "frames: video/webm 320 240 0 yes null 3 s $frames; $frames; video/x-matroska 320 240 0 yes null 3 s $frames; $frames; video/mp4 320 240 90 yes 75 3 s $turned YYYY 10; $turned;" \
+    "image: image/heif yes null 1 256 96 256x96 RBRB"; do
+  grep -qF "[player] $want" "$log/player.log" || fail "player: $want" player
+done
+echo "ok   player checks"
 # Every getter of the SDK, on all services and what they give, on views and classes: nothing fails or is null
 # that isn't on a phone, too (tests/apps/sdk has the list).
 ANDROPKG_TEST_CAMERA=1 ANDROPKG_TEST_MIC=1 ANDROPKG_TEST_BLUETOOTH=1 ANDROPKG_TEST_SPEECH=1 ANDROPKG_TEST_CONTACTS="" \

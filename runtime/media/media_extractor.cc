@@ -28,7 +28,7 @@ class FileSource : public Source {
  public:
   FileSource(int fd, int64_t offset, int64_t length) : fd_(fd), offset_(offset), length_(length) {}
   ~FileSource() override { close(fd_); }
-  ssize_t ReadAt(int64_t at, void* to, size_t n) override {
+  ssize_t ReadAt(int64_t at, void* to, size_t n, size_t /*least*/) override {
     if (at >= length_) return 0;
     n = size_t(std::min<int64_t>(int64_t(n), length_ - at));
     size_t done = 0;
@@ -51,11 +51,11 @@ class FileSource : public Source {
 /// A Java object with a method that reads into a byte[].
 class JavaSource : public Source {
  public:
-  ssize_t ReadAt(int64_t at, void* to, size_t n) override {
+  ssize_t ReadAt(int64_t at, void* to, size_t n, size_t least) override {
     JNIEnv* env = Env();
     if (!env || failed_ || env->PushLocalFrame(16) != 0) return -1;
     size_t done = 0;
-    while (done < n) {
+    while (done < least) {
       const jint want = jint(std::min<size_t>(n - done, kChunk));
       const jint got = Call(env, at + int64_t(done), want);
       if (env->ExceptionCheck()) {
@@ -64,7 +64,8 @@ class JavaSource : public Source {
         failed_ = true;
         break;
       }
-      if (got <= 0) break;  // (-1: the end; the network's errors are less)
+      if (got < 0 && errors_) failed_ = true;
+      if (got <= 0) break;
       env->GetByteArrayRegion(chunk_, 0, std::min(got, want), static_cast<jbyte*>(to) + done);
       done += size_t(std::min(got, want));
     }
@@ -72,6 +73,7 @@ class JavaSource : public Source {
     return failed_ && !done ? -1 : ssize_t(done);
   }
   int64_t size() const override { return size_; }
+  bool failed() const override { return failed_; }
 
  protected:
   static constexpr jint kChunk = 65536;
@@ -105,6 +107,7 @@ class JavaSource : public Source {
   jbyteArray chunk_ = nullptr;
   jmethodID read_ = nullptr, close_ = nullptr;
   int64_t size_ = -1;
+  bool errors_ = false;  // less than 0 is one (an app says -1 at the end)
   bool failed_ = false;
 };
 
@@ -126,38 +129,54 @@ class AppSource : public JavaSource {
 /// The network through the framework's own connection, which goes the app's ways (proxies, cookies, certificates).
 class NetworkSource : public JavaSource {
  public:
-  static std::unique_ptr<NetworkSource> Open(JNIEnv* env, jobject service, jstring url, const std::string& headers) {
-    jclass sc = env->FindClass("android/media/MediaHTTPService");
-    jobject connection = env->CallObjectMethod(service, env->GetMethodID(sc, "makeHTTPConnection", "()Landroid/media/IMediaHTTPConnection;"));
-    env->DeleteLocalRef(sc);
-    if (env->ExceptionCheck() || !connection) return nullptr;
-    std::unique_ptr<NetworkSource> s(new NetworkSource(env, connection));
-    env->DeleteLocalRef(connection);
-    jclass c = env->GetObjectClass(s->source_);
-    jstring h = env->NewStringUTF(headers.c_str());
-    env->CallObjectMethod(s->source_, env->GetMethodID(c, "connect", "(Ljava/lang/String;Ljava/lang/String;)Landroid/os/IBinder;"), url, h);
-    env->DeleteLocalRef(h);
-    s->get_size_ = env->GetMethodID(c, "getSize", "()J");
-    if (!env->ExceptionCheck()) s->size_ = env->CallLongMethod(s->source_, s->get_size_);
-    env->DeleteLocalRef(c);
-    if (env->ExceptionCheck()) return nullptr;
-    return s;
-  }
-
- private:
-  NetworkSource(JNIEnv* env, jobject connection) : JavaSource(env, connection) {
+  NetworkSource(JNIEnv* env, jobject connection, const std::string& url, const std::string& headers) : JavaSource(env, connection) {
+    errors_ = true;
     jclass c = env->GetObjectClass(connection);
     read_ = env->GetMethodID(c, "readAt", "(J[BI)I");
     close_ = env->GetMethodID(c, "disconnect", "()V");
+    connect_ = env->GetMethodID(c, "connect", "(Ljava/lang/String;Ljava/lang/String;)Landroid/os/IBinder;");
+    get_size_ = env->GetMethodID(c, "getSize", "()J");
     env->DeleteLocalRef(c);
+    jstring u = env->NewStringUTF(url.c_str()), h = env->NewStringUTF(headers.c_str());
+    url_ = static_cast<jstring>(env->NewGlobalRef(u));
+    headers_ = static_cast<jstring>(env->NewGlobalRef(h));
+    env->DeleteLocalRef(u);
+    env->DeleteLocalRef(h);
+  }
+  ~NetworkSource() override {
+    if (JNIEnv* env = Env()) {
+      env->DeleteGlobalRef(url_);
+      env->DeleteGlobalRef(headers_);
+    }
+  }
+  bool Open(JNIEnv* env) {
+    Connect(env);
+    if (!env->ExceptionCheck()) size_ = env->CallLongMethod(source_, get_size_);
+    return !env->ExceptionCheck();
+  }
+
+ private:
+  void Connect(JNIEnv* env) {
+    jobject binder = env->CallObjectMethod(source_, connect_, url_, headers_);
+    if (binder) env->DeleteLocalRef(binder);
   }
   jint Call(JNIEnv* env, int64_t at, jint n) override {
-    const jint got = env->CallIntMethod(source_, read_, jlong(at), chunk_, n);
+    jint got = env->CallIntMethod(source_, read_, jlong(at), chunk_, n);
+    for (const int wait_ms : {100, 400, 1000, 2000}) {  // (a connection that broke off is made anew)
+      if (got != -1 || !answered_ || env->ExceptionCheck()) break;
+      usleep(useconds_t(wait_ms) * 1000);
+      Connect(env);
+      if (!env->ExceptionCheck()) got = env->CallIntMethod(source_, read_, jlong(at), chunk_, n);
+    }
+    if (got <= 0 || env->ExceptionCheck()) return got;
+    answered_ = true;
     // (Two gigabytes and more it knows only once it has asked for a part.)
-    if (size_ < 0 && got > 0 && !env->ExceptionCheck()) size_ = env->CallLongMethod(source_, get_size_);
+    if (size_ < 0) size_ = env->CallLongMethod(source_, get_size_);
     return got;
   }
-  jmethodID get_size_ = nullptr;
+  jstring url_, headers_;
+  jmethodID connect_, get_size_;
+  bool answered_ = false;
 };
 
 // ---- sound that is decoded here
@@ -170,6 +189,7 @@ class PcmDemuxer : public Demuxer {
     t.rate = std::max(1, decoder_->rate());
     t.channels = decoder_->channels();
     if (decoder_->frames() > 0) t.duration_us = Scale(decoder_->frames(), 1000000, t.rate);
+    t.bits = decoder_->bits();
     t.pcm_encoding = decoder_->bits() > 16 ? 4 : 2;  // ENCODING_PCM_FLOAT, _16BIT
     t.max_size = size_t(kFrames * t.channels) * (t.pcm_encoding == 4 ? 4 : 2);
     tracks = {t};
@@ -325,37 +345,7 @@ void OpenFile(JNIEnv* env, Extractor* x, int fd, int64_t offset, int64_t length)
   }
   offset = std::clamp<int64_t>(offset, 0, st.st_size);
   if (length < 0 || length > st.st_size - offset) length = st.st_size - offset;
-  const int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-  if (own < 0) {
-    Throw(env, "java/io/IOException", strerror(errno));
-    return;
-  }
-  auto demuxer = OpenDemuxer(std::make_shared<Reader>(std::make_unique<FileSource>(own, offset, length)));
-  if (!demuxer) demuxer = OpenDecoded(fd, offset, length);
-  Use(env, x, std::move(demuxer));
-}
-
-/// From the network or an app: what has to be decoded here needs a file.
-void OpenFar(JNIEnv* env, Extractor* x, std::unique_ptr<Source> source) {
-  auto in = std::make_shared<Reader>(std::move(source));
-  auto demuxer = OpenDemuxer(in);
-  uint8_t h[4];
-  if (!demuxer && !env->ExceptionCheck() && in->Read(0, h, 4) &&
-      (!memcmp(h, "RIFF", 4) || !memcmp(h, "fLaC", 4) || !memcmp(h, "FORM", 4) || !memcmp(h, "caff", 4))) {
-    char path[1024];
-    snprintf(path, sizeof path, "%s/andropkg-extractor-XXXXXX", getenv("TMPDIR") ?: "/tmp");
-    const int fd = mkstemp(path);
-    if (fd >= 0) {
-      Bytes b;
-      for (int64_t at = 0; !(b = in->Get(at, 1 << 18)).empty(); at += int64_t(b.size())) {
-        if (pwrite(fd, b.data(), b.size(), at) != ssize_t(b.size())) break;
-      }
-      demuxer = OpenDecoded(fd, 0, -1);
-      unlink(path);
-      close(fd);
-    }
-  }
-  Use(env, x, std::move(demuxer));
+  Use(env, x, OpenAny(fd, offset, length));
 }
 
 // ---- android.media.MediaExtractor
@@ -406,8 +396,8 @@ void ex_setDataSourcePath(JNIEnv* env, jobject thiz, jobject service, jstring jp
       env->DeleteLocalRef(k);
       env->DeleteLocalRef(v);
     }
-    auto source = NetworkSource::Open(env, service, jpath, headers);
-    if (source) OpenFar(env, x.get(), std::move(source));
+    auto source = OpenNetworkSource(env, service, path, headers);
+    if (source) Use(env, x.get(), OpenAny(std::make_shared<Reader>(std::move(source))));
     else if (!env->ExceptionCheck()) Failed(env);
     return;
   }
@@ -430,7 +420,7 @@ void ex_setDataSourceMedia(JNIEnv* env, jobject thiz, jobject source) {
     return;
   }
   MLOG("extractor setDataSource MediaDataSource");
-  OpenFar(env, x.get(), std::make_unique<AppSource>(env, source));
+  Use(env, x.get(), OpenAny(std::make_shared<Reader>(OpenAppSource(env, source))));
 }
 
 jint ex_trackCount(JNIEnv* env, jobject thiz) {
@@ -609,6 +599,49 @@ jboolean ex_cacheEos(JNIEnv*, jobject) { return JNI_TRUE; }
 jboolean ex_cryptoInfo(JNIEnv*, jobject, jobject) { return JNI_FALSE; }
 
 }  // namespace
+
+std::unique_ptr<Source> OpenFileSource(int fd, int64_t offset, int64_t length) { return std::make_unique<FileSource>(fd, offset, length); }
+
+std::unique_ptr<Source> OpenAppSource(JNIEnv* env, jobject source) { return std::make_unique<AppSource>(env, source); }
+
+std::unique_ptr<Source> OpenNetworkSource(JNIEnv* env, jobject service, const std::string& url, const std::string& headers) {
+  jclass c = env->FindClass("android/media/MediaHTTPService");
+  jobject connection = env->CallObjectMethod(service, env->GetMethodID(c, "makeHTTPConnection", "()Landroid/media/IMediaHTTPConnection;"));
+  env->DeleteLocalRef(c);
+  if (env->ExceptionCheck() || !connection) return nullptr;
+  auto s = std::make_unique<NetworkSource>(env, connection, url, headers);
+  env->DeleteLocalRef(connection);
+  return s->Open(env) ? std::move(s) : nullptr;
+}
+
+std::unique_ptr<Demuxer> OpenAny(int fd, int64_t offset, int64_t length) {
+  const int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (own < 0) return nullptr;
+  auto demuxer = OpenDemuxer(std::make_shared<Reader>(OpenFileSource(own, offset, length)));
+  return demuxer ? std::move(demuxer) : OpenDecoded(fd, offset, length);
+}
+
+std::unique_ptr<Demuxer> OpenAny(std::shared_ptr<Reader> in) {
+  auto demuxer = OpenDemuxer(in);
+  uint8_t h[4];
+  if (demuxer || in->failed() || !in->Read(0, h, 4) ||
+      (memcmp(h, "RIFF", 4) && memcmp(h, "fLaC", 4) && memcmp(h, "FORM", 4) && memcmp(h, "caff", 4))) {
+    return demuxer;
+  }
+  // (Its decoder needs a file.)
+  char path[1024];
+  snprintf(path, sizeof path, "%s/andropkg-extractor-XXXXXX", getenv("TMPDIR") ?: "/tmp");
+  const int fd = mkstemp(path);
+  if (fd < 0) return nullptr;
+  Bytes b;
+  for (int64_t at = 0; !(b = in->Get(at, 1 << 18)).empty(); at += int64_t(b.size())) {
+    if (pwrite(fd, b.data(), b.size(), at) != ssize_t(b.size())) break;
+  }
+  demuxer = OpenDecoded(fd, 0, -1);
+  unlink(path);
+  close(fd);
+  return demuxer;
+}
 
 void RegisterExtractor(JNIEnv* env) {
 #define M(n, s, f) {n, s, reinterpret_cast<void*>(f)}

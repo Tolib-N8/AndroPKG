@@ -21,13 +21,15 @@ using Bytes = std::vector<uint8_t>;
 class Source {
  public:
   virtual ~Source() = default;
-  /// Reads up to `n` bytes from `at` on: fewer only at the end. -1: an error.
-  virtual ssize_t ReadAt(int64_t at, void* to, size_t n) = 0;
-  virtual int64_t size() const = 0;             // -1: not known
-  virtual bool local() const { return false; }  // a read costs next to nothing, wherever it is
+  /// Reads up to `n` bytes from `at` on: fewer than `least` only at the end. -1: an error.
+  virtual ssize_t ReadAt(int64_t at, void* to, size_t n, size_t least) = 0;
+  virtual int64_t size() const = 0;              // -1: not known
+  virtual bool local() const { return false; }   // a read costs next to nothing, wherever it is
+  virtual bool failed() const { return false; }  // there is more, but it can't be read any more
 };
 
 /// A source read through a few blocks that stay in memory: headers come in small pieces, and tracks lie side by side.
+/// A block from afar fills as it is needed (of a radio station's it holds half a minute).
 class Reader {
  public:
   explicit Reader(std::unique_ptr<Source> source)
@@ -36,6 +38,7 @@ class Reader {
   int64_t size() const { return source_->size(); }
   int64_t end() const { return size() < 0 ? end_ : size(); }
   bool local() const { return source_->local(); }
+  bool failed() const { return source_->failed(); }
 
   size_t Some(int64_t at, void* to, size_t n);
   bool Read(int64_t at, void* to, size_t n) { return Some(at, to, n) == n; }
@@ -46,12 +49,15 @@ class Reader {
   struct Block {
     int64_t index = -1;
     uint64_t used = 0;
+    size_t have = 0;  // of `data`
     Bytes data;
   };
   std::unique_ptr<Source> source_;
   const size_t block_;
   Block blocks_[8];
   uint64_t clock_ = 0;
+  int64_t place_ = 0;  // where the source has been read to
+  int returns_ = 0;    // to a block that isn't full. Each may cost a connection: after a few, blocks are read whole
   int64_t end_ = INT64_MAX;  // where it turned out to end, if its size isn't known
 };
 
@@ -74,6 +80,7 @@ struct TrackFormat {
   // Sound.
   int rate = 0, channels = 0;
   int pcm_encoding = 0;         // (audio/raw) AudioFormat.ENCODING_PCM_*
+  int bits = 0;                 // of a sample in the file
   int delay = -1, padding = -1;  // frames to leave out at the beginning and the end
   // Pictures.
   int width = 0, height = 0, display_width = 0, display_height = 0;

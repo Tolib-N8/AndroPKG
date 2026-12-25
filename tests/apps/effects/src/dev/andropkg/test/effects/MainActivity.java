@@ -393,7 +393,7 @@ public class MainActivity extends Activity {
             double faster = speed(mp);
             boolean went = mp.isPlaying();
             mp.setPlaybackParams(new PlaybackParams().setSpeed(0));
-            boolean paused = !mp.isPlaying() && mp.getPlaybackParams().getSpeed() == 1.5f;
+            boolean paused = !mp.isPlaying() && mp.getPlaybackParams().getSpeed() == 0;
             mp.setPlaybackParams(new PlaybackParams().setSpeed(1));
             check(name + " loops", most - least < 150 && Math.abs(normal - 1) < 0.1 && Math.abs(faster - 1.5) < 0.15 && went && paused
                     && mp.isPlaying(), String.format("without a gap (%d mB), at %.2f, then %.2f", most - least, normal, faster));

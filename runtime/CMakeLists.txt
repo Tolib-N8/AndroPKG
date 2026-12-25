@@ -229,6 +229,10 @@ add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.
             ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_effects.cc)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/player_sound.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/player_film.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/player_av.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/sound_out.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/sound_codecs.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/video_codec.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/media_input.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_retriever.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/tags.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/media_extractor.cc
             ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer_mp4.cc
             ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer_matroska.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer_streams.cc
@@ -252,7 +256,7 @@ endforeach()
 andropkg_jni_dylib(libmedia_jni andropkg_media_player libvorbisidec libopus)
 target_link_libraries(libmedia_jni_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework CoreMedia"
                       "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreVideo" "-framework QuartzCore"
-                      "-framework Accelerate" "-framework CoreGraphics" "-framework MediaToolbox")
+                      "-framework Accelerate" "-framework CoreGraphics" "-framework MediaToolbox" "-framework ImageIO")
 andropkg_jni_dylib(libsoundpool andropkg_soundpool libvorbisidec libopus)
 target_link_libraries(libsoundpool_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework AudioToolbox"
                       "-framework CoreMedia" "-framework VideoToolbox" "-framework CoreVideo")

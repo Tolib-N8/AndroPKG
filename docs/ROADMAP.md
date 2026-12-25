@@ -81,7 +81,11 @@ These questions decided whether the approach could work at all.
   WebM/Matroska (also live streams), Ogg, MP3, ADTS, AMR; FLAC, WAV and AIFF as PCM. They read piece
   by piece, so a film of many gigabytes opens at once, from a file, the app's `MediaDataSource` or
   the network. Packets, times and key frames agree with ffprobe's; tens of thousands of broken files
-  do no harm. ⏳ `MediaPlayer` still plays only what AVFoundation knows (no WebM/Matroska).
+  do no harm.
+- ✅ **`MediaPlayer`** with an engine of our own beside AVPlayer: WebM, Matroska, Ogg, an app's own
+  `MediaDataSource`, servers that know no parts of files. Exact seeks, loops and a next player without a
+  gap, tracks to choose from, subtitles, speeds, buffering; states and errors as Android's.
+  `MediaMetadataRetriever` has frames of all these, and HEIC pictures.
 - ✅ **Video:** H.264 and HEVC through VideoToolbox, VP9 and AV1 (8 and 10 bits) where the chip decodes
   them, shown on `SurfaceView`, `TextureView` (`SurfaceTexture`) and `VideoView`, zero-copy as Metal
   textures. ⏳ VP8, and VP9 on older chips, need a decoder of our own.
@@ -291,7 +295,9 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   - ✅ Of large apps also the methods that ran: the runtime records what it had to interpret, and
     the app is compiled again when there is enough of it.
   - 🔄 Third-party code tried with it: D8, Google's dexer, gives the same output as on a computer,
-    10 times faster than interpreted. ⏳ Third-party apps.
+    10 times faster than interpreted. Seven apps from F-Droid (AntennaPod, NewPipe, Feeder, Loop
+    Habit Tracker, Shattered Pixel Dungeon, Mindustry, Element) run compiled on the Mac.
+    ⏳ On the iPhone.
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
 - ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays
   them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and

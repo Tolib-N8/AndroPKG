@@ -9,7 +9,7 @@ size_t Reader::Some(int64_t at, void* to, size_t n) {
   if (at < 0 || n == 0 || at >= end()) return 0;
   auto* out = static_cast<uint8_t*>(to);
   if (local() && n >= block_) {  // (no detour)
-    const ssize_t got = source_->ReadAt(at, out, n);
+    const ssize_t got = source_->ReadAt(at, out, n, n);
     return got > 0 ? size_t(got) : 0;
   }
   size_t done = 0;
@@ -25,23 +25,27 @@ size_t Reader::Some(int64_t at, void* to, size_t n) {
       if (k.used < b->used) b = &k;
     }
     if (b->index != index) {
-      b->index = -1;
-      b->data.resize(block_);
-      const ssize_t got = source_->ReadAt(index * int64_t(block_), b->data.data(), block_);
-      if (got < 0) return done;
-      b->data.resize(size_t(got));
       b->index = index;
-      if (size_t(got) < block_ && size() < 0) end_ = std::min(end_, index * int64_t(block_) + got);
+      b->have = 0;
+      b->data.resize(block_);
     }
     b->used = ++clock_;
-    if (from >= b->data.size()) return done;
-    const size_t part = std::min(n - done, b->data.size() - from);
+    const int64_t start = index * int64_t(block_);
+    const size_t most = size_t(std::min<int64_t>(int64_t(block_), end() - start)), need = std::min(from + n - done, most);
+    if (b->have < need) {
+      const int64_t next = start + int64_t(b->have);
+      if (b->have > 0 && next != place_) returns_++;
+      const ssize_t got = source_->ReadAt(next, b->data.data() + b->have, most - b->have, (returns_ > 4 ? most : need) - b->have);
+      if (got > 0) b->have += size_t(got);
+      place_ = start + int64_t(b->have);
+      if (got >= 0 && b->have < need && size() < 0 && !source_->failed()) end_ = std::min(end_, place_);
+    }
+    if (b->have <= from) return done;
+    const size_t part = std::min(n - done, b->have - from);
     memcpy(out + done, b->data.data() + from, part);
     done += part;
-    if (b->data.size() < block_) {  // the end; or something went wrong, and the next try may do better
-      if (index * int64_t(block_) + int64_t(b->data.size()) < end()) b->index = -1;
-      return done;
-    }
+    if (b->have < need) return done;  // the end; or something went wrong, and the next try may do better
+    if (start + int64_t(b->have) >= end()) return done;
   }
   return done;
 }

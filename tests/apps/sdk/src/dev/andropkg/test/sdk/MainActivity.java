@@ -73,9 +73,12 @@ public class MainActivity extends Activity {
             "new android.appwidget.AppWidgetProviderInfo.getActivityInfo",
             "new android.graphics.drawable.AnimatedStateListDrawable.getStateSet(1)",
             "new android.graphics.drawable.StateListDrawable.getStateSet(1)",
-            "new android.media.MediaPlayer.getDrmPropertyString(1)", "new android.net.StaticIpConfiguration.getIpAddress",
+            "new android.media.MediaPlayer.getDrmPropertyString(1)", "new android.media.MediaPlayer.getSelectedTrack(1)",
+            "new android.media.MediaPlayer.getTrackInfo", "new android.net.StaticIpConfiguration.getIpAddress",
             "new android.print.PrintJobInfo.getAttributes", "new android.print.PrintJobInfo.getLabel",
             "new android.text.format.Time.getActualMaximum(1)",
+            // An application has no display (one of the system's own has).
+            "application.getDisplay",
             // Not to be made this way.
             "new android.media.AudioFormat", "new android.net.wifi.WifiNetworkSpecifier",
             "new android.app.sdksandbox.sdkprovider.SdkSandboxController",

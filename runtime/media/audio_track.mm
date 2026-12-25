@@ -391,7 +391,7 @@ class Track {
 
   void ApplyVolume() {
     std::lock_guard<std::mutex> l(volume_lock_);
-    if (queue_) AudioQueueSetParameter(queue_, kAudioQueueParam_Volume, volume_ * shaped_);
+    if (queue_) AudioQueueSetParameter(queue_, kAudioQueueParam_Volume, andropkg_audio::Heard(volume_ * shaped_));
   }
 
   bool StartQueue() {

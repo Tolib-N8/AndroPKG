@@ -72,7 +72,7 @@ void RegisterMediaNatives(JNIEnv* env) {
   RegisterDeclared(env, "android/media/MediaDrm", kDrm, std::size(kDrm));
   RegisterDeclared(env, "android/media/MediaCrypto", kCrypto, std::size(kCrypto));
   RegisterDeclared(env, "android/media/MediaExtractor", kExtractor, std::size(kExtractor));
-  RegisterDeclared(env, "android/media/MediaPlayer", kSync, 1);  // (its playback parameters are real)
+  RegisterDeclared(env, "android/media/MediaPlayer", kSync, 1);  // (it has its own playback parameters)
   RegisterDeclared(env, "android/media/MediaSync", kSync, std::size(kSync));
   RegisterNativeDefaults(env, "android/media/CameraProfile");
   RegisterDeclared(env, "android/media/CameraProfile", kCameraProfile, std::size(kCameraProfile));

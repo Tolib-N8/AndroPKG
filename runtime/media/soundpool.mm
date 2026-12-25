@@ -81,6 +81,7 @@ class Pool {
     f.mBytesPerFrame = f.mBytesPerPacket = 8;
     f.mFramesPerPacket = 1;
     if (AudioQueueNewOutput(&f, &Pool::Callback, this, nullptr, nullptr, 0, &queue_) == noErr) {
+      AudioQueueSetParameter(queue_, kAudioQueueParam_Volume, andropkg_audio::Heard(1));
       for (auto& b : buffers_) AudioQueueAllocateBuffer(queue_, kBufferFrames * 8, &b);
     }
     member_ = andropkg_audio::api().join(0, [](void* self, int event) { static_cast<Pool*>(self)->OnSession(event); }, this);

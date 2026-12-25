@@ -34,6 +34,8 @@ void andropkg_audio_leave(void* member);
 /// The device in use (AudioDeviceInfo.getId()).
 int andropkg_audio_output(void);
 int andropkg_audio_input(void);
+/// How much later than its queue says a sound is heard, in microseconds: headphones without a wire take their time.
+int andropkg_audio_latency(void);
 /// AudioManager.setMicrophoneMute.
 int andropkg_microphone_muted(void);
 
@@ -53,10 +55,19 @@ void andropkg_bind_audio(JNIEnv* env, jclass c);
 void andropkg_audio_records(JNIEnv* env, bool on, int session, int source, int rate, int channels, int encoding);
 
 #include <dlfcn.h>
+#include <stdlib.h>
+
+namespace andropkg_audio {
+/// The volume of a queue or a player. ANDROPKG_MUTE=1: all goes as it does, but nobody hears it.
+inline float Heard(float volume) {
+  static const bool mute = getenv("ANDROPKG_MUTE") != nullptr;
+  return mute ? 0 : volume;
+}
+}  // namespace andropkg_audio
 
 /// For the libraries that are not linked with libandroid_runtime.
 namespace andropkg_audio {
-#define ANDROPKG_AUDIO_API(X) X(join) X(start) X(stop) X(leave) X(output)
+#define ANDROPKG_AUDIO_API(X) X(join) X(start) X(stop) X(leave) X(output) X(latency)
 struct Api {
 #define X(name) decltype(&andropkg_audio_##name) name = reinterpret_cast<decltype(name)>(dlsym(RTLD_DEFAULT, "andropkg_audio_" #name));
   ANDROPKG_AUDIO_API(X)
