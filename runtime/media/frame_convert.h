@@ -10,6 +10,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "objc_log.h"
+
 // Scales and converts frames, keeping its session and buffer from one to the next. For one thread
 // at a time.
 class FrameConverter {
@@ -45,7 +47,7 @@ class FrameConverter {
       VTSessionSetProperty(transfer_, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
     }
     OSStatus st = VTPixelTransferSessionTransferImage(transfer_, in, out);
-    if (st != noErr) NSLog(@"andropkg: frame conversion failed (%d)", (int)st);
+    if (st != noErr) ALog(@"frame conversion failed (%d)", (int)st);
     return st == noErr;
   }
 

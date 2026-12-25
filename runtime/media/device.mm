@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "host_permissions.h"
+#include "objc_log.h"
 
 namespace {
 
@@ -293,7 +294,7 @@ void d_vibrate(JNIEnv* env, jclass, jint device, jfloatArray jevents, jfloat loo
       h.player = nil;
       CHHapticPattern* pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&error];
       if (!pattern || ![h.engine startAndReturnError:&error]) {
-        NSLog(@"andropkg: vibration: %@", error.localizedDescription);
+        ALog(@"vibration: %@", error.localizedDescription);
         return;
       }
       h.player = [h.engine createAdvancedPlayerWithPattern:pattern error:&error];
@@ -531,7 +532,7 @@ void Geocoded(int id, NSArray<NSArray<NSString*>*>* places, std::vector<double> 
   }
 }
 - (void)locationManager:(CLLocationManager*)m didFailWithError:(NSError*)error {
-  NSLog(@"andropkg: location: %@", error.localizedDescription);
+  ALog(@"location: %@", error.localizedDescription);
 }
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager*)m {
   if (_asking < 0 || m.authorizationStatus == kCLAuthorizationStatusNotDetermined) return;
@@ -549,7 +550,7 @@ NSArray<NSString*>* Place(CLPlacemark* m, NSString* name, NSString* city, NSStri
             m.country ?: country ?: @"", m.ISOcountryCode ?: code ?: @"", full ?: @"" ];
 }
 void OnPlaces(int id, NSArray<CLPlacemark*>* marks, NSError* error) {
-  if (error) NSLog(@"andropkg: geocoder: %@", error.localizedDescription);
+  if (error) ALog(@"geocoder: %@", error.localizedDescription);
   NSMutableArray* places = [NSMutableArray array];
   std::vector<double> points;
   for (CLPlacemark* m in marks) {
@@ -560,7 +561,7 @@ void OnPlaces(int id, NSArray<CLPlacemark*>* marks, NSError* error) {
   Geocoded(id, places, points);
 }
 API_AVAILABLE(ios(26.0)) void OnMapItems(int id, NSArray<MKMapItem*>* items, NSError* error) {
-  if (error) NSLog(@"andropkg: geocoder: %@", error.localizedDescription);
+  if (error) ALog(@"geocoder: %@", error.localizedDescription);
   NSMutableArray* places = [NSMutableArray array];
   std::vector<double> points;
   for (MKMapItem* i in items) {

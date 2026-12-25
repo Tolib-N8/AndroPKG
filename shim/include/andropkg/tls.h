@@ -46,6 +46,18 @@ void **andropkg_tls_current(void);
 /// Process-wide stack guard (bionic copies the same value into every thread's slot 5).
 uintptr_t andropkg_tls_stack_guard(void);
 
+/// A signal handler leaves by longjmp() and never returns to the system call it interrupted.
+void andropkg_tls_syscall_left(void);
+
+/// Announces an ELF image with thread-local variables (PT_TLS): its number, 0 if there are too many.
+uint64_t andropkg_tls_add_image(const void *start, size_t filled, size_t size, size_t align);
+
+/// Where the calling thread has such a variable: `offset` in the block of image `image`.
+void *andropkg_tls_address(uint64_t image, uint64_t offset);
+
+/// What a TLS descriptor's first word points to (shim/src/svc_entry.S). Not callable from C.
+void andropkg_tlsdesc(void);
+
 /// Verifies that tpidrro_el0-relative TSD access matches pthread_getspecific().
 bool andropkg_tls_selfcheck(char *detail, size_t len);
 

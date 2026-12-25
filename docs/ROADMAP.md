@@ -59,6 +59,10 @@ These questions decided whether the approach could work at all.
 - ✅ Nearly all of bionic's public functions (POSIX and `timerfd` timers, C11 threads, `glob`,
   `getifaddrs`, wide text, `iconv`, resolver messages, ...). What iOS doesn't allow (processes,
   terminals, other users) fails with Linux's error codes, as on a locked-down Android.
+- ✅ All 64 Linux signals, with registers that a handler reads and changes, alternate stacks, and
+  faults that ART sees first: what Go's runtime, the garbage collectors of Unity and Mono, and crash
+  reporters live on. System calls by their numbers, also from a goroutine's 2 KB stack.
+- ✅ Thread-local variables of libraries built for Android 10 and later (TLS descriptors).
 - ✅ AAudio and OpenSL ES on Core Audio.
 - ✅ `libmediandk`: codecs with buffers, surfaces and callbacks, extractors (files, descriptors, an
   app's own data source), the muxer, `AImageReader`. No DRM.

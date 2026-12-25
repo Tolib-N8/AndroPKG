@@ -18,6 +18,8 @@
 #include <atomic>
 #include <vector>
 
+#include "objc_log.h"
+
 namespace {
 
 JavaVM* gVm;
@@ -320,7 +322,7 @@ jstring c_all(JNIEnv* env, jclass) {
   CNContactFetchRequest* request = [[CNContactFetchRequest alloc] initWithKeysToFetch:Keys()];
   NSError* error = nil;
   if (![Store() enumerateContactsWithFetchRequest:request error:&error usingBlock:^(CNContact* c, BOOL*) { [all addObject:Dictionary(c)]; }]) {
-    NSLog(@"andropkg: contacts: %@", error);
+    ALog(@"contacts: %@", error);
     return nullptr;
   }
   static dispatch_once_t once;
@@ -411,7 +413,7 @@ jstring c_save(JNIEnv* env, jclass, jstring jjson) {
   else [request addContact:c toContainerWithIdentifier:nil];
   NSError* error = nil;
   if (![Store() executeSaveRequest:request error:&error]) {
-    NSLog(@"andropkg: contacts: not saved: %@", error);
+    ALog(@"contacts: not saved: %@", error);
     return nullptr;
   }
   return JavaString(env, c.identifier);

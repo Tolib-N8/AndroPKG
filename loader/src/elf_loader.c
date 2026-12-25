@@ -41,6 +41,7 @@ struct apk_image {
     const Elf64_Phdr *phdr;       // as mapped (shift applied to moved segments)
     int phnum;
     uint64_t split, shift;        // see apk_wrap_info (split = UINT64_MAX: nothing moved)
+    uint64_t tls;                 // its number, if it has thread-local variables (tls.c)
     const char *needed[64];
     size_t nneeded;
     bool linked;
@@ -140,8 +141,16 @@ static const Elf64_Sym *lookup_export(const apk_image *img, const char *name) {
 
 void *apk_image_sym(const apk_image *img, const char *name) {
     const Elf64_Sym *s = lookup_export(img, name);
-    if (!s || ELF64_ST_TYPE(s->st_info) == STT_TLS) return NULL;
+    if (!s) return NULL;
+    if (ELF64_ST_TYPE(s->st_info) == STT_TLS) return andropkg_tls_address(img->tls, s->st_value);
     return (void *)va(img, s->st_value);
+}
+
+// A thread-local variable in a word: the image's number and the offset in its block (see svc_entry.S).
+#define TLS_WORD(image, offset) ((uint64_t)(image) << 48 | (offset))
+uint64_t apk_image_tls_sym(const apk_image *img, const char *name) {
+    const Elf64_Sym *s = lookup_export(img, name);
+    return s && ELF64_ST_TYPE(s->st_info) == STT_TLS && img->tls ? TLS_WORD(img->tls, s->st_value) : 0;
 }
 
 // Resolves the symbol referenced by a relocation. Defined symbols bind to this image
@@ -166,6 +175,21 @@ static bool resolve_reloc_sym(const apk_image *img, uint32_t symidx, uintptr_t *
     return true;
 }
 
+uint64_t apk_image_tls(const apk_image *img) { return img->tls; }
+
+static bool resolve_tls(const apk_image *img, uint32_t symidx, uint64_t *out, char *err, size_t errlen) {
+    const Elf64_Sym *s = &img->symtab[symidx];
+    if (symidx == 0 || s->st_shndx != SHN_UNDEF) {
+        *out = TLS_WORD(img->tls, symidx ? s->st_value : 0);
+        return true;
+    }
+    const char *name = img->strtab + s->st_name;
+    *out = img->resolver_ex ? (uint64_t)img->resolver_ex(img, name, s, img->resolver_ctx) : 0;
+    if (*out || ELF64_ST_BIND(s->st_info) == STB_WEAK) return true;
+    set_err(err, errlen, "%s: undefined thread-local variable \"%s\"", img->soname, name);
+    return false;
+}
+
 // ---------------------------------------------------------------------------------------
 // Relocations.
 
@@ -188,8 +212,22 @@ static bool apply_rela(const apk_image *img, const Elf64_Rela *r, char *err, siz
     case R_AARCH64_IRELATIVE:
         *where = ((uintptr_t (*)(void))va(img, (uint64_t)r->r_addend))();
         return true;
-    default:
-        // TODO(M4): TLS_TPREL64 / TLSDESC once the bionic TLS layout spike lands.
+    case R_AARCH64_TLSDESC:
+    case R_AARCH64_TLS_DTPMOD64:
+    case R_AARCH64_TLS_DTPREL64: {
+        uint64_t word;
+        if (!resolve_tls(img, ELF64_R_SYM(r->r_info), &word, err, errlen)) return false;
+        if (type == R_AARCH64_TLSDESC) {
+            where[0] = (uint64_t)andropkg_tlsdesc;
+            where[1] = word + (uint64_t)r->r_addend;
+        } else if (type == R_AARCH64_TLS_DTPMOD64) {
+            *where = word >> 48;
+        } else {
+            *where = (word & 0xffffffffffff) + (uint64_t)r->r_addend;
+        }
+        return true;
+    }
+    default:                      // (TLS_TPREL64: not in libraries that are opened, on Android either)
         set_err(err, errlen, "%s: unsupported relocation type %u at 0x%llx", img->soname, type,
                 (unsigned long long)r->r_offset);
         return false;
@@ -322,6 +360,10 @@ apk_image *apk_image_load(const char *path, char *err, size_t errlen) {
     for (int i = 0; i < img->phnum; i++)
         if (img->phdr[i].p_type == PT_DYNAMIC)
             img->dynamic = (const Elf64_Dyn *)(img->base + img->phdr[i].p_vaddr);  // (adjusted phdr)
+    for (int i = 0; i < img->phnum; i++)
+        if (img->phdr[i].p_type == PT_TLS)
+            img->tls = andropkg_tls_add_image((const void *)(img->base + img->phdr[i].p_vaddr), img->phdr[i].p_filesz,
+                                              img->phdr[i].p_memsz, img->phdr[i].p_align);
     if (!img->dynamic) {
         set_err(err, errlen, "%s: no PT_DYNAMIC", path);
         dlclose(h);

@@ -228,6 +228,26 @@ done
 grep -q "test: sensor 1 on 20000" "$log/native.log" && grep -q "test: sensor 1 off" "$log/native.log" || fail "native: sensors run as fast as asked, and stop" native
 grep -q "unimplemented NDK function" "$log/native.log" && fail "native: unimplemented function called" native
 echo "ok   native platform checks"
+# Linux signals and raw system calls: collectors that stop threads (Unity, Mono), Go's runtime, crash reporters;
+# thread-local variables of libraries built for Android 10 and later.
+scripts/prepare-native-libs.sh build/apps/signals.apk build/android-root/data/app/signals/lib macos >/dev/null
+ANDROPKG_TEST_SCRIPT="wait 6000; exit" run signals "reporter: signal 11 code 1 at 0x123450" -Dandropkg.test.crash=1 $(apk signals)
+for want in "actions set=62 same=62 refused=28 out of range=1,1 crash handler=1 flags=1 signal=1,1,1" \
+    "delivery right=59 wrong=0 queued=1,1,77 1,1,78 blocked=0,1,1,1 blocked=0,1,1,1 ignored=0 once=1 nobody=0,1" \
+    "world rounds=200 stood still=200 own stack=1200 let go=1200" \
+    "waiting timeout=-1,1,1 queue=0 wait=1 code=1 value=4321 inherited=11 sigwait=0,1 0,1 suspend=-1,1,1" \
+    "faults null=11,1,1 none=11,2,1 read only=11,2,1 not code=11,2,1 ill=4,1 trap=5,1 abort=6,1 again=1000" \
+    "context fault: x9=7 d1=1.0 result=49 2.5 | spin: 0x77 | mask left: 1 1" \
+    "stacks own=0,1 on it=1,1 own big=1,1 on it=1,1 own big=1,1 small=0,1,1 off=0,2" \
+    "locals threads=20 here=5,1.25 at the end=777" "timers create=0 set=0 to thread=1 value=99" \
+    "small stack pipe=0 write=5 read=5,hello clock=0 maps=1,1 bad=-9,-2 errno=5 stack used=1 below=0 kept=0" \
+    "calls getdents 30/465/31 in one again=0 30/465/31 in several small=-22 | fstatat=0,1 access=0,-2 chmod=0,400 cwd=1 cwd small=-34 | affinity=8,1 mincore=0,-22 priority=1 prlimit=0,1 uname=0,Linux,aarch64 ids=1,1 | futex=-110,-11 sleep=0,0 epoll=0,0,1,1 pselect=1,1 again=-11 | sigaction=0,1,0,1 | libc=-1,1 pid=1 random=16 unknown=-1,1" \
+    "memory dontneed=0,1,1,1 written=1 rights=0,1,1,1 unaligned=-1,1 hole=-1,1 malloc=0,1 shared=0,1"; do
+  grep -qF "[signals] $want" "$log/signals.log" || fail "signals: $want" signals
+done
+[ "$(grep -c "\[signals\] java null overflow" "$log/signals.log")" = 2 ] || fail "signals: Java's own faults" signals
+grep -q "Fatal signal 11 (SIGSEGV).*0x123450" "$log/signals.log" || fail "signals: the crash report after the app's" signals
+echo "ok   signals checks"
 # NativeActivity (android_native_app_glue): ANativeWindow software frames (RGB_565, scaled), AInputQueue.
 scripts/prepare-native-libs.sh build/apps/nativeact.apk build/android-root/data/app/nativeact/lib macos >/dev/null
 ANDROPKG_TEST_TAP=200,300 run nativeact "\[nat\] exit" $(apk nativeact)

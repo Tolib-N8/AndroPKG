@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "attached_env.h"
+#include "objc_log.h"
 
 extern "C" void andropkg_media_picked(int request_id, const char* const* answer, int count);
 extern "C" char* andropkg_sign_in_goes_to(const char* url);
@@ -59,7 +60,7 @@ void hb_open_app(JNIEnv* env, jclass, jstring jpath) {
   NSString* path = Str(env, jpath);
   auto open = Host<void (*)(const char*)>("andropkg_host_open_app");
   if (open == nullptr) {
-    NSLog(@"andropkg: open app %@: not supported by this host", path);
+    ALog(@"open app %@: not supported by this host", path);
     return;
   }
   open(path.UTF8String);
@@ -125,7 +126,7 @@ jboolean hb_request(JNIEnv* env, jclass, jint request_id, jstring jkind, jobject
     }
     int delay_ms = 0;
     if (NSArray<NSString*>* test = TestAnswer(kind, &delay_ms)) {
-      NSLog(@"andropkg: host request %@ %@", kind, [args componentsJoinedByString:@" "]);
+      ALog(@"host request %@ %@", kind, [args componentsJoinedByString:@" "]);
       std::vector<std::string> answer;
       for (NSString* a in test) {
         answer.push_back(a.UTF8String);
@@ -141,7 +142,7 @@ jboolean hb_request(JNIEnv* env, jclass, jint request_id, jstring jkind, jobject
                        for (const std::string& a : answer) {
                          if ([kind isEqualToString:@"signin"]) {
                            char* to = andropkg_sign_in_goes_to(a.c_str());
-                           NSLog(@"andropkg: the browser at %s: %s", a.c_str(), to ?: "goes on");
+                           ALog(@"the browser at %s: %s", a.c_str(), to ?: "goes on");
                            bool back = to != nullptr && strcmp(to, "app") == 0;
                            free(to);
                            if (!back) continue;
@@ -183,7 +184,7 @@ jstring hb_open_bookmark(JNIEnv* env, jclass, jstring jbookmark) {
     NSError* error = nil;
     NSURL* url = [NSURL URLByResolvingBookmarkData:data options:0 relativeToURL:nil bookmarkDataIsStale:&stale error:&error];
     if (url == nil) {
-      NSLog(@"andropkg: a document is no longer there: %@", error);
+      ALog(@"a document is no longer there: %@", error);
       return nullptr;
     }
     [url startAccessingSecurityScopedResource];  // (until the process ends; NO for the app's own files)
@@ -206,7 +207,7 @@ void hb_shortcuts(JNIEnv* env, jclass, jstring items, jstring app) {
 
 // nativeKeepRunning: something is to be finished if the app goes to the background now.
 void hb_keep_running(JNIEnv*, jclass, jboolean on) {
-  if (getenv("ANDROPKG_LOG_MEDIA")) NSLog(@"andropkg: keep running: %d", on);
+  if (getenv("ANDROPKG_LOG_MEDIA")) ALog(@"keep running: %d", on);
   if (auto keep = Host<void (*)(bool)>("andropkg_host_keep_running")) keep(on == JNI_TRUE);
 }
 

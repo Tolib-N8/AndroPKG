@@ -4508,6 +4508,57 @@ index 6b1934c..f004983 100644
    tlsPtr_.exception = new_exception.Ptr();
  }
  
+diff --git a/runtime/thread_linux.cc b/runtime/thread_linux.cc
+index afce796..502eda9 100644
+--- a/runtime/thread_linux.cc
++++ b/runtime/thread_linux.cc
+@@ -36,16 +36,30 @@ static void SigAltStack(stack_t* new_stack, stack_t* old_stack) {
+ static constexpr int kHostAltSigStackSize =
+     32 * KB < MINSIGSTKSZ ? MINSIGSTKSZ : 32 * KB;
+ 
++#if defined(__APPLE__)
++static thread_local uint8_t* tls_own_alt_stack = nullptr;  // andropkg: what this thread is to free
++#endif
++
+ void Thread::SetUpAlternateSignalStack() {
+   // Create and set an alternate signal stack.
+ #ifdef ART_TARGET_ANDROID
+   LOG(FATAL) << "Invalid use of alternate signal stack on Android";
+ #endif
+   stack_t ss;
++#if defined(__APPLE__)
++  // andropkg: native code may have given the thread one before it was attached (Go, whose handlers
++  // look for it at their own addresses).
++  if (sigaltstack(nullptr, &ss) == 0 && (ss.ss_flags & SS_DISABLE) == 0) {
++    return;
++  }
++#endif
+   ss.ss_sp = new uint8_t[kHostAltSigStackSize];
+   ss.ss_size = kHostAltSigStackSize;
+   ss.ss_flags = 0;
+   CHECK(ss.ss_sp != nullptr);
++#if defined(__APPLE__)
++  tls_own_alt_stack = reinterpret_cast<uint8_t*>(ss.ss_sp);
++#endif
+   SigAltStack(&ss, nullptr);
+ 
+   // Double-check that it worked.
+@@ -59,6 +73,15 @@ void Thread::TearDownAlternateSignalStack() {
+   stack_t ss;
+   SigAltStack(nullptr, &ss);
+   uint8_t* allocated_signal_stack = reinterpret_cast<uint8_t*>(ss.ss_sp);
++#if defined(__APPLE__)
++  // andropkg: not ART's own, or native code has set another since.
++  if (allocated_signal_stack != tls_own_alt_stack) {
++    delete[] tls_own_alt_stack;
++    tls_own_alt_stack = nullptr;
++    return;
++  }
++  tls_own_alt_stack = nullptr;
++#endif
+ 
+   // Tell the kernel to stop using it.
+   ss.ss_sp = nullptr;
 diff --git a/runtime/thread_list.cc b/runtime/thread_list.cc
 index d98415f..ece7cf7 100644
 --- a/runtime/thread_list.cc

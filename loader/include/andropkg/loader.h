@@ -56,8 +56,12 @@ const Elf64_Sym *apk_image_symtab(const apk_image *img);
 const char *apk_image_strtab(const apk_image *img);
 size_t apk_image_symcount(const apk_image *img);
 
-/// Looks up an exported (defined, global/weak) ELF dynamic symbol.
+/// Looks up an exported (defined, global/weak) ELF dynamic symbol. (A thread-local one: the calling thread's.)
 void *apk_image_sym(const apk_image *img, const char *name);
+/// A thread-local symbol for the resolver of apk_image_link() to return, or 0.
+uint64_t apk_image_tls_sym(const apk_image *img, const char *name);
+/// The number of the image's thread-local block (andropkg_tls_address()), 0: it has none.
+uint64_t apk_image_tls(const apk_image *img);
 
 uintptr_t apk_image_base(const apk_image *img);
 const char *apk_image_soname(const apk_image *img);

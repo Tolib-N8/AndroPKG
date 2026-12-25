@@ -1,6 +1,7 @@
 // Linux arm64 syscall → Darwin translation (M0: the handful the spikes exercise; grows
 // with the libc shim in M4).
 #include "andropkg/syscall.h"
+#include "andropkg/tls.h"
 
 #include <errno.h>
 #include <pthread.h>

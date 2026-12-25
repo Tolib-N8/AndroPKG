@@ -23,6 +23,7 @@
 
 #include "attached_env.h"
 #include "host_permissions.h"
+#include "objc_log.h"
 
 using andropkg_permissions::kNotifications;
 
@@ -86,7 +87,7 @@ void WhenAuthorized(void (^post)(BOOL allowed)) {
                                              UNAuthorizationOptionBadge |
                                              (Provisional() ? UNAuthorizationOptionProvisional : 0))
                           completionHandler:^(BOOL granted, NSError* error) {
-                            if (error) NSLog(@"andropkg: notifications not allowed (%@)", error);
+                            if (error) ALog(@"notifications not allowed (%@)", error);
                             Refresh(^{ post(granted); });
                           }];
 }
@@ -128,7 +129,7 @@ void LogDelivered() {
     [Center() getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification*>* all) {
       for (UNNotification* n in all) {
         UNNotificationContent* c = n.request.content;
-        NSLog(@"andropkg: iOS shows %@: %@, %@, %@, %lu picture(s), category %@, thread %@, badge %@", n.request.identifier,
+        ALog(@"iOS shows %@: %@, %@, %@, %lu picture(s), category %@, thread %@, badge %@", n.request.identifier,
               c.title, c.subtitle, c.body, (unsigned long)c.attachments.count, c.categoryIdentifier, c.threadIdentifier, c.badge);
       }
     }];
@@ -160,7 +161,7 @@ void n_post(JNIEnv* env, jclass, jstring json) {
       gTestAsked = true;
       NSData* d = [NSJSONSerialization dataWithJSONObject:shown options:NSJSONWritingSortedKeys | NSJSONWritingWithoutEscapingSlashes
                                                     error:nil];
-      NSLog(@"andropkg: notification %@", [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]);
+      ALog(@"notification %@", [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]);
       return;
     }
     UNMutableNotificationContent* c = [UNMutableNotificationContent new];
@@ -177,14 +178,14 @@ void n_post(JNIEnv* env, jclass, jstring json) {
       UNNotificationAttachment* a = [UNNotificationAttachment attachmentWithIdentifier:@"picture" URL:picture options:nil
                                                                                  error:&error];
       if (a) c.attachments = @[ a ];
-      else NSLog(@"andropkg: a notification's picture: %@", error);
+      else ALog(@"a notification's picture: %@", error);
     }
     WhenAuthorized(^(BOOL allowed) {
       if (!allowed) return;
       c.categoryIdentifier = CategoryFor(n[@"actions"] ?: @[]);
       [Center() addNotificationRequest:[UNNotificationRequest requestWithIdentifier:Identifier(n[@"key"]) content:c trigger:nil]
                  withCompletionHandler:^(NSError* error) {
-                   if (error) NSLog(@"andropkg: notification: %@", error);
+                   if (error) ALog(@"notification: %@", error);
                    if (getenv("ANDROPKG_LOG_MEDIA")) LogDelivered();
                  }];
     });
@@ -194,7 +195,7 @@ void n_post(JNIEnv* env, jclass, jstring json) {
 void n_cancel(JNIEnv* env, jclass, jstring jkey, jint badge) {
   NSString* key = Str(env, jkey);
   if (TestValue()) {
-    NSLog(@"andropkg: notification %@ gone, badge %d", key, badge);
+    ALog(@"notification %@ gone, badge %d", key, badge);
     return;
   }
   [Center() removeDeliveredNotificationsWithIdentifiers:@[ Identifier(key) ]];
@@ -206,7 +207,7 @@ void n_cancel(JNIEnv* env, jclass, jstring jkey, jint badge) {
 void n_schedule(JNIEnv* env, jclass, jstring jkey, jstring jtitle, jstring jbody, jlong when) {
   NSString *key = Str(env, jkey), *title = Str(env, jtitle), *body = Str(env, jbody);
   if (TestValue()) {
-    if (when != 0) NSLog(@"andropkg: scheduled notification %@: %@, %@", key, title, body);
+    if (when != 0) ALog(@"scheduled notification %@: %@, %@", key, title, body);
     return;
   }
   [Center() removePendingNotificationRequestsWithIdentifiers:@[ Identifier(key) ]];
@@ -292,7 +293,7 @@ void andropkg_bind_notifications(JNIEnv* env, jclass c) {
   }
   env->GetJavaVM(&gVm);
   if (!TestValue()) {
-    Refresh(^{ if (getenv("ANDROPKG_LOG_MEDIA")) NSLog(@"andropkg: notifications: status %ld", gStatus.load()); });
+    Refresh(^{ if (getenv("ANDROPKG_LOG_MEDIA")) ALog(@"notifications: status %ld", gStatus.load()); });
   }
   std::vector<Answer> pending;
   {

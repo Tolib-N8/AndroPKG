@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "../graphics/web_layers.h"
+#include "../media/objc_log.h"
 
 using namespace andropkg_web;
 
@@ -346,7 +347,7 @@ static NSHashTable<APWebView*>* gAll;
     }
   }
 #endif
-  if (getenv("ANDROPKG_TEST_SCRIPT")) NSLog(@"andropkg: touches kept from the page");
+  if (getenv("ANDROPKG_TEST_SCRIPT")) ALog(@"touches kept from the page");
 }
 
 // iOS shows a page from a file only if WebKit's process may read it, which it can't: the handler

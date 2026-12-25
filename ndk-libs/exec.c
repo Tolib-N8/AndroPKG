@@ -47,9 +47,8 @@ void ndk_set_current_proc(ndk_proc *p) { t_proc = p; }
 int ndk_proc_fd(int fd) { return (t_proc && fd >= 0 && fd <= 2) ? t_proc->fd[fd] : fd; }
 void *ndk_proc_stream(void *f) {
     if (!t_proc) return f;
-    if (f == stdin) return t_proc->stream[0];
-    if (f == stdout) return t_proc->stream[1];
-    if (f == stderr) return t_proc->stream[2];
+    for (int i = 0; i < 3; i++)
+        if (f == ndk_std_stream(i)) return t_proc->stream[i];
     return f;
 }
 

@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include "../graphics/hardware_buffer.h"
+#include "objc_log.h"
 
 namespace andropkg_image {
 
@@ -165,7 +166,7 @@ Reader* Reader::Create(int width, int height, int format, int dataspace, uint64_
   auto create = ANDROPKG_HOST(andropkg_surface_create_consumer);
   if (!create) return nullptr;
   if (format != kRgba && format != kRgbx && format != kBlob && format != kPrivate && format != kYuv) {
-    NSLog(@"andropkg: ImageReader: no frames in format 0x%x", format);
+    ALog(@"ImageReader: no frames in format 0x%x", format);
   }
   auto* r = new Reader;
   r->width = width;
