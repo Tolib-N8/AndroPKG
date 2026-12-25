@@ -1,5 +1,6 @@
 package dev.andropkg.system;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.job.JobInfo;
 import android.app.job.JobParameters;
@@ -9,6 +10,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.pm.ServiceInfo;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -254,7 +256,34 @@ final class JobSchedulerImpl {
 
     // ---- scheduling ----
 
+    /** As JobSchedulerService: what an app is told when it asks for a job that can't be. */
+    private static void enforceValid(JobInfo info) {
+        ComponentName c = info.getService();
+        ServiceInfo service = null;
+        for (ServiceInfo s : AndroPkgSystem.<ServiceInfo>infos("services")) {
+            if (s.packageName.equals(c.getPackageName()) && s.name.equals(c.getClassName())) service = s;
+        }
+        if (service == null) throw new IllegalArgumentException("No such service " + c);
+        if (!JobService.PERMISSION_BIND.equals(service.permission)) {
+            throw new IllegalArgumentException("Scheduled service " + c + " does not require " + JobService.PERMISSION_BIND + " permission");
+        }
+        if (info.isPersisted() && denied(Manifest.permission.RECEIVE_BOOT_COMPLETED)) {
+            throw new IllegalArgumentException("Requested job cannot be persisted without holding "
+                    + Manifest.permission.RECEIVE_BOOT_COMPLETED + " permission");
+        }
+        if (info.isUserInitiated() && denied(Manifest.permission.RUN_USER_INITIATED_JOBS)) {
+            throw new SecurityException(Manifest.permission.RUN_USER_INITIATED_JOBS + " required to schedule user-initiated jobs.");
+        }
+        if (info.getRequiredNetwork() == null || AndroPkgSystem.appInfo.targetSdkVersion < 34) return;
+        for (String permission : new String[] {Manifest.permission.INTERNET, Manifest.permission.ACCESS_NETWORK_STATE}) {
+            if (denied(permission)) throw new SecurityException(permission + " required for jobs with a connectivity constraint");
+        }
+    }
+
+    private static boolean denied(String permission) { return HostPermissions.check(permission) != 0; }
+
     private void add(String namespace, JobInfo info, JobWorkItem work) {
+        enforceValid(info);
         Job job;
         boolean plan;
         synchronized (this) {

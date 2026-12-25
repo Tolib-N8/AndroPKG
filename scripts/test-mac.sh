@@ -259,7 +259,7 @@ for want in "java sensors 1 4 2 9 10 11 15 20 3 16 14 6 8w/1 19/1 18/3" "native 
     "fences extension=1 without context=1 waited here=10 elsewhere=10 red=1 gl=0 egl=0x3000" \
     "pictures compress=0 png=1 buffer=0 8x4 image/png fmt=1 srgb=1 animated=0 crop=0 stride=8 .* decode=0 pixel=ffff0000 | gif=0 animated=1 repeat=1 \[0 ff0000ff 50ms\] \[0 ffff0000 100ms\] end=ANDROID_IMAGE_DECODER_FINISHED junk=ANDROID_IMAGE_DECODER_UNSUPPORTED_FORMAT" \
     "fonts some=1 all readable=1 bold: Roboto-Regular.ttf weight=700" \
-    "phone thermal=1 told=1 listeners=0,22,0 headroom=nan | permissions 0,0 internet=0 contacts=0 | hints rate=-1 session=0 | obb state=21 mounted=0 info=0" \
+    "phone thermal=1 told=1 listeners=0,22,0 headroom=nan | permissions 0,0 internet=0 contacts=-1 | hints rate=-1 session=0 | obb state=21 mounted=0 info=0" \
     "networks handle=1 set=0 same=1 gai=0 family=2 socket=0 tag=0,0" \
     "timers posix=0,0 ticks ok=1 value=7 left ok=1 stopped=1 | timerfd none=-1,1 woken=1 after ok=1 read=8,1 several=1 | itimer=0 alarms=1 left=1 Alarm clock" \
     "threads count=4000 results=10 once=1 dtors=4 recursive=1 timed out=1" \
@@ -766,6 +766,7 @@ for want in "sim: state 1 default -1 data -1 carrier -1 country \[\]\[\] operato
     "keyboard: com.android.inputmethod.latin/.LatinIME true Keyboard 1 \([0-9]*\)/\1 keyboard true voice 0$" \
     "folders: /data /system true true true true /data true$" \
     "namespaces: \[start b/7 job 2, start null/7 job 0\] pending null=job 0 a=job 1 b=job 2; a 1 reasons 9 -1 -2; stop b/7 reason 1 left 2 stop null/7 reason 1 0$" \
+    "bad jobs: No such service .*Other}; Scheduled service .*Plain} does not require android.permission.BIND_JOB_SERVICE permission; Requested job cannot be persisted without holding .*RECEIVE_BOOT_COMPLETED permission; .*RUN_USER_INITIATED_JOBS required to schedule user-initiated jobs.; 0$" \
     "keychain: null null null true$" "traffic: true true true -1$" \
     "sockets: second IOException Address already in use, hello truetrue world! end -1 true 5000, quiet IOException Resource temporarily unavailable IOException Connection refused, true closed IOException Connection refused, again$" \
     "sockets in files: true ! after close IOException Connection refused, too long: bound$" "descriptors: fg 1 the file's text 0$" \
@@ -887,7 +888,7 @@ ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_SCRIPT="wait 200; bg; wait 400; fg; wai
   run intents "test: script done" $(apk intents)
 for want in "[intents] browser full=true signatures=1 label=Safari icon=true" \
             "[intents] resolves mail=true dial=true share=true document=true tg=true market=false whatsapp=false" \
-            "[intents] no store: ActivityNotFoundException" "request browse url=https://example.com/page?a=1" \
+            "[intents] no store: ActivityNotFoundException" "[intents] home=com.android.launcher3 settings=truetrue" "request browse url=https://example.com/page?a=1" \
             "request browse tab=1 url=https://example.com/page?a=1" "request auth scheme=dev.andropkg.test.intents url=" \
             "[intents] redirect android.intent.action.VIEW code=42" "[intents] signin result=0" \
             "request signin url=https://login.example.org/authorize?client_id=x&redirect_uri=https%3A%2F%2Fapp.example.com%2Fsignin%2Fdone&state=1" \

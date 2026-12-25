@@ -687,6 +687,10 @@ public final class AndroPkgSystem {
             Log.w(TAG, "no settings screen for " + intent + " (ignored)");
             return 0;  // START_SUCCESS
         }
+        if (SystemIntents.isHome(intent)) {  // (as with moveActivityTaskToBack)
+            Log.i(TAG, "iOS lets no app go to the home screen: it stays");
+            return 0;
+        }
         Log.w(TAG, "no activity for " + intent);
         // (A chooser with nothing to choose says so itself: it does not fail.)
         return chooser ? 0 : -92;  // ActivityManager.START_CLASS_NOT_FOUND -> ActivityNotFoundException

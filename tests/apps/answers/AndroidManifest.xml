@@ -15,6 +15,7 @@
             </intent-filter>
         </activity>
         <activity android:name=".MainActivity$Other" android:label="Other" />
+        <service android:name=".MainActivity$Plain" android:exported="false" />
         <service android:name=".MainActivity$Work" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="true" />
     </application>
 </manifest>

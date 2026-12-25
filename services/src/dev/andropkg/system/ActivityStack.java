@@ -538,8 +538,7 @@ final class ActivityStack {
             home.isRunning = true;
             home.numActivities = home.numRunning = 1;
             home.baseIntent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
-            home.baseActivity = home.topActivity = new ComponentName("com.android.launcher3",
-                    "com.android.launcher3.uioverrides.QuickstepLauncher");
+            home.baseActivity = home.topActivity = new ComponentName(SystemIntents.HOME[0], SystemIntents.HOME[1]);
             Hidden.setField(home, "topActivityType", 2 /* ACTIVITY_TYPE_HOME */);
             all.add(home);
         }

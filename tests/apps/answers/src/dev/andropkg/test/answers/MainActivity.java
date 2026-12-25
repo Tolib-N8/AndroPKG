@@ -189,6 +189,7 @@ public class MainActivity extends Activity {
                     + new File("/data").isDirectory();
         });
         step("namespaces", this::namespaces);
+        step("bad jobs", this::badJobs);
         step("keychain", this::keychain);
         step("traffic", () -> {
             long all = TrafficStats.getTotalRxBytes(), mine = TrafficStats.getUidRxBytes(Process.myUid());
@@ -301,6 +302,28 @@ public class MainActivity extends Activity {
         plain.cancelInAllNamespaces();
         return s.append(" ").append(Work.events.poll(5, TimeUnit.SECONDS)).append(" ")
                 .append(plain.getPendingJobsInAllNamespaces().size()).toString();
+    }
+
+    /** Jobs that can't be. */
+    private String badJobs() {
+        JobScheduler jobs = getSystemService(JobScheduler.class);
+        ComponentName work = new ComponentName(this, Work.class), other = new ComponentName(this, Other.class), plain = new ComponentName(this, Plain.class);
+        StringBuilder s = new StringBuilder();
+        for (JobInfo job : new JobInfo[] {new JobInfo.Builder(1, other).setOverrideDeadline(0).build(), new JobInfo.Builder(1, plain).setOverrideDeadline(0).build(),
+                new JobInfo.Builder(1, work).setPersisted(true).build(),
+                new JobInfo.Builder(1, work).setUserInitiated(true).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build()}) {
+            try {
+                final int taken = jobs.schedule(job);
+                s.append("taken ").append(taken).append("; ");
+            } catch (RuntimeException e) {
+                s.append(e.getMessage()).append("; ");
+            }
+        }
+        return s.append(jobs.getAllPendingJobs().size()).toString();
+    }
+
+    public static class Plain extends android.app.Service {
+        @Override public android.os.IBinder onBind(Intent intent) { return null; }
     }
 
     /** No certificate is there to choose. */
