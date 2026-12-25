@@ -40,14 +40,14 @@ andropkg is closer to **Wine for Android**:
     so binder is not needed.
   - Rendering goes to Metal, audio to Core Audio, video to VideoToolbox, and WebView to WKWebView.
 
-Each Android app becomes an ordinary, signed iOS app. It launches in about 2 seconds and uses
-the memory of a native app.
+Each Android app becomes an ordinary, signed iOS app. A small one shows its first frame 0.17 s after
+ART starts, and uses the memory of a native app.
 
 ## What works today
 
 | Area | Status |
 |---|---|
-| **Runtime** | Android 14 ART + libcore on iOS. Machine code compiled ahead of time (dex2oat), nterp assembly interpreter for the rest, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
+| **Runtime** | Android 14 ART + libcore on iOS. Machine code compiled ahead of time (dex2oat), nterp assembly interpreter for the rest, a boot image of the framework, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
 | **Framework** | `framework.jar` and `framework-res` in one process. Activities, fragments, services, broadcasts, content providers, settings, accounts, keystore, notifications. |
 | **UI** | Views and Jetpack Compose. Multi-touch with batched history, the iOS keyboard as the input method (autocorrection, dictation, marked text, password and number fields, windows that make room for it), hardware keyboards, mice and trackpads, Apple Pencil, game controllers, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur, RenderScript's built-in kernels. |
 | **Graphics** | Views record display lists (`RenderNode`), and hwui plays what changed through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`: elevation shadows, outlines, ripples, animated vectors and images, hardware layers. GLES 2/3 for NDK and `GLSurfaceView` (with ETC1), frames shown without a copy in memory. `SurfaceView`, `TextureView`, `SurfaceControl` layers, `SurfaceTexture` as an external texture, and `HardwareBuffer`s as EGL images. |
@@ -130,6 +130,16 @@ Some of the less obvious pieces:
     runtime saw running when the app was used.
   - If iOS refuses the machine code, for example because it wasn't signed again, the app still
     runs, interpreted.
+- **A boot image without code.**
+  - Android starts an app from an image: the framework's classes, methods, strings and objects as
+    they are in memory after loading, in one file. Android's image also has the machine code, which
+    iOS would not run, and needs memory below 4 GB.
+  - andropkg's (21 MB) has data only, at a fixed address in the reference arena. The machine code of
+    all framework jars is in one signed library. When the app is built, each method in the image
+    learns where in that library its code is; at the start, one pass over the 200,000 methods adds the
+    address at which iOS loaded it. That takes 2 ms.
+  - The same image fits the iPhone and the Mac. Without it, or if it doesn't match the jars, the
+    framework's classes are loaded one by one, as before.
 - **nterp on Mach-O.**
   - ART's assembly interpreter is generated from its templates and ported from ELF/GNU-as to
     Apple's assembler at build time (`tools/nterp_macho.py`).
@@ -162,10 +172,17 @@ itself is 2 to 7 times faster than ART's portable one:
 | Sorting | 8.7 ms | **2.6 ms** (~3×) |
 | Building strings | 34.5 ms | **16.6 ms** (~2×) |
 | Main thread, one frame of a scrolling list | 2.0 ms | **1.0 ms** |
-| A small app's first frame | 0.37 s | **0.24 s** |
 | D8, Google's dexer (8.5 MB of dex code), on 640 KB of classes | 16.0 s | **1.6 s** (~10×) |
 
-The first launch after an installation takes longer: about 0.8 to 1 s to the first frame.
+From the start of ART to an app's first frame (compiled apps, medians of a few starts):
+
+| | Without the boot image | With it |
+|---|---|---|
+| Loop Habit Tracker | 0.21 s | **0.17 s** |
+| AntennaPod | 0.42 s | **0.33 s** |
+| Shattered Pixel Dungeon | 0.37 s | **0.33 s** |
+
+The first start after an installation takes 0.3 to 0.9 s.
 
 A small app uses about 150 MB of memory, and 75 MB in the background.
 
@@ -220,6 +237,7 @@ scripts/package-ipa.sh --version 1.0
 | Variable | Effect |
 |---|---|
 | `ANDROPKG_NO_AOT=1` | Build and run without machine code: everything interpreted. |
+| `ANDROPKG_NO_IMAGE=1` | Build and run without the boot image: the framework's classes are loaded one by one. |
 | `ANDROPKG_AOT=all` | Compile apps whole at any size (over 10 MB of dex code: by their baseline profile). |
 | `ANDROPKG_VM_OPTIONS="-verbose:oat"` | More options for ART (on the iPhone). |
 | `ANDROPKG_NO_NTERP=1` | Use ART's C++ switch interpreter instead of nterp. |
@@ -248,7 +266,7 @@ scripts/package-ipa.sh --version 1.0
 runtime/        CMake build of ART, libcore, the framework's native side and andropkg's bridges
   art/            Darwin pieces of ART (native stacks, in-process JNI invocation)
   android_runtime/, graphics/, media/, opengl/, webview/   framework JNI on iOS
-  aot/            which framework methods are compiled ahead of time
+  aot/            which framework methods are compiled ahead of time, and classes for the boot image
   compat/         Linux compatibility: futex, epoll, paths, the reference arena
   patches/        changes to AOSP, applied on fetch
 services/       Java: the in-process system services (activities, windows, packages, ...)
@@ -276,7 +294,8 @@ The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In s
   - ✅ machine code compiled ahead of time: the framework, converted apps, and apps on the iPhone
     itself, the first time they open;
   - ✅ memory that goes back to iOS when it asks for it;
-  - ⏳ a boot image for instant start.
+  - ✅ a boot image: the framework's classes ready to use, a small app's first frame after 0.17 s;
+  - ⏳ the same for the classes of the app itself.
 - 🔄 **Real apps:**
   - ✅ iOS's side of Android's services: notifications, camera, recording, contacts, calendars, Bluetooth LE,
     printing, speech, Face ID, network state, service discovery, jobs;

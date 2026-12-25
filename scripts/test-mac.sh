@@ -14,9 +14,9 @@ for t in tests/*/; do
   "$J/bin/javac" --release 8 -nowarn -cp "$sdk" -d "$out" "$t"*.java 2>/dev/null
   JAVA_HOME=$J "$HOME/Library/Android/sdk/build-tools/36.0.0/d8" --min-api 34 --lib "$sdk" --output "$out" "$out"/*.class
 done
-# Compiled, as they are on the iPhone (ANDROPKG_NO_AOT=1: everything interpreted).
+# Compiled and with the boot image, as they are on the iPhone (ANDROPKG_NO_AOT=1: everything interpreted).
 if [ -z "${ANDROPKG_NO_AOT:-}" ]; then
-  scripts/aot-boot.sh --if-changed >/dev/null
+  scripts/boot-image.sh --if-changed >/dev/null
   scripts/aot-app.sh "$root/build/services/services.dex" "$root/build/services" >/dev/null
   for a in "$root"/build/apps/*.apk; do scripts/aot-app.sh "$a" "$root/build/apps" >/dev/null; done
 fi
@@ -35,6 +35,18 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   echo "ok   $name"
 }
 run hello "^done" -cp build/tests/hello/classes.dex Hello
+if [ -z "${ANDROPKG_NO_AOT:-}" ]; then
+  # The boot image: with the machine code it was finished for, without any, and in ART's
+  # portable interpreter. It must not hold paths of this Mac. The other tests run on it, one without.
+  run image "Adding image space took" -verbose:class -cp build/tests/hello/classes.dex Hello
+  grep -q "^done" "$log/image.log" || fail "the boot image" image
+  ! grep -q "andropkg: .*boot\.\(art\|odex\)" "$log/image.log" || fail "the boot image does not fit" image
+  ! grep -aq "$root" build/android-root/system/framework/arm64/boot.art || fail "the boot image has paths of this Mac" image
+  (export ANDROPKG_NO_AOT=1; run image-interpreted "^gc ok" -Xhidden-api-policy:disabled -cp build/tests/gc/classes.dex GcTest 2)
+  (export ANDROPKG_NO_NTERP=1; run image-switch "^done" -cp build/tests/hello/classes.dex Hello)
+  (export ANDROPKG_NO_IMAGE=1; run no-image "WidgetsTest.*onCreate done" -Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 \
+    -cp build/services/services.dex dev.andropkg.system.AndroPkgSystem "$root/build/apps/widgets.apk" "$root/build/android-root/data/app/widgets")
+fi
 # The same program interpreted and compiled ahead of time (tests/aot): the output must be the same.
 (export ANDROPKG_NO_AOT=1; run aot-interpreted "^aot ok" -cp build/tests/aot/classes.dex AotTest)
 if [ -z "${ANDROPKG_NO_AOT:-}" ]; then  # (scripts/aot-profile.sh runs all of this interpreted)
@@ -150,6 +162,8 @@ for want in "540,1200 = ff0000" "540,300 = ff00ff" "300,1201 = 00ffff" "800,1200
 done
 echo "ok   stack checks"
 # App components: services, broadcasts, pending intents, toasts, WebView.
+# (From the start: a run that was cut short leaves components switched on or off.)
+rm -f "$root/build/android-root/data/app/components/andropkg_components"
 run components "\[components\] bound service destroyed" $(apk components)
 for want in "service started n=7 id=1" "service destroyed" "bound: pong" "dynamic receiver got dev.andropkg.test.PING" \
     "manifest receiver got dev.andropkg.test.PING" "manifest receiver got PI" "webview page finished" \

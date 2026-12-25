@@ -4,9 +4,34 @@
 #   scripts/aot-profile.sh             runs scripts/test-mac.sh interpreted and records (15 minutes)
 #   scripts/aot-profile.sh <file>...   adds the methods of files recorded with ANDROPKG_METHOD_PROFILE
 #                                      (any app, run with ANDROPKG_NO_AOT=1) to the list
+#   scripts/aot-profile.sh --classes <log>...   renews runtime/aot/classes.txt: the classes of the boot
+#                                      class path that at least two apps load and that the methods of
+#                                      the lists don't bring along. For the boot image
+#                                      (scripts/boot-image.sh). The logs: of apps run with
+#                                      -verbose:class (on the iPhone: ANDROPKG_VM_OPTIONS) and
+#                                      ANDROPKG_NO_IMAGE=1.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd); cd "$root"
 work="$root/build/aot/profiles"; mkdir -p "$work" runtime/aot
+if [ "${1:-}" = --classes ]; then
+  shift; [ $# -ge 2 ] || { echo "needs the logs of at least two apps"; exit 2; }
+  aosp=third_party/aosp list=runtime/aot/classes.txt
+  # (Arrays and proxies are made as they are needed. The holders exist for not being in an image.)
+  for log in "$@"; do
+    grep -a 'Loaded class L' "$log" | grep -a '/\(apex\|system\)/.*\.jar' | sed -E 's/.*Loaded class (L[^;]*;).*/\1/' |
+      grep -vE '^L\$Proxy|NoImagePreloadHolder;' | sort -u
+  done | sort | uniq -d >"$work/loaded.txt"
+  cat $aosp/frameworks/base/config/boot-image-profile.txt $aosp/frameworks/base/config/boot-image-profile-extra.txt \
+      $aosp/art/build/boot/boot-image-profile.txt runtime/aot/methods.txt | grep '^[HSP]*L' | sed -E 's/^[HSP]*L/L/; s/->.*//' |
+    sort -u >"$work/listed.txt"
+  {
+    echo "# Classes of the boot class path that apps load at their start, without those that the lists of"
+    echo "# methods name. Made by scripts/aot-profile.sh --classes, for scripts/boot-image.sh."
+    comm -23 "$work/loaded.txt" "$work/listed.txt"
+  } >"$list"
+  echo "$list: $(grep -c '^L' "$list") classes"
+  exit 0
+fi
 list=runtime/aot/methods.txt
 if [ $# -eq 0 ]; then
   raw="$work/run.txt"; rm -f "$raw"

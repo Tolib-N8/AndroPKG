@@ -283,8 +283,8 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
     30 MB of code; a hash map test runs 23 times faster.
   - ✅ The Android framework and andropkg's services (`scripts/aot-boot.sh`). Only what apps use is
     compiled, as on a phone: the methods of Android's own boot image profiles and 9,200 more that
-    our test apps ran (`scripts/aot-profile.sh`): 23 MB in 12 files; all 35 jars whole are 146 MB
-    and no faster.
+    our test apps ran (`scripts/aot-profile.sh`): 23 MB in one file (opening 12 took iOS 15 ms);
+    all 35 jars whole are 146 MB and no faster.
   - ✅ On the iPhone, by default (`ANDROPKG_NO_AOT=1` builds without): a test app shows its first
     frame in 0.24 s instead of 0.37 (release build), scrolling a list takes 1.0 ms of the main thread
     for a frame instead of 2.0; loops, arithmetic and maps run 5 to 37 times faster, strings twice.
@@ -302,7 +302,16 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
     10 times faster than interpreted. Seven apps from F-Droid (AntennaPod, NewPipe, Feeder, Loop
     Habit Tracker, Shattered Pixel Dungeon, Mindustry, Element) run compiled on the Mac and on the
     iPhone: first frame after 0.3 to 1.9 s, the games at 60 frames a second.
-- ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
+- ✅ **A boot image** (`scripts/boot-image.sh`): the framework's classes, methods, strings and
+  objects as they are after loading, 21 MB that the start maps instead of making them anew.
+  - ✅ It holds data only, at a fixed address in the reference arena; the machine code stays in its
+    signed library. Where in the library a method is gets written into the image at build time, and
+    the start adds the library's address: 2 ms for 200,000 methods. One image fits iPhone and Mac.
+  - ✅ Loop Habit Tracker's first frame on an iPhone 16 Pro: 0.17 s, without the image 0.21, and
+    0.31 before this work (which also stopped the start from parsing the fonts' list, resolving paths
+    again and again, and counting network traffic on the main thread). The first start after an
+    installation: 0.3 to 0.5 s instead of 1.0.
+  - ⏳ App images: the same for an app's own classes, 1,000 in a small app.
 - ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays
   them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and
   animated vectors, hardware layers, animated images, frame callbacks and metrics. Drawing a

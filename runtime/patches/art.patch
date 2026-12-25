@@ -706,7 +706,7 @@ index f816890..5b7fbe8 100644
    // the program if MR does not match the value stored in the art::Thread
    // object.
 diff --git a/dex2oat/dex2oat.cc b/dex2oat/dex2oat.cc
-index 6c71372..5737d5b 100644
+index 6c71372..62aa81b 100644
 --- a/dex2oat/dex2oat.cc
 +++ b/dex2oat/dex2oat.cc
 @@ -73,6 +73,7 @@
@@ -752,13 +752,13 @@ index 6c71372..5737d5b 100644
      }
  
      compiler_options_.reset(new CompilerOptions());
-@@ -1466,6 +1477,49 @@ class Dex2Oat final {
+@@ -1466,6 +1477,54 @@ class Dex2Oat final {
      compiler_options_->image_classes_ = std::move(image_classes);
    }
  
 +#if defined(ANDROPKG)
-+  // andropkg: there is no boot image, but the jars of the boot class path can be compiled, one by
-+  // one: the oat file then belongs to the boot class loader (at runtime, see
++  // andropkg: there is no boot image, but the jars of the boot class path can be compiled, all into
++  // one file or one by one: the oat file then belongs to the boot class loader (at runtime, see
 +  // AndropkgAttachBootOatFiles() in oat_file_manager.cc). For that, the dex files being compiled
 +  // must be the ones in the runtime's boot class path.
 +  bool AndropkgPrepareBootJar(RuntimeArgumentMap* runtime_options) {
@@ -769,17 +769,21 @@ index 6c71372..5737d5b 100644
 +            ? std::vector<std::string>(
 +                  runtime_options->GetOrDefault(RuntimeArgumentMap::BootClassPathLocations))
 +            : paths;
-+    if (dex_locations_.size() != 1u ||
++    if (dex_locations_.empty() ||
 +        paths.size() != locations.size() ||
-+        !ContainsElement(locations, dex_locations_[0])) {
++        !std::all_of(dex_locations_.begin(), dex_locations_.end(), [&](const std::string& location) {
++          return ContainsElement(locations, location);
++        })) {
 +      return true;
 +    }
 +    for (size_t i = 0; i != paths.size(); ++i) {
-+      if (locations[i] == dex_locations_[0]) {
++      if (ContainsElement(dex_locations_, locations[i])) {
 +        for (std::unique_ptr<const DexFile>& dex_file : opened_dex_files_) {
-+          andropkg_boot_dex_files_.push_back(std::move(dex_file));
++          if (dex_file != nullptr &&
++              DexFileLoader::GetBaseLocation(dex_file->GetLocation()) == locations[i]) {
++            andropkg_boot_dex_files_.push_back(std::move(dex_file));
++          }
 +        }
-+        opened_dex_files_.clear();
 +        continue;
 +      }
 +      std::string error_msg;
@@ -792,6 +796,7 @@ index 6c71372..5737d5b 100644
 +        return false;
 +      }
 +    }
++    opened_dex_files_.clear();
 +    // The runtime takes them.
 +    runtime_options->Set(RuntimeArgumentMap::BootClassPathDexList, &andropkg_boot_dex_files_);
 +    andropkg_boot_jar_ = true;
@@ -802,7 +807,7 @@ index 6c71372..5737d5b 100644
    // Set up the environment for compilation. Includes starting the runtime and loading/opening the
    // boot class path.
    dex2oat::ReturnCode Setup() {
-@@ -1561,6 +1615,11 @@ class Dex2Oat final {
+@@ -1561,6 +1620,11 @@ class Dex2Oat final {
        // Note: Runtime acquires ownership of these dex files.
        runtime_options.Set(RuntimeArgumentMap::BootClassPathDexList, &opened_dex_files_);
      }
@@ -814,7 +819,7 @@ index 6c71372..5737d5b 100644
      if (!CreateRuntime(std::move(runtime_options))) {
        return dex2oat::ReturnCode::kCreateRuntime;
      }
-@@ -1653,8 +1712,18 @@ class Dex2Oat final {
+@@ -1653,8 +1717,18 @@ class Dex2Oat final {
      } else {
        if (CompilerFilter::DependsOnImageChecksum(original_compiler_filter)) {
          TimingLogger::ScopedTiming t3("Loading image checksum", timings_);
@@ -833,7 +838,7 @@ index 6c71372..5737d5b 100644
          ArrayRef<ImageSpace* const> image_spaces(runtime->GetHeap()->GetBootImageSpaces());
          key_value_store_->Put(
              OatHeader::kBootClassPathChecksumsKey,
-@@ -1961,7 +2030,7 @@ class Dex2Oat final {
+@@ -1961,7 +2035,7 @@ class Dex2Oat final {
      ClassLinker* const class_linker = Runtime::Current()->GetClassLinker();
  
      jobject class_loader = nullptr;
@@ -842,7 +847,7 @@ index 6c71372..5737d5b 100644
        class_loader =
            class_loader_context_->CreateClassLoader(compiler_options_->GetDexFilesForOatFile());
      }
-@@ -2769,6 +2838,13 @@ class Dex2Oat final {
+@@ -2769,6 +2843,13 @@ class Dex2Oat final {
  
      // Initialize maps for unstarted runtime. This needs to be here, as running clinits needs this
      // set up.
@@ -856,7 +861,7 @@ index 6c71372..5737d5b 100644
      interpreter::UnstartedRuntime::Initialize();
  
      Thread* self = Thread::Current();
-@@ -2995,6 +3071,10 @@ class Dex2Oat final {
+@@ -2995,6 +3076,10 @@ class Dex2Oat final {
    std::vector<MemMap> opened_dex_files_maps_;
    std::vector<std::unique_ptr<const DexFile>> opened_dex_files_;
  
@@ -867,7 +872,7 @@ index 6c71372..5737d5b 100644
    bool avoid_storing_invocation_;
    android::base::unique_fd invocation_file_;
    std::string swap_file_name_;
-@@ -3230,6 +3310,14 @@ static dex2oat::ReturnCode Dex2oat(int argc, char** argv) {
+@@ -3230,6 +3315,14 @@ static dex2oat::ReturnCode Dex2oat(int argc, char** argv) {
  }
  }  // namespace art
  
@@ -964,6 +969,64 @@ index 23bbe14..2c9a17b 100644
    if (kDebugProfileGuidedCompilation) {
      const ProfileCompilationInfo* profile_compilation_info =
          GetCompilerOptions().GetProfileCompilationInfo();
+diff --git a/dex2oat/linker/image_writer.cc b/dex2oat/linker/image_writer.cc
+index 63ede1b..3a5dbbf 100644
+--- a/dex2oat/linker/image_writer.cc
++++ b/dex2oat/linker/image_writer.cc
+@@ -2678,6 +2678,14 @@ void ImageWriter::CreateHeader(size_t oat_index, size_t component_count) {
+     }
+   }
+ 
++#if defined(ANDROPKG)
++  // andropkg: what a boot image was made of, compared before it is used (Runtime::Init()).
++  if (compiler_options_.IsBootImage() && oat_index == 0u) {
++    boot_image_checksums = AndropkgBootImageKey(
++        ArrayRef<const DexFile* const>(compiler_options_.GetDexFilesForOatFile()));
++  }
++#endif
++
+   // Create the image sections.
+   auto section_info_pair = image_info.CreateImageSections();
+   const size_t image_end = section_info_pair.first;
+@@ -3287,6 +3295,13 @@ void ImageWriter::FixupObject(Object* orig, Object* copy) {
+ 
+ const uint8_t* ImageWriter::GetOatAddress(StubType type) const {
+   DCHECK_LE(type, StubType::kLast);
++#if defined(ANDROPKG)
++  // andropkg: the image has no machine code: a mark says which stub of the runtime a method starts
++  // with (ClassLinker::AndropkgLinkImageMethods()).
++  if (compiler_options_.IsBootImage()) {
++    return reinterpret_cast<const uint8_t*>(AndropkgImageStub(type));
++  }
++#endif
+   // If we are compiling a boot image extension or app image,
+   // we need to use the stubs of the primary boot image.
+   if (!compiler_options_.IsBootImage()) {
+@@ -3326,6 +3341,11 @@ const uint8_t* ImageWriter::GetQuickCode(ArtMethod* method, const ImageInfo& ima
+     uint32_t quick_oat_code_offset = PointerToLowMemUInt32(quick_oat_entry_point);
+     quick_code = GetOatAddressForOffset(quick_oat_code_offset, image_info);
+   }
++#if defined(ANDROPKG)  // (The code is in the jars' odex files, not here.)
++  if (compiler_options_.IsBootImage()) {
++    quick_code = nullptr;
++  }
++#endif
+ 
+   bool still_needs_clinit_check = method->StillNeedsClinitCheck<kWithoutReadBarrier>();
+ 
+@@ -3367,10 +3387,12 @@ void ImageWriter::CopyAndFixupMethod(ArtMethod* orig,
+         nullptr, Runtime::Current()->GetClassLinker()->GetImagePointerSize());
+   }
+ 
++#if !defined(ANDROPKG)  // (For a JIT's counters. nterp would take its slow path at each call.)
+   if (!orig->IsRuntimeMethod() &&
+       (compiler_options_.IsBootImage() || compiler_options_.IsBootImageExtension())) {
+     orig->SetMemorySharedMethod();
+   }
++#endif
+ 
+   memcpy(copy, orig, ArtMethod::Size(target_ptr_size_));
+ 
 diff --git a/dex2oat/linker/oat_writer.cc b/dex2oat/linker/oat_writer.cc
 index 63d2a42..ce6242b 100644
 --- a/dex2oat/linker/oat_writer.cc
@@ -1372,11 +1435,61 @@ index f311f09..63524fc 100644
  bool IsKernelVersionAtLeast(int reqd_major, int reqd_minor);
  #endif
  
+diff --git a/libdexfile/dex/dex_file_loader.cc b/libdexfile/dex/dex_file_loader.cc
+index d375aac..4040e87 100644
+--- a/libdexfile/dex/dex_file_loader.cc
++++ b/libdexfile/dex/dex_file_loader.cc
+@@ -22,6 +22,9 @@
+ #include <optional>
+ 
+ #include "android-base/stringprintf.h"
++#if defined(ANDROPKG)
++#include "andropkg/paths.h"
++#endif
+ #include "base/bit_utils.h"
+ #include "base/file_magic.h"
+ #include "base/mem_map.h"
+@@ -164,7 +167,11 @@ std::string DexFileLoader::GetDexCanonicalLocation(const char* dex_location) {
+ #else
+   // Warning: Bionic implementation of realpath() allocates > 12KB on the stack.
+   // Do not run this code on a small stack, e.g. in signal handler.
++#if defined(ANDROPKG)
++  UniqueCPtr<const char[]> path(andropkg_realpath(base_location.c_str()));
++#else
+   UniqueCPtr<const char[]> path(realpath(base_location.c_str(), nullptr));
++#endif
+   if (path != nullptr && path.get() != base_location) {
+     return std::string(path.get()) + suffix;
+   }
 diff --git a/libnativeloader/native_loader.cpp b/libnativeloader/native_loader.cpp
-index 2deb5ef..e07eb31 100644
+index 2deb5ef..c6d017e 100644
 --- a/libnativeloader/native_loader.cpp
 +++ b/libnativeloader/native_loader.cpp
-@@ -311,6 +311,32 @@ void* OpenNativeLibrary(JNIEnv* env, int32_t target_sdk_version, const char* pat
+@@ -307,10 +307,56 @@ void* OpenNativeLibrary(JNIEnv* env, int32_t target_sdk_version, const char* pat
+       complete_path.append(path);
+       path_arg = complete_path.c_str();
+     }
++#if defined(__APPLE__)
++    // (andropkg: the runtime's own at once. dyld looks for a bare name in half a dozen places first.)
++    if (path_arg != nullptr && strchr(path_arg, '/') == nullptr) {
++      static const std::string* own = [] {
++        Dl_info info;
++        std::string dir = dladdr(reinterpret_cast<void*>(&OpenNativeLibrary), &info) ? info.dli_fname : "";
++        return new std::string(dir.substr(0, dir.rfind('/') + 1));
++      }();
++      std::string name(path_arg);
++      if (name.size() > 3 && name.compare(name.size() - 3, 3, ".so") == 0) {
++        name = *own + name.substr(0, name.size() - 3) + ".dylib";
++      } else {
++        name = *own + name;
++      }
++      if (!own->empty() && access(name.c_str(), F_OK) == 0) {
++        void* found = dlopen(name.c_str(), RTLD_NOW);
++        if (found != nullptr) return found;
++      }
++    }
++#endif
+     void* handle = dlopen(path_arg, RTLD_NOW);
      if (handle != nullptr) {
        return handle;
      }
@@ -1791,10 +1904,29 @@ index 87e9525..9fa967c 100644
  #else
  #define ART_USE_FUTEXES 0
 diff --git a/runtime/class_linker.cc b/runtime/class_linker.cc
-index c4a3165..7fe5d50 100644
+index c4a3165..8440920 100644
 --- a/runtime/class_linker.cc
 +++ b/runtime/class_linker.cc
-@@ -39,6 +39,7 @@
+@@ -25,13 +25,18 @@
+ #include <iterator>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <queue>
+ #include <string>
+ #include <string_view>
+ #include <tuple>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
++#if defined(ANDROPKG)
++#include "android-base/file.h"
++#endif
+ #include "android-base/stringprintf.h"
+ #include "android-base/strings.h"
+ #include "art_field-inl.h"
+@@ -39,6 +44,7 @@
  #include "barrier.h"
  #include "base/arena_allocator.h"
  #include "base/arena_bit_vector.h"
@@ -1802,7 +1934,344 @@ index c4a3165..7fe5d50 100644
  #include "base/casts.h"
  #include "base/file_utils.h"
  #include "base/hash_map.h"
-@@ -3682,6 +3683,13 @@ static void LinkCode(ClassLinker* class_linker,
+@@ -1260,7 +1266,12 @@ struct TrampolineCheckData {
+   bool error;
+ };
+ 
++#if defined(ANDROPKG)
++bool ClassLinker::InitFromBootImage(std::vector<std::unique_ptr<const DexFile>> boot_class_path,
++                                    std::string* error_msg) {
++#else
+ bool ClassLinker::InitFromBootImage(std::string* error_msg) {
++#endif
+   VLOG(startup) << __FUNCTION__ << " entering";
+   CHECK(!init_done_);
+ 
+@@ -1311,6 +1322,15 @@ bool ClassLinker::InitFromBootImage(std::string* error_msg) {
+       image_header.GetImageMethod(ImageHeader::kSaveEverythingMethodForSuspendCheck),
+       CalleeSaveType::kSaveEverythingForSuspendCheck);
+ 
++#if defined(ANDROPKG)
++  jni_dlsym_lookup_trampoline_ = GetJniDlsymLookupStub();
++  jni_dlsym_lookup_critical_trampoline_ = GetJniDlsymLookupCriticalStub();
++  quick_resolution_trampoline_ = GetQuickResolutionStub();
++  quick_imt_conflict_trampoline_ = GetQuickImtConflictStub();
++  quick_generic_jni_trampoline_ = GetQuickGenericJniStub();
++  quick_to_interpreter_bridge_trampoline_ = GetQuickToInterpreterBridge();
++  nterp_trampoline_ = interpreter::GetNterpEntryPoint();
++#else
+   std::vector<const OatFile*> oat_files =
+       runtime->GetOatFileManager().RegisterImageOatFiles(spaces);
+   DCHECK(!oat_files.empty());
+@@ -1385,6 +1405,7 @@ bool ClassLinker::InitFromBootImage(std::string* error_msg) {
+       }
+     }
+   }
++#endif  // ANDROPKG
+ 
+   class_roots_ = GcRoot<mirror::ObjectArray<mirror::Class>>(
+       ObjPtr<mirror::ObjectArray<mirror::Class>>::DownCast(
+@@ -1398,6 +1419,34 @@ bool ClassLinker::InitFromBootImage(std::string* error_msg) {
+   runtime->SetSentinel(boot_image_live_objects->Get(ImageHeader::kClearedJniWeakSentinel));
+   DCHECK(runtime->GetSentinel().Read()->GetClass() == GetClassRoot<mirror::Object>(this));
+ 
++#if defined(ANDROPKG)
++  {
++    StackHandleScope<1> hs(self);
++    Handle<mirror::ObjectArray<mirror::DexCache>> dex_caches(hs.NewHandle(
++        image_header.GetImageRoot(ImageHeader::kDexCaches)->AsObjectArray<mirror::DexCache>()));
++    if (spaces.size() != 1u ||
++        static_cast<size_t>(dex_caches->GetLength()) != boot_class_path.size()) {
++      *error_msg = "The boot image was made of another number of dex files";
++      return false;
++    }
++    for (size_t i = 0; i != boot_class_path.size(); ++i) {
++      ObjPtr<mirror::DexCache> dex_cache = dex_caches->Get(i);
++      {
++        WriterMutexLock mu(self, *Locks::dex_lock_);
++        dex_cache->Initialize(boot_class_path[i].get(), /*class_loader=*/ nullptr);
++      }
++      AppendToBootClassPath(boot_class_path[i].get(), dex_cache);
++    }
++  }
++  if (!AddImageSpace(spaces[0],
++                     ScopedNullHandle<mirror::ClassLoader>(),
++                     /*context=*/ nullptr,
++                     boot_class_path,
++                     error_msg)) {
++    return false;
++  }
++  boot_dex_files_ = std::move(boot_class_path);
++#else
+   // Boot class loader, use a null handle.
+   if (!AddImageSpaces(ArrayRef<gc::space::ImageSpace*>(spaces),
+                       ScopedNullHandle<mirror::ClassLoader>(),
+@@ -1406,6 +1455,7 @@ bool ClassLinker::InitFromBootImage(std::string* error_msg) {
+                       error_msg)) {
+     return false;
+   }
++#endif
+   InitializeObjectVirtualMethodHashes(GetClassRoot<mirror::Object>(this),
+                                       image_pointer_size_,
+                                       ArrayRef<uint32_t>(object_virtual_method_hashes_));
+@@ -2037,6 +2087,225 @@ static void VerifyAppImage(const ImageHeader& header,
+   }
+ }
+ 
++#if defined(ANDROPKG)
++// andropkg: a boot image has no machine code. Its methods get what LoadMethod() and LinkCode() give
++// those of a class that is loaded from a jar: the address of their dex code, the runtime's stubs
++// (marks in the image, see AndropkgImageStub()), and the code in the jars' odex files.
++//
++// dyld puts the runtime and the odex files at new addresses each time, so there are 200 000 methods
++// to set at each start. First, "encode": the image gets, instead of an address, the file's number and
++// the offset in it. That takes looking at every class, so scripts/boot-image.sh does it, once
++// (ANDROPKG_BAKE_IMAGE=<file>: write the image with it). Then, "decode": add the files' addresses.
++static constexpr uint64_t kAndropkgInFile = uint64_t{1} << 63;  // | file number << 32 | offset
++static constexpr uint64_t kAndropkgNoNterp = uint64_t{1} << 62;  // (code) without it: not for nterp
++
++// The stub of a method whose code is not there.
++static uintptr_t AndropkgStubWithoutCode(uint64_t code) {
++  return AndropkgImageStub((code & kAndropkgNoNterp) != 0u ? StubType::kQuickToInterpreterBridge
++                                                           : StubType::kNterpTrampoline);
++}
++
++// What an encoded image depends on: the odex files, and the options that change methods.
++static uint32_t AndropkgImageCodeKey(const std::vector<std::unique_ptr<const DexFile>>& dex_files,
++                                     uint16_t hotness_threshold,
++                                     /*out*/ bool* any_code) {
++  *any_code = false;
++  uint32_t key = 2166136261u;  // FNV-1a
++  auto add = [&](uint32_t value) {
++    for (size_t i = 0; i != 4u; ++i, value >>= 8) {
++      key = (key ^ (value & 0xffu)) * 16777619u;
++    }
++  };
++  add(hotness_threshold);
++  for (const std::unique_ptr<const DexFile>& dex_file : dex_files) {
++    const OatDexFile* oat_dex_file = dex_file->GetOatDexFile();
++    const OatFile* oat_file = oat_dex_file != nullptr ? oat_dex_file->GetOatFile() : nullptr;
++    const bool has_code = oat_file != nullptr && !oat_file->IsBackedByVdexOnly();
++    add(has_code ? oat_file->GetOatHeader().GetChecksum() : 0u);
++    *any_code = *any_code || has_code;
++  }
++  return key | 1u;  // (0: not encoded)
++}
++
++void ClassLinker::AndropkgEncodeImageMethods(
++    gc::space::ImageSpace* space,
++    const std::vector<std::unique_ptr<const DexFile>>& dex_files) {
++  const ImageHeader& header = space->GetImageHeader();
++  const uint16_t hotness_threshold = Runtime::Current()->GetJITOptions()->GetWarmupThreshold();
++  std::unordered_map<const DexFile*, uint64_t> numbers;
++  for (size_t i = 0; i != dex_files.size(); ++i) {
++    CHECK(!dex_files[i]->IsCompactDexFile());
++    numbers[dex_files[i].get()] = kAndropkgInFile | (uint64_t{i} << 32);
++  }
++  // Each class's methods are one array: those it declares, in the order of its odex file, then
++  // copies of interfaces' default methods.
++  const size_t method_alignment = ArtMethod::Alignment(image_pointer_size_);
++  const size_t method_size = ArtMethod::Size(image_pointer_size_);
++  const ImageSection& methods = header.GetMethodsSection();
++  std::vector<ArtMethod*> copied_methods;
++  const void* const bridge =
++      reinterpret_cast<const void*>(AndropkgImageStub(StubType::kQuickToInterpreterBridge));
++  auto encode = [&](ArtMethod* method, uint64_t number, uint64_t code)
++      REQUIRES_SHARED(Locks::mutator_lock_) {
++    if (method->HasCodeItem()) {
++      uint32_t offset = static_cast<uint32_t>(
++          reinterpret_cast<uint64_t>(method->GetDataPtrSize(image_pointer_size_)));
++      method->SetDataPtrSize(reinterpret_cast<const void*>(number | offset), image_pointer_size_);
++      method->ResetCounter(hotness_threshold);
++      if (code != 0u) {
++        method->SetEntryPointFromQuickCompiledCode(reinterpret_cast<const void*>(
++            method->StillNeedsClinitCheck()
++                ? AndropkgImageStub(StubType::kQuickResolutionTrampoline)
++                : static_cast<uintptr_t>(code | (method->GetEntryPointFromQuickCompiledCode() == bridge
++                                                     ? kAndropkgNoNterp
++                                                     : 0u))));
++      }
++    }
++  };
++  for (size_t pos = 0u; pos < methods.Size(); ) {
++    auto* array = reinterpret_cast<LengthPrefixedArray<ArtMethod>*>(
++        space->Begin() + methods.Offset() + pos);
++    const size_t size = array->size();
++    pos += array->ComputeSize(size, method_size, method_alignment);
++    uint64_t number = 0u;
++    std::optional<const OatFile::OatClass> oat_class;
++    const uint8_t* oat_begin = nullptr;
++    for (size_t i = 0u; i != size; ++i) {
++      ArtMethod* method = &array->At(i, method_size, method_alignment);
++      if (method->IsRuntimeMethod()) {
++        continue;
++      }
++      if (method->IsCopied()) {
++        copied_methods.push_back(method);
++        continue;
++      }
++      if (number == 0u) {
++        ObjPtr<mirror::Class> klass = method->GetDeclaringClass<kWithoutReadBarrier>();
++        const DexFile& dex_file = klass->GetDexFile();
++        number = numbers.at(&dex_file);
++        bool has_oat_class = false;
++        oat_class.emplace(
++            OatFile::FindOatClass(dex_file, klass->GetDexClassDefIndex(), &has_oat_class));
++        if (has_oat_class) {
++          oat_begin = dex_file.GetOatDexFile()->GetOatFile()->Begin();
++        }
++      }
++      uint64_t code = 0u;
++      if (oat_begin != nullptr && method->HasCodeItem()) {
++        const void* address = oat_class->GetOatMethod(i).GetQuickCode();
++        if (address != nullptr) {
++          code = number | dchecked_integral_cast<uint32_t>(
++                              reinterpret_cast<const uint8_t*>(address) - oat_begin);
++        }
++      }
++      encode(method, number, code);
++    }
++  }
++  for (ArtMethod* method : copied_methods) {
++    ObjPtr<mirror::Class> klass = method->GetDeclaringClass<kWithoutReadBarrier>();
++    uint64_t code = 0u;
++    if (method->HasCodeItem()) {
++      for (ArtMethod& declared : klass->GetDeclaredVirtualMethodsSlice(image_pointer_size_)) {
++        if (declared.GetDexMethodIndex() == method->GetDexMethodIndex()) {
++          const void* entry_point = declared.GetEntryPointFromQuickCompiledCode();
++          if ((reinterpret_cast<uint64_t>(entry_point) & kAndropkgInFile) != 0u) {
++            code = reinterpret_cast<uint64_t>(entry_point) & ~kAndropkgNoNterp;
++          }
++          break;
++        }
++      }
++    }
++    encode(method, numbers.at(&klass->GetDexFile()), code);
++  }
++}
++
++void ClassLinker::AndropkgDecodeImageMethods(
++    gc::space::ImageSpace* space,
++    const std::vector<std::unique_ptr<const DexFile>>& dex_files) {
++  const void* stubs[2u + static_cast<size_t>(StubType::kLast)] = {};
++  auto set_stub = [&](StubType type, const void* stub) { stubs[AndropkgImageStub(type)] = stub; };
++  set_stub(StubType::kJNIDlsymLookupTrampoline, jni_dlsym_lookup_trampoline_);
++  set_stub(StubType::kJNIDlsymLookupCriticalTrampoline, jni_dlsym_lookup_critical_trampoline_);
++  set_stub(StubType::kQuickGenericJNITrampoline, quick_generic_jni_trampoline_);
++  set_stub(StubType::kQuickIMTConflictTrampoline, quick_imt_conflict_trampoline_);
++  set_stub(StubType::kQuickResolutionTrampoline, quick_resolution_trampoline_);
++  set_stub(StubType::kQuickToInterpreterBridge, quick_to_interpreter_bridge_trampoline_);
++  set_stub(StubType::kNterpTrampoline,
++           interpreter::CanRuntimeUseNterp() ? interpreter::GetNterpEntryPoint()
++                                             : quick_to_interpreter_bridge_trampoline_);
++  const bool interpret_only = Runtime::Current()->GetInstrumentation()->InterpretOnly();
++  std::vector<uintptr_t> dex_begin, code_begin;
++  for (const std::unique_ptr<const DexFile>& dex_file : dex_files) {
++    const OatDexFile* oat_dex_file = dex_file->GetOatDexFile();
++    const OatFile* oat_file = oat_dex_file != nullptr ? oat_dex_file->GetOatFile() : nullptr;
++    dex_begin.push_back(reinterpret_cast<uintptr_t>(dex_file->DataBegin()));
++    code_begin.push_back(
++        oat_file != nullptr && !oat_file->IsBackedByVdexOnly()
++            ? reinterpret_cast<uintptr_t>(oat_file->Begin())
++            : 0u);
++  }
++  auto address = [&](const void* encoded, const std::vector<uintptr_t>& begin) ALWAYS_INLINE {
++    const uint64_t value = reinterpret_cast<uint64_t>(encoded);
++    if ((value & kAndropkgInFile) != 0u) {
++      const uintptr_t file = begin[(value >> 32) & 0xffffu];
++      return UNLIKELY(file == 0u)
++                 ? stubs[AndropkgStubWithoutCode(value)]
++                 : reinterpret_cast<const void*>(file + static_cast<uint32_t>(value));
++    }
++    return value < arraysize(stubs) ? stubs[value] : encoded;  // (else a table of the image)
++  };
++  space->GetImageHeader().VisitPackedArtMethods(
++      [&](ArtMethod& method) REQUIRES_SHARED(Locks::mutator_lock_) {
++        const void* code = address(method.GetEntryPointFromQuickCompiledCode(), code_begin);
++        const void* data = address(method.GetDataPtrSize(PointerSize::k64), dex_begin);
++        if (UNLIKELY(interpret_only) && !method.IsRuntimeMethod() && !method.IsNative()) {
++          code = quick_to_interpreter_bridge_trampoline_;
++        }
++        method.SetEntryPointFromQuickCompiledCode(code);
++        method.SetDataPtrSize(data, PointerSize::k64);
++      },
++      space->Begin(),
++      PointerSize::k64);
++}
++
++void ClassLinker::AndropkgLinkImageMethods(
++    gc::space::ImageSpace* space,
++    const std::vector<std::unique_ptr<const DexFile>>& dex_files) {
++  ScopedTrace trace(__FUNCTION__);
++  const ImageHeader& header = space->GetImageHeader();
++  bool any_code;
++  const uint32_t code_key = AndropkgImageCodeKey(
++      dex_files, Runtime::Current()->GetJITOptions()->GetWarmupThreshold(), &any_code);
++  const uint32_t image_key = header.GetAndropkgCodeKey();
++  // (Without any machine code, a finished image will do: ANDROPKG_NO_AOT=1, or iOS refused it.)
++  if (image_key == 0u || (image_key != code_key && any_code)) {
++    if (image_key != 0u) {
++      LOG(WARNING) << "andropkg: " << space->GetImageFilename()
++                   << " was made for other compiled jars: this start takes longer";
++      header.VisitPackedArtMethods([&](ArtMethod& method) REQUIRES_SHARED(Locks::mutator_lock_) {
++        const uint64_t code =
++            reinterpret_cast<uint64_t>(method.GetEntryPointFromQuickCompiledCode());
++        if ((code & kAndropkgInFile) != 0u) {
++          method.SetEntryPointFromQuickCompiledCode(
++              reinterpret_cast<const void*>(AndropkgStubWithoutCode(code)));
++        }
++      }, space->Begin(), image_pointer_size_);
++    }
++    AndropkgEncodeImageMethods(space, dex_files);
++    if (const char* output = getenv("ANDROPKG_BAKE_IMAGE"); output != nullptr && image_key == 0u) {
++      std::string image;
++      CHECK(android::base::ReadFileToString(space->GetImageFilename(), &image));
++      reinterpret_cast<ImageHeader*>(image.data())->SetAndropkgCodeKey(code_key);
++      const ImageSection& methods = header.GetMethodsSection();
++      memcpy(image.data() + methods.Offset(), space->Begin() + methods.Offset(), methods.Size());
++      CHECK(android::base::WriteStringToFile(image, output)) << output;
++      _exit(0);
++    }
++  }
++  AndropkgDecodeImageMethods(space, dex_files);
++}
++#endif
++
+ bool ClassLinker::AddImageSpace(gc::space::ImageSpace* space,
+                                 Handle<mirror::ClassLoader> class_loader,
+                                 ClassLoaderContext* context,
+@@ -2204,6 +2473,11 @@ bool ClassLinker::AddImageSpace(gc::space::ImageSpace* space,
+     }, space->Begin(), image_pointer_size_);
+   }
+ 
++#if defined(ANDROPKG)
++  if (!app_image && !runtime->IsAotCompiler()) {
++    AndropkgLinkImageMethods(space, dex_files);
++  } else  // NOLINT
++#endif
+   if (!runtime->IsAotCompiler()) {
+     // If we are profiling the boot classpath, disable the shared memory for
+     // boot image method optimization. We need to disable it before doing
+@@ -2311,6 +2585,18 @@ bool ClassLinker::AddImageSpace(gc::space::ImageSpace* space,
+       }
+     }
+   }
++#if defined(ANDROPKG)
++  if (!app_image) {
++    // The code of the boot class path: the jars' odex files.
++    for (const std::unique_ptr<const DexFile>& dex_file : dex_files) {
++      const OatDexFile* oat_dex_file = dex_file->GetOatDexFile();
++      if (oat_dex_file != nullptr && oat_dex_file->GetOatFile() != nullptr &&
++          !oat_dex_file->GetOatFile()->GetBssGcRoots().empty()) {
++        class_table->InsertOatFile(oat_dex_file->GetOatFile());
++      }
++    }
++  } else  // NOLINT
++#endif
+   if (!oat_file->GetBssGcRoots().empty()) {
+     // Insert oat file to class table for visiting .bss GC roots.
+     class_table->InsertOatFile(oat_file);
+@@ -3682,6 +3968,13 @@ static void LinkCode(ClassLinker* class_linker,
      const OatFile::OatMethod oat_method = oat_class->GetOatMethod(class_def_method_index);
      quick_code = oat_method.GetQuickCode();
    }
@@ -1816,7 +2285,7 @@ index c4a3165..7fe5d50 100644
    runtime->GetInstrumentation()->InitializeMethodsCode(method, quick_code);
  
    if (method->IsNative()) {
-@@ -3974,6 +3982,26 @@ void ClassLinker::LoadMethod(const DexFile& dex_file,
+@@ -3974,6 +4267,26 @@ void ClassLinker::LoadMethod(const DexFile& dex_file,
      access_flags |= kAccNterpInvokeFastPathFlag;
    }
  
@@ -1843,7 +2312,7 @@ index c4a3165..7fe5d50 100644
    if (UNLIKELY((access_flags & kAccNative) != 0u)) {
      // Check if the native method is annotated with @FastNative or @CriticalNative.
      const dex::ClassDef& class_def = dex_file.GetClassDef(klass->GetDexClassDefIndex());
-@@ -3982,7 +4010,11 @@ void ClassLinker::LoadMethod(const DexFile& dex_file,
+@@ -3982,7 +4295,11 @@ void ClassLinker::LoadMethod(const DexFile& dex_file,
      dst->SetAccessFlags(access_flags);
      DCHECK(!dst->IsAbstract());
      DCHECK(!dst->HasCodeItem());
@@ -1855,7 +2324,7 @@ index c4a3165..7fe5d50 100644
      dst->SetDataPtrSize(nullptr, image_pointer_size_);  // JNI stub/trampoline not linked yet.
    } else if ((access_flags & kAccAbstract) != 0u) {
      dst->SetAccessFlags(access_flags);
-@@ -4870,6 +4902,22 @@ verifier::FailureKind ClassLinker::VerifyClass(Thread* self,
+@@ -4870,6 +5187,22 @@ verifier::FailureKind ClassLinker::VerifyClass(Thread* self,
    } else if (oat_file_class_status == ClassStatus::kVerifiedNeedsAccessChecks) {
      verifier_failure = verifier::FailureKind::kAccessChecksFailure;
    }
@@ -1878,7 +2347,7 @@ index c4a3165..7fe5d50 100644
  
    // Verification is done, grab the lock again.
    ObjectLock<mirror::Class> lock(self, klass);
-@@ -8282,6 +8330,9 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
+@@ -8282,6 +8615,9 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
                                  Allocator::GetNoopAllocator(),
                                  bit_vector_size,
                                  bit_vector_buffer_ptr);
@@ -1888,6 +2357,42 @@ index c4a3165..7fe5d50 100644
  
    // Note: our sets hash on the method name, and therefore we pay a high
    // performance price when a class has many overloads.
+diff --git a/runtime/class_linker.h b/runtime/class_linker.h
+index d14e46a..e8faca8 100644
+--- a/runtime/class_linker.h
++++ b/runtime/class_linker.h
+@@ -172,7 +172,12 @@ class ClassLinker {
+       REQUIRES(!Locks::dex_lock_);
+ 
+   // Initialize class linker from one or more boot images.
++#if defined(ANDROPKG)  // (The boot class path, already opened: the image has no oat file with it.)
++  bool InitFromBootImage(std::vector<std::unique_ptr<const DexFile>> boot_class_path,
++                         std::string* error_msg)
++#else
+   bool InitFromBootImage(std::string* error_msg)
++#endif
+       REQUIRES_SHARED(Locks::mutator_lock_)
+       REQUIRES(!Locks::dex_lock_);
+ 
+@@ -1301,6 +1306,18 @@ class ClassLinker {
+                                 std::string* error_msg) REQUIRES(!Locks::dex_lock_)
+       REQUIRES_SHARED(Locks::mutator_lock_);
+ 
++#if defined(ANDROPKG)
++  void AndropkgEncodeImageMethods(gc::space::ImageSpace* space,
++                                  const std::vector<std::unique_ptr<const DexFile>>& dex_files)
++      REQUIRES_SHARED(Locks::mutator_lock_);
++  void AndropkgDecodeImageMethods(gc::space::ImageSpace* space,
++                                  const std::vector<std::unique_ptr<const DexFile>>& dex_files)
++      REQUIRES_SHARED(Locks::mutator_lock_);
++  void AndropkgLinkImageMethods(gc::space::ImageSpace* space,
++                                 const std::vector<std::unique_ptr<const DexFile>>& dex_files)
++      REQUIRES_SHARED(Locks::mutator_lock_);
++#endif
++
+   bool AddImageSpace(gc::space::ImageSpace* space,
+                      Handle<mirror::ClassLoader> class_loader,
+                      ClassLoaderContext* context,
 diff --git a/runtime/entrypoints/quick/quick_alloc_entrypoints.cc b/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
 index 7b3d849..fa865cf 100644
 --- a/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
@@ -2243,7 +2748,7 @@ index a90a319..78a2ca7 100644
  
    // Name of the mark stack.
 diff --git a/runtime/gc/heap.cc b/runtime/gc/heap.cc
-index f27bddb..921c183 100644
+index f27bddb..610d7ec 100644
 --- a/runtime/gc/heap.cc
 +++ b/runtime/gc/heap.cc
 @@ -15,6 +15,9 @@
@@ -2308,11 +2813,131 @@ index f27bddb..921c183 100644
      heap->ClearPendingCollectorTransition(self);
    }
  };
+@@ -4434,6 +4452,10 @@ bool Heap::ObjectIsInBootImageSpace(ObjPtr<mirror::Object> obj) const {
+ }
+ 
+ bool Heap::IsInBootImageOatFile(const void* p) const {
++#if defined(ANDROPKG)  // (The boot image has no oat file.)
++  UNUSED(p);
++  return false;
++#endif
+   DCHECK_EQ(IsBootImageAddress(p),
+             any_of(boot_image_spaces_.begin(),
+                    boot_image_spaces_.end(),
+diff --git a/runtime/gc/heap.h b/runtime/gc/heap.h
+index 31a1b2b..2648640 100644
+--- a/runtime/gc/heap.h
++++ b/runtime/gc/heap.h
+@@ -25,6 +25,9 @@
+ #include <android-base/logging.h>
+ 
+ #include "allocator_type.h"
++#if defined(ANDROPKG)
++#include "andropkg/ref_arena.h"
++#endif
+ #include "base/atomic.h"
+ #include "base/histogram.h"
+ #include "base/macros.h"
+@@ -723,7 +726,12 @@ class Heap {
+ 
+   // Check if a pointer points to a boot image.
+   bool IsBootImageAddress(const void* p) const {
++#if defined(ANDROPKG)
++    return reinterpret_cast<uintptr_t>(p) - gAndropkgRefBase - boot_images_start_address_ <
++           boot_images_size_;
++#else
+     return reinterpret_cast<uintptr_t>(p) - boot_images_start_address_ < boot_images_size_;
++#endif
+   }
+ 
+   space::DlMallocSpace* GetDlMallocSpace() const {
 diff --git a/runtime/gc/space/image_space.cc b/runtime/gc/space/image_space.cc
-index 13966d8..86c2064 100644
+index 13966d8..65bc17c 100644
 --- a/runtime/gc/space/image_space.cc
 +++ b/runtime/gc/space/image_space.cc
-@@ -3579,6 +3579,21 @@ size_t ImageSpace::GetNumberOfComponents(ArrayRef<ImageSpace* const> image_space
+@@ -3276,6 +3276,62 @@ bool ImageSpace::IsBootClassPathOnDisk(InstructionSet image_isa) {
+   return image_header != nullptr;
+ }
+ 
++#if defined(ANDROPKG)
++// andropkg: maps the boot image where it was made for: nothing in it needs an address changed. (Its
++// pages are the file's until something writes to them.)
++bool ImageSpace::AndropkgLoadBootImage(
++    const std::string& filename,
++    size_t extra_reservation_size,
++    /*out*/std::vector<std::unique_ptr<ImageSpace>>* boot_image_spaces,
++    /*out*/MemMap* extra_reservation) {
++  TimingLogger logger(__PRETTY_FUNCTION__, /*precise=*/ true, VLOG_IS_ON(image));
++  std::string error_msg;
++  std::unique_ptr<File> file(OS::OpenFileForReading(filename.c_str()));
++  ImageHeader header;
++  if (file == nullptr || !file->PreadFully(&header, sizeof(header), /*offset=*/ 0u) ||
++      !header.IsValid()) {
++    LOG(ERROR) << "andropkg: no boot image in " << filename;
++    return false;
++  }
++  const size_t image_size = RoundUp(header.GetImageSize(), kPageSize);
++  // (The oat file the compiler made with it is not used: a gap of its size.)
++  const size_t oat_size = header.GetOatFileEnd() - (header.GetImageBegin() + image_size);
++  MemMap reservation = MemMap::MapAnonymous("Boot image reservation",
++                                            header.GetImageBegin(),
++                                            image_size + oat_size + extra_reservation_size,
++                                            PROT_NONE,
++                                            /*low_4gb=*/ true,
++                                            /*reuse=*/ false,
++                                            /*reservation=*/ nullptr,
++                                            &error_msg);
++  if (!reservation.IsValid() || reservation.Begin() != header.GetImageBegin()) {
++    LOG(ERROR) << "andropkg: no room for the boot image: " << error_msg;
++    return false;
++  }
++  std::unique_ptr<ImageSpace> space = Loader::Init(file.get(),
++                                                   filename.c_str(),
++                                                   filename.c_str(),
++                                                   /*profile_files=*/ {},
++                                                   /*allow_direct_mapping=*/ true,
++                                                   &logger,
++                                                   &reservation,
++                                                   &error_msg);
++  if (space == nullptr) {
++    LOG(ERROR) << "andropkg: could not load the boot image: " << error_msg;
++    return false;
++  }
++  if (oat_size != 0u) {
++    space->andropkg_gap_ = reservation.TakeReservedMemory(oat_size);
++  }
++  if (extra_reservation_size != 0u) {
++    DCHECK_EQ(reservation.Size(), extra_reservation_size);
++    *extra_reservation = std::move(reservation);
++  }
++  boot_image_spaces->push_back(std::move(space));
++  return true;
++}
++#endif
++
+ bool ImageSpace::LoadBootImage(
+     const std::vector<std::string>& boot_class_path,
+     const std::vector<std::string>& boot_class_path_locations,
+@@ -3299,6 +3355,18 @@ bool ImageSpace::LoadBootImage(
+   DCHECK(extra_reservation != nullptr);
+   DCHECK_NE(image_isa, InstructionSet::kNone);
+ 
++#if defined(ANDROPKG)
++  // andropkg: iOS runs machine code from signed libraries only, so an image with an oat file of its
++  // own cannot be used. Ours is data only (runtime/image.h).
++  if (!Runtime::Current()->IsAotCompiler()) {
++    return !gAndropkgBootImage.empty() &&
++           AndropkgLoadBootImage(gAndropkgBootImage,
++                                 extra_reservation_size,
++                                 boot_image_spaces,
++                                 extra_reservation);
++  }
++#endif
++
+   if (image_locations.empty()) {
+     return false;
+   }
+@@ -3579,6 +3647,21 @@ size_t ImageSpace::GetNumberOfComponents(ArrayRef<ImageSpace* const> image_space
    return n;
  }
  
@@ -2334,7 +2959,7 @@ index 13966d8..86c2064 100644
  size_t ImageSpace::CheckAndCountBCPComponents(std::string_view oat_boot_class_path,
                                           ArrayRef<const std::string> boot_class_path,
                                           /*out*/std::string* error_msg) {
-@@ -3587,10 +3602,18 @@ size_t ImageSpace::CheckAndCountBCPComponents(std::string_view oat_boot_class_pa
+@@ -3587,10 +3670,18 @@ size_t ImageSpace::CheckAndCountBCPComponents(std::string_view oat_boot_class_pa
    std::string_view remaining_bcp(oat_boot_class_path);
    bool bcp_ok = false;
    for (const std::string& location : boot_class_path) {
@@ -2354,7 +2979,7 @@ index 13966d8..86c2064 100644
      if (remaining_bcp.empty()) {
        bcp_ok = true;
 diff --git a/runtime/gc/space/image_space.h b/runtime/gc/space/image_space.h
-index 1a85456..7fd0240 100644
+index 1a85456..9544e05 100644
 --- a/runtime/gc/space/image_space.h
 +++ b/runtime/gc/space/image_space.h
 @@ -35,6 +35,12 @@ namespace gc {
@@ -2370,6 +2995,30 @@ index 1a85456..7fd0240 100644
  class ImageSpace : public MemMapSpace {
   public:
    SpaceType GetType() const override {
+@@ -162,6 +168,13 @@ class ImageSpace : public MemMapSpace {
+       ArrayRef<ImageSpace* const> boot_image_spaces,
+       std::string* error_msg) REQUIRES_SHARED(Locks::mutator_lock_);
+ 
++#if defined(ANDROPKG)
++  static bool AndropkgLoadBootImage(const std::string& filename,
++                                    size_t extra_reservation_size,
++                                    /*out*/std::vector<std::unique_ptr<ImageSpace>>* boot_image_spaces,
++                                    /*out*/MemMap* extra_reservation);
++#endif
++
+   // Checks whether we have a primary boot image on the disk.
+   static bool IsBootClassPathOnDisk(InstructionSet image_isa);
+ 
+@@ -496,6 +509,9 @@ class ImageSpace : public MemMapSpace {
+   static Atomic<uint32_t> bitmap_index_;
+ 
+   accounting::ContinuousSpaceBitmap live_bitmap_;
++#if defined(ANDROPKG)
++  MemMap andropkg_gap_;  // Where the oat file would be.
++#endif
+ 
+   ImageSpace(const std::string& name,
+              const char* image_location,
 diff --git a/runtime/gc/space/region_space.cc b/runtime/gc/space/region_space.cc
 index 60141d6..d7732d9 100644
 --- a/runtime/gc/space/region_space.cc
@@ -2506,6 +3155,189 @@ index cae9ce8..0c70798 100644
    CHECK(mark_bitmap_.IsValid());
  }
  
+diff --git a/runtime/image-inl.h b/runtime/image-inl.h
+index 0404e99..9b53839 100644
+--- a/runtime/image-inl.h
++++ b/runtime/image-inl.h
+@@ -41,7 +41,7 @@ inline ObjPtr<mirror::ObjectArray<mirror::Object>> ImageHeader::GetImageRoots()
+   // rather than image_roots_ because it won't move (asserted below)
+   // and it's a const member.
+   mirror::ObjectArray<mirror::Object>* image_roots =
+-      reinterpret_cast<mirror::ObjectArray<mirror::Object>*>(image_roots_);
++      reinterpret_cast<mirror::ObjectArray<mirror::Object>*>(Address(image_roots_));
+   mirror::ObjectArray<mirror::Object>* result =
+       ReadBarrier::BarrierForRoot<mirror::ObjectArray<mirror::Object>, kReadBarrierOption>(
+           &image_roots);
+diff --git a/runtime/image.cc b/runtime/image.cc
+index bb1701f..d1a6295 100644
+--- a/runtime/image.cc
++++ b/runtime/image.cc
+@@ -148,6 +148,33 @@ bool ImageHeader::IsValid() const {
+   return true;
+ }
+ 
++#if defined(ANDROPKG)
++std::string gAndropkgBootImage;
++
++std::string AndropkgFrameworkDirectory(ArrayRef<const DexFile* const> boot_class_path) {
++  constexpr std::string_view kName = "/framework.jar";
++  for (const DexFile* dex_file : boot_class_path) {
++    const std::string& location = dex_file->GetLocation();
++    if (EndsWith(location, kName)) {
++      return location.substr(0u, location.size() - kName.size());
++    }
++  }
++  return std::string();
++}
++
++uint32_t AndropkgBootImageKey(ArrayRef<const DexFile* const> boot_class_path) {
++  uint32_t key = 2166136261u;  // FNV-1a
++  for (const DexFile* dex_file : boot_class_path) {
++    for (uint32_t value : {dex_file->GetLocationChecksum(), dex_file->GetHeader().file_size_}) {
++      for (size_t i = 0; i != 4u; ++i, value >>= 8) {
++        key = (key ^ (value & 0xffu)) * 16777619u;
++      }
++    }
++  }
++  return key;
++}
++#endif
++
+ const char* ImageHeader::GetMagic() const {
+   CHECK(IsValid());
+   return reinterpret_cast<const char*>(magic_);
+@@ -155,7 +182,7 @@ const char* ImageHeader::GetMagic() const {
+ 
+ ArtMethod* ImageHeader::GetImageMethod(ImageMethod index) const {
+   CHECK_LT(static_cast<size_t>(index), kImageMethodsCount);
+-  return reinterpret_cast<ArtMethod*>(image_methods_[index]);
++  return reinterpret_cast<ArtMethod*>(Address(image_methods_[index]));
+ }
+ 
+ std::ostream& operator<<(std::ostream& os, const ImageSection& section) {
+diff --git a/runtime/image.h b/runtime/image.h
+index 324cd3c..d9d0011 100644
+--- a/runtime/image.h
++++ b/runtime/image.h
+@@ -23,12 +23,17 @@
+ #include "base/iteration_range.h"
+ #include "base/os.h"
+ #include "base/unix_file/fd_file.h"
++#if defined(ANDROPKG)
++#include "andropkg/ref_arena.h"
++#include "base/array_ref.h"
++#endif
+ #include "mirror/object.h"
+ #include "runtime_globals.h"
+ 
+ namespace art {
+ 
+ class ArtField;
++class DexFile;
+ class ArtMethod;
+ class ImageFileGuard;
+ 
+@@ -76,6 +81,27 @@ class PACKED(4) ImageSection {
+ // Header of image files written by ImageWriter, read and validated by Space.
+ // Packed to object alignment since the first object follows directly after the header.
+ static_assert(kObjectAlignment == 8, "Alignment check");
++#if defined(ANDROPKG)
++enum class StubType;
++
++// andropkg: a boot image is only data: classes, objects, methods, strings, at a fixed address in the
++// reference arena. The machine code stays in the jars' odex files, which dyld loads wherever it
++// likes: in the image, a method's entry points are marks.
++inline uintptr_t AndropkgImageStub(StubType type) {
++  return 1u + static_cast<uintptr_t>(type);
++}
++
++// The dex files a boot image is made of, in their order: a hash of their checksums.
++uint32_t AndropkgBootImageKey(ArrayRef<const DexFile* const> boot_class_path);
++
++// The boot image to use, set by Runtime::Init() after it compared the keys; empty: none.
++extern std::string gAndropkgBootImage;
++
++// Where framework.jar is; empty if it is not in the boot class path (a plain Java program on the Mac).
++// The image is there, in <isa>/boot.art, and the machine code in oat/<isa>/boot.odex.
++std::string AndropkgFrameworkDirectory(ArrayRef<const DexFile* const> boot_class_path);
++#endif
++
+ class PACKED(8) ImageHeader {
+  public:
+   enum StorageMode : uint32_t {
+@@ -156,8 +182,17 @@ class PACKED(8) ImageHeader {
+     return component_count_;
+   }
+ 
++  // The header's 32-bit addresses. (andropkg: "low 4 GB" is the reference arena.)
++  static uint8_t* Address(uint32_t address) {
++#if defined(ANDROPKG)
++    return reinterpret_cast<uint8_t*>(AndropkgDecompressRef(address));
++#else
++    return reinterpret_cast<uint8_t*>(address);
++#endif
++  }
++
+   uint8_t* GetImageBegin() const {
+-    return reinterpret_cast<uint8_t*>(image_begin_);
++    return Address(image_begin_);
+   }
+ 
+   size_t GetImageSize() const {
+@@ -183,19 +218,19 @@ class PACKED(8) ImageHeader {
+   // The location that the oat file was expected to be when the image was created. The actual
+   // oat file may be at a different location for application images.
+   uint8_t* GetOatFileBegin() const {
+-    return reinterpret_cast<uint8_t*>(oat_file_begin_);
++    return Address(oat_file_begin_);
+   }
+ 
+   uint8_t* GetOatDataBegin() const {
+-    return reinterpret_cast<uint8_t*>(oat_data_begin_);
++    return Address(oat_data_begin_);
+   }
+ 
+   uint8_t* GetOatDataEnd() const {
+-    return reinterpret_cast<uint8_t*>(oat_data_end_);
++    return Address(oat_data_end_);
+   }
+ 
+   uint8_t* GetOatFileEnd() const {
+-    return reinterpret_cast<uint8_t*>(oat_file_end_);
++    return Address(oat_file_end_);
+   }
+ 
+   PointerSize GetPointerSize() const;
+@@ -361,6 +396,13 @@ class PACKED(8) ImageHeader {
+     return boot_image_component_count_;
+   }
+ 
++#if defined(ANDROPKG)
++  // The odex files a boot image's methods were set for, 0: none yet
++  // (ClassLinker::AndropkgLinkImageMethods()). It has no use for the field it is in.
++  uint32_t GetAndropkgCodeKey() const { return boot_image_component_count_; }
++  void SetAndropkgCodeKey(uint32_t key) { boot_image_component_count_ = key; }
++#endif
++
+   uint32_t GetBootImageChecksum() const {
+     return boot_image_checksum_;
+   }
+diff --git a/runtime/interpreter/interpreter.cc b/runtime/interpreter/interpreter.cc
+index 3ca531f..5aa1575 100644
+--- a/runtime/interpreter/interpreter.cc
++++ b/runtime/interpreter/interpreter.cc
+@@ -40,7 +40,11 @@ namespace interpreter {
+ 
+ ALWAYS_INLINE static ObjPtr<mirror::Object> ObjArg(uint32_t arg)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
++#if defined(ANDROPKG)
++  return mirror::PtrCompression</*kPoisonReferences=*/ false, mirror::Object>::Decompress(arg);
++#else
+   return reinterpret_cast<mirror::Object*>(arg);
++#endif
+ }
+ 
+ static void InterpreterJni(Thread* self,
 diff --git a/runtime/interpreter/interpreter_common.cc b/runtime/interpreter/interpreter_common.cc
 index ac9980f..b087282 100644
 --- a/runtime/interpreter/interpreter_common.cc
@@ -2937,7 +3769,7 @@ index f2a9855..56414f2 100644
           !instr->InterpretOnly() && !runtime->IsAotCompiler() &&
           !instr->NeedsSlowInterpreterForListeners() &&
 diff --git a/runtime/interpreter/unstarted_runtime.cc b/runtime/interpreter/unstarted_runtime.cc
-index 32ed430..7e3621e 100644
+index 32ed430..90651e2 100644
 --- a/runtime/interpreter/unstarted_runtime.cc
 +++ b/runtime/interpreter/unstarted_runtime.cc
 @@ -642,7 +642,7 @@ static void GetResourceAsStream(Thread* self,
@@ -2967,6 +3799,44 @@ index 32ed430..7e3621e 100644
    if (rhs == nullptr) {
      AbortTransactionOrFail(self, "String.compareTo with null object.");
      return;
+@@ -1943,7 +1943,7 @@ void UnstartedRuntime::UnstartedJNIStringFillBytesLatin1(
+   Handle<mirror::String> h_receiver(hs.NewHandle(
+       reinterpret_cast<mirror::String*>(receiver)->AsString()));
+   Handle<mirror::ByteArray> h_buffer(hs.NewHandle(
+-      reinterpret_cast<mirror::ByteArray*>(args[0])->AsByteArray()));
++      (mirror::PtrCompression<false, mirror::Object>::Decompress(args[0]))->AsByteArray()));
+   int32_t index = static_cast<int32_t>(args[1]);
+   h_receiver->FillBytesLatin1(h_buffer, index);
+ }
+@@ -1955,7 +1955,7 @@ void UnstartedRuntime::UnstartedJNIStringFillBytesUTF16(
+   Handle<mirror::String> h_receiver(hs.NewHandle(
+       reinterpret_cast<mirror::String*>(receiver)->AsString()));
+   Handle<mirror::ByteArray> h_buffer(hs.NewHandle(
+-      reinterpret_cast<mirror::ByteArray*>(args[0])->AsByteArray()));
++      (mirror::PtrCompression<false, mirror::Object>::Decompress(args[0]))->AsByteArray()));
+   int32_t index = static_cast<int32_t>(args[1]);
+   h_receiver->FillBytesUTF16(h_buffer, index);
+ }
+@@ -1970,8 +1970,8 @@ void UnstartedRuntime::UnstartedJNIArrayCreateMultiArray(
+     Thread* self, ArtMethod* method ATTRIBUTE_UNUSED, mirror::Object* receiver ATTRIBUTE_UNUSED,
+     uint32_t* args, JValue* result) {
+   StackHandleScope<2> hs(self);
+-  auto h_class(hs.NewHandle(reinterpret_cast<mirror::Class*>(args[0])->AsClass()));
+-  auto h_dimensions(hs.NewHandle(reinterpret_cast<mirror::IntArray*>(args[1])->AsIntArray()));
++  auto h_class(hs.NewHandle((mirror::PtrCompression<false, mirror::Object>::Decompress(args[0]))->AsClass()));
++  auto h_dimensions(hs.NewHandle((mirror::PtrCompression<false, mirror::Object>::Decompress(args[1]))->AsIntArray()));
+   result->SetL(mirror::Array::CreateMultiArray(self, h_class, h_dimensions));
+ }
+ 
+@@ -1983,7 +1983,7 @@ void UnstartedRuntime::UnstartedJNIArrayCreateObjectArray(
+     ThrowNegativeArraySizeException(length);
+     return;
+   }
+-  ObjPtr<mirror::Class> element_class = reinterpret_cast<mirror::Class*>(args[0])->AsClass();
++  ObjPtr<mirror::Class> element_class = (mirror::PtrCompression<false, mirror::Object>::Decompress(args[0]))->AsClass();
+   Runtime* runtime = Runtime::Current();
+   ClassLinker* class_linker = runtime->GetClassLinker();
+   ObjPtr<mirror::Class> array_class = class_linker->FindArrayClass(self, element_class);
 @@ -2063,7 +2063,7 @@ void UnstartedRuntime::UnstartedJNIJdkUnsafeCompareAndSwapInt(
      mirror::Object* receiver ATTRIBUTE_UNUSED,
      uint32_t* args,
@@ -3404,10 +4274,20 @@ index a35152f..807dc75 100644
  #include "jni/jni_env_ext.h"
  #include "jni/jni_internal.h"
 diff --git a/runtime/oat_file.cc b/runtime/oat_file.cc
-index 558441a..88666d0 100644
+index 558441a..ec102e9 100644
 --- a/runtime/oat_file.cc
 +++ b/runtime/oat_file.cc
-@@ -73,6 +73,15 @@
+@@ -36,6 +36,9 @@
+ 
+ #include <android-base/logging.h>
+ #include "android-base/stringprintf.h"
++#if defined(ANDROPKG)
++#include "andropkg/paths.h"
++#endif
+ 
+ #include "arch/instruction_set_features.h"
+ #include "art_method.h"
+@@ -73,6 +76,15 @@
  #include "vdex_file.h"
  #include "verifier/verifier_deps.h"
  
@@ -3423,7 +4303,37 @@ index 558441a..88666d0 100644
  namespace art {
  
  using android::base::StringPrintf;
-@@ -1051,7 +1060,14 @@ bool OatFileBase::Setup(int zip_fd,
+@@ -571,6 +583,10 @@ bool OatFileBase::Setup(const std::vector<const DexFile*>& dex_files, std::strin
+   return true;
+ }
+ 
++#if defined(ANDROPKG)
++const std::vector<const DexFile*>* gAndropkgOpenedDexFiles = nullptr;
++#endif
++
+ bool OatFileBase::Setup(int zip_fd,
+                         ArrayRef<const std::string> dex_filenames,
+                         ArrayRef<const int> dex_fds,
+@@ -773,6 +789,18 @@ bool OatFileBase::Setup(int zip_fd,
+       return false;
+     }
+     const uint8_t* dex_file_pointer = nullptr;
++#if defined(ANDROPKG)
++    if (dex_file_offset == 0u && gAndropkgOpenedDexFiles != nullptr) {
++      const std::vector<const DexFile*>& opened = *gAndropkgOpenedDexFiles;
++      if (i >= opened.size() || opened[i]->GetLocationChecksum() != dex_file_checksum) {
++        *error_msg = StringPrintf("Oat file '%s' is of another '%s'",
++                                  GetLocation().c_str(),
++                                  dex_file_location.c_str());
++        return false;
++      }
++      dex_file_pointer = opened[i]->Begin();
++    } else  // NOLINT
++#endif
+     if (UNLIKELY(dex_file_offset == 0U)) {
+       // Do not support mixed-mode oat files.
+       if (i != 0u && external_dex_files_.empty()) {
+@@ -1051,7 +1079,14 @@ bool OatFileBase::Setup(int zip_fd,
        return false;
      }
      Runtime* const runtime = Runtime::Current();
@@ -3439,7 +4349,7 @@ index 558441a..88666d0 100644
      if (linker != nullptr && UNLIKELY(number_of_bcp_dexfiles > linker->GetBootClassPath().size())) {
        // If we compiled with more DexFiles than what we have at runtime, we expect to discard this
        // OatFile after verifying its checksum in OatFileAssistant. Therefore, we set
-@@ -1887,6 +1903,164 @@ class OatFileBackedByVdex final : public OatFileBase {
+@@ -1887,6 +1922,167 @@ class OatFileBackedByVdex final : public OatFileBase {
    DISALLOW_COPY_AND_ASSIGN(OatFileBackedByVdex);
  };
  
@@ -3500,7 +4410,7 @@ index 558441a..88666d0 100644
 +      *error_msg = "dyld chooses where a wrapped oat file goes";
 +      return false;
 +    }
-+    UniqueCPtr<char> path(realpath(filename.c_str(), nullptr));
++    UniqueCPtr<char> path(andropkg_realpath(filename.c_str()));
 +    if (path == nullptr) {
 +      *error_msg = "no such file: " + filename;
 +      return false;
@@ -3520,12 +4430,15 @@ index 558441a..88666d0 100644
 +      }
 +      handle_ = handle;
 +    }
++    // (dyld may name it by another way to the file. Asking for the real path of each takes a while on iOS.)
 +    const mach_header_64* header = nullptr;
-+    for (uint32_t i = _dyld_image_count(); i != 0u && header == nullptr; --i) {
-+      const char* name = _dyld_get_image_name(i - 1u);
-+      UniqueCPtr<char> image_path(name != nullptr ? realpath(name, nullptr) : nullptr);
-+      if (image_path != nullptr && strcmp(image_path.get(), path.get()) == 0) {
-+        header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(i - 1u));
++    for (bool resolve : {false, true}) {
++      for (uint32_t i = _dyld_image_count(); i != 0u && header == nullptr; --i) {
++        const char* name = _dyld_get_image_name(i - 1u);
++        UniqueCPtr<char> image_path(name == nullptr ? nullptr : resolve ? realpath(name, nullptr) : strdup(name));
++        if (image_path != nullptr && strcmp(image_path.get(), path.get()) == 0) {
++          header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(i - 1u));
++        }
 +      }
 +    }
 +    // The start of WrapInfo in ElfWrap.swift.
@@ -3604,7 +4517,7 @@ index 558441a..88666d0 100644
  //////////////////////////
  // General OatFile code //
  //////////////////////////
-@@ -1917,7 +2091,38 @@ OatFile* OatFile::Open(int zip_fd,
+@@ -1917,7 +2113,38 @@ OatFile* OatFile::Open(int zip_fd,
      *error_msg = StringPrintf("File %s does not exist.", vdex_filename.c_str());
      return nullptr;
    }
@@ -3643,7 +4556,7 @@ index 558441a..88666d0 100644
    // Try dlopen first, as it is required for native debuggability. This will fail fast if dlopen is
    // disabled.
    OatFile* with_dlopen = OatFileBase::OpenOatFile<DlOpenOatFile>(zip_fd,
-@@ -1931,6 +2136,7 @@ OatFile* OatFile::Open(int zip_fd,
+@@ -1931,6 +2158,7 @@ OatFile* OatFile::Open(int zip_fd,
                                                                   dex_fds,
                                                                   reservation,
                                                                   error_msg);
@@ -3651,6 +4564,23 @@ index 558441a..88666d0 100644
    if (with_dlopen != nullptr) {
      return with_dlopen;
    }
+diff --git a/runtime/oat_file.h b/runtime/oat_file.h
+index b7fa867..98a8121 100644
+--- a/runtime/oat_file.h
++++ b/runtime/oat_file.h
+@@ -97,6 +97,12 @@ class PACKED(4) OatMethodOffsets {
+ // with the input DEX files (see VdexFile for details about the VDEX format).
+ // The raw DEX data are accessible transparently through the OatDexFile objects.
+ 
++#if defined(ANDROPKG)
++// andropkg: the dex files of the oat file that is about to be opened, if they are open already, in its
++// order: the boot class path's, while the runtime starts. (Otherwise OatFile opens the jars again.)
++extern const std::vector<const DexFile*>* gAndropkgOpenedDexFiles;
++#endif
++
+ class OatFile {
+  public:
+   // Open an oat file. Returns null on failure.
 diff --git a/runtime/oat_file_assistant.cc b/runtime/oat_file_assistant.cc
 index c735afa..88e0002 100644
 --- a/runtime/oat_file_assistant.cc
@@ -3669,8 +4599,28 @@ index c735afa..88e0002 100644
      }
      return odex_;
    }
+diff --git a/runtime/oat_file_assistant_context.cc b/runtime/oat_file_assistant_context.cc
+index c3fb73d..5983b36 100644
+--- a/runtime/oat_file_assistant_context.cc
++++ b/runtime/oat_file_assistant_context.cc
+@@ -61,6 +61,7 @@ OatFileAssistantContext::OatFileAssistantContext(Runtime* runtime)
+           })) {
+   // Fetch boot image info from the runtime.
+   std::vector<BootImageInfo>& boot_image_info_list = boot_image_info_list_by_isa_[kRuntimeISA];
++#if !defined(ANDROPKG)  // (Apps are compiled without our boot image: it has no code.)
+   for (const ImageSpace* image_space : runtime->GetHeap()->GetBootImageSpaces()) {
+     // We only need the checksum of the first component for each boot image. They are in image
+     // spaces that have a non-zero component count.
+@@ -72,6 +73,7 @@ OatFileAssistantContext::OatFileAssistantContext(Runtime* runtime)
+                                       &boot_image_info.checksum);
+     }
+   }
++#endif
+ 
+   // Fetch BCP checksums from the runtime.
+   size_t bcp_index = 0;
 diff --git a/runtime/oat_file_manager.cc b/runtime/oat_file_manager.cc
-index 63e005d..72014be 100644
+index 63e005d..81e6bbf 100644
 --- a/runtime/oat_file_manager.cc
 +++ b/runtime/oat_file_manager.cc
 @@ -34,7 +34,12 @@
@@ -3694,7 +4644,17 @@ index 63e005d..72014be 100644
  #include "oat_file_assistant.h"
  #include "obj_ptr-inl.h"
  #include "runtime_image.h"
-@@ -174,6 +180,343 @@ bool OatFileManager::ShouldLoadAppImage(const OatFile* source_oat_file) const {
+@@ -143,6 +149,9 @@ std::vector<const OatFile*> OatFileManager::GetBootOatFiles() const {
+   std::vector<const OatFile*> oat_files;
+   oat_files.reserve(image_spaces.size());
+   for (gc::space::ImageSpace* image_space : image_spaces) {
++#if defined(ANDROPKG)
++    if (image_space->GetOatFile() == nullptr) continue;
++#endif
+     oat_files.push_back(image_space->GetOatFile());
+   }
+   return oat_files;
+@@ -174,6 +183,364 @@ bool OatFileManager::ShouldLoadAppImage(const OatFile* source_oat_file) const {
    return kEnableAppImage && (!runtime->IsJavaDebuggableAtInit() || source_oat_file->IsDebuggable());
  }
  
@@ -3868,99 +4828,120 @@ index 63e005d..72014be 100644
 +}
 +}  // namespace
 +
-+// A boot class path jar that was compiled ahead of time (scripts/aot-compile.sh, on the Mac): its
-+// dex files get the machine code in oat/<isa>/<jar>.odex. There is no boot image, so the code finds
-+// everything through its .bss, as an app's does. It has parts of other jars inlined: all of the
++// The boot class path, compiled ahead of time into one library (scripts/aot-boot.sh, on the Mac): its
++// dex files get the machine code in oat/<isa>/boot.odex next to framework.jar. It finds
++// everything through its .bss, as an app's does. It has parts of jars inlined into others: all of the
 +// boot class path must be what it was compiled with.
-+static bool AndropkgAttachBootOatFile(const std::string& jar,
-+                                      const std::vector<const DexFile*>& dex_files,
-+                                      const std::string& bcp_checksums) {
-+  static const bool disabled = getenv("ANDROPKG_NO_AOT") != nullptr;
-+  std::string odex_path, error_msg;
-+  if (disabled ||
-+      !OatFileAssistant::DexLocationToOdexFilename(jar, kRuntimeISA, &odex_path, &error_msg) ||
-+      !OS::FileExists(odex_path.c_str())) {
++static bool AndropkgAttachBootOatFile(const std::string& odex_path,
++                                      const std::vector<const DexFile*>& dex_files) {
++  if (getenv("ANDROPKG_NO_AOT") != nullptr || !OS::FileExists(odex_path.c_str())) {
 +    return false;
 +  }
++  std::vector<std::string> jars;
++  for (const auto& [jar, jar_dex_files] : AndropkgBootJars(dex_files)) {
++    jars.push_back(jar);
++  }
++  std::string error_msg;
++  gAndropkgOpenedDexFiles = &dex_files;
 +  std::unique_ptr<OatFile> oat(OatFile::Open(/*zip_fd=*/ -1,
 +                                             odex_path,
 +                                             odex_path,
 +                                             /*executable=*/ true,
 +                                             /*low_4gb=*/ false,
-+                                             ArrayRef<const std::string>(&jar, 1u),
++                                             ArrayRef<const std::string>(jars),
 +                                             /*dex_fds=*/ {},
 +                                             /*reservation=*/ nullptr,
 +                                             &error_msg));
++  gAndropkgOpenedDexFiles = nullptr;
 +  if (oat == nullptr) {
-+    LOG(WARNING) << "andropkg: could not open " << odex_path << ": " << error_msg;
++    LOG(WARNING) << "andropkg: could not use " << odex_path << ": " << error_msg;
 +    return false;
 +  }
 +  const char* checksums = oat->GetOatHeader().GetStoreValueByKey(OatHeader::kBootClassPathChecksumsKey);
 +  const std::vector<const OatDexFile*>& oat_dex_files = oat->GetOatDexFiles();
-+  bool matches = checksums != nullptr &&
-+                 bcp_checksums == checksums &&
-+                 oat->GetOatHeader().IsConcurrentCopying() == gUseReadBarrier &&
-+                 oat_dex_files.size() == dex_files.size();
-+  for (size_t i = 0; matches && i < dex_files.size(); i++) {
-+    matches = oat_dex_files[i]->GetDexFileLocationChecksum() == dex_files[i]->GetLocationChecksum();
-+  }
-+  if (!matches) {
++  if (checksums == nullptr ||
++      checksums != gc::space::ImageSpace::GetBootClassPathChecksums(
++                       /*image_spaces=*/ {}, ArrayRef<const DexFile* const>(dex_files)) ||
++      oat->GetOatHeader().IsConcurrentCopying() != gUseReadBarrier ||
++      oat_dex_files.size() != dex_files.size()) {
 +    LOG(WARNING) << "andropkg: " << odex_path << " was compiled for another boot class path";
 +    return false;
 +  }
 +  for (size_t i = 0; i < dex_files.size(); i++) {
 +    dex_files[i]->SetOatDexFile(oat_dex_files[i]);
 +  }
-+  VLOG(oat) << "andropkg: " << jar << " is compiled";
 +  Runtime::Current()->GetOatFileManager().RegisterOatFile(std::move(oat));
 +  std::lock_guard<std::mutex> g(gAndropkgBootVdexLock);
-+  gAndropkgBootVdexAttached.insert(jar);
++  gAndropkgBootVdexAttached.insert(jars.begin(), jars.end());
 +  return true;
 +}
 +
-+// Called while the runtime starts, before any class is loaded: each boot class path jar with a
-+// verification cache (written by an earlier launch, dex checksums matching) is backed by it.
++// Lets dex files of the boot class path be backed by a verification cache, if it is theirs.
++// If not, and it is one that this launch writes anew, it is removed.
++static bool AndropkgAttachBootVdex(const std::string& vdex_path,
++                                   const std::string& location,
++                                   const std::vector<const DexFile*>& dex_files,
++                                   bool rewritten) {
++  std::string error_msg;
++  std::unique_ptr<VdexFile> vdex =
++      VdexFile::Open(vdex_path, /*writable=*/false, /*low_4gb=*/false, &error_msg);
++  if (vdex == nullptr) {
++    LOG(WARNING) << "andropkg: could not open " << vdex_path << ": " << error_msg;
++    return false;
++  }
++  // (Location checksums: a jar's dex files are checked by their zip entries' CRC32.)
++  bool matches = vdex->GetNumberOfDexFiles() == dex_files.size();
++  for (size_t i = 0; matches && i < dex_files.size(); i++) {
++    matches = vdex->GetLocationChecksum(i) == dex_files[i]->GetLocationChecksum();
++  }
++  if (!matches) {
++    if (rewritten) {
++      LOG(INFO) << "andropkg: stale " << vdex_path;
++      unlink(vdex_path.c_str());  // (a bundled one cannot be: read-only)
++    }
++    return false;
++  }
++  std::unique_ptr<OatFile> oat(OatFile::OpenFromVdex(dex_files, std::move(vdex), location, nullptr));
++  if (oat == nullptr) {
++    LOG(WARNING) << "andropkg: could not use " << vdex_path;
++    return false;
++  }
++  Runtime::Current()->GetOatFileManager().RegisterOatFile(std::move(oat));
++  std::lock_guard<std::mutex> g(gAndropkgBootVdexLock);
++  for (const auto& [jar, jar_dex_files] : AndropkgBootJars(dex_files)) {
++    gAndropkgBootVdexAttached.insert(jar);
++  }
++  return true;
++}
++
++// Called while the runtime starts, before any class is loaded: the boot class path gets its machine
++// code. Without that, its verification caches: the one that was made with the code, or one for each
++// jar, from the build or written by an earlier launch.
 +void AndropkgAttachBootVerificationCache(const std::vector<std::unique_ptr<const DexFile>>& bcp) {
 +  // (dex2oat verifies and compiles for itself.)
 +  if (AndropkgVdexMode() == 0 || Runtime::Current()->IsAotCompiler()) return;
-+  std::vector<const DexFile*> dex_ptrs;
-+  for (const auto& d : bcp) dex_ptrs.push_back(d.get());
-+  const std::string bcp_checksums = gc::space::ImageSpace::GetBootClassPathChecksums(
-+      /*image_spaces=*/ {}, ArrayRef<const DexFile* const>(dex_ptrs));
++  if (AndropkgPreverify("boot")) return;  // (rewriting them)
++  std::vector<const DexFile*> dex_files;
++  for (const auto& d : bcp) dex_files.push_back(d.get());
++  const std::string directory = AndropkgFrameworkDirectory(ArrayRef<const DexFile* const>(dex_files));
++  if (!directory.empty()) {
++    const std::string odex_path =
++        directory + "/oat/" + GetInstructionSetString(kRuntimeISA) + "/boot.odex";
++    if (AndropkgAttachBootOatFile(odex_path, dex_files)) return;
++    const std::string vdex_path = GetVdexFilename(odex_path);
++    if (OS::FileExists(vdex_path.c_str()) &&
++        AndropkgAttachBootVdex(vdex_path, odex_path, dex_files, /*rewritten=*/ false)) {
++      return;
++    }
++  }
 +  size_t attached = 0;
-+  for (const auto& [jar, dex_files] : AndropkgBootJars(dex_ptrs)) {
-+    std::string vdex_path, error_msg;
-+    if (AndropkgPreverify("boot")) continue;  // (rewriting them)
-+    if (AndropkgAttachBootOatFile(jar, dex_files, bcp_checksums)) continue;
++  for (const auto& [jar, jar_dex_files] : AndropkgBootJars(dex_files)) {
 +    // The bundled vdex (complete, from the build) or this device's (classes launches used).
++    std::string vdex_path;
 +    if (!AndropkgBundledVdexPath(jar, &vdex_path) || !OS::FileExists(vdex_path.c_str())) {
 +      if (!AndropkgVdexPath(jar, &vdex_path) || !OS::FileExists(vdex_path.c_str())) continue;
 +    }
-+    std::unique_ptr<VdexFile> vdex =
-+        VdexFile::Open(vdex_path, /*writable=*/false, /*low_4gb=*/false, &error_msg);
-+    if (vdex == nullptr) {
-+      LOG(WARNING) << "andropkg: could not open " << vdex_path << ": " << error_msg;
-+      continue;
-+    }
-+    // (Location checksums: a jar's dex files are checked by their zip entries' CRC32.)
-+    bool matches = vdex->GetNumberOfDexFiles() == dex_files.size();
-+    for (size_t i = 0; matches && i < dex_files.size(); i++) {
-+      matches = vdex->GetLocationChecksum(i) == dex_files[i]->GetLocationChecksum();
-+    }
-+    if (!matches) {
-+      LOG(INFO) << "andropkg: stale " << vdex_path;
-+      unlink(vdex_path.c_str());  // rewritten by this launch (a bundled one cannot be: read-only)
-+      continue;
-+    }
-+    std::unique_ptr<OatFile> oat(OatFile::OpenFromVdex(dex_files, std::move(vdex), jar, nullptr));
-+    if (oat == nullptr) {
-+      LOG(WARNING) << "andropkg: could not use " << vdex_path;
-+      continue;
-+    }
-+    Runtime::Current()->GetOatFileManager().RegisterOatFile(std::move(oat));
-+    std::lock_guard<std::mutex> g(gAndropkgBootVdexLock);
-+    gAndropkgBootVdexAttached.insert(jar);
-+    attached++;
++    if (AndropkgAttachBootVdex(vdex_path, jar, jar_dex_files, /*rewritten=*/ true)) attached++;
 +  }
 +  if (attached != 0) VLOG(oat) << "andropkg: " << attached << " boot jar verification caches";
 +}
@@ -4038,7 +5019,7 @@ index 63e005d..72014be 100644
  std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
      const char* dex_location,
      jobject class_loader,
-@@ -199,7 +542,15 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
+@@ -199,7 +566,15 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
    if (class_loader == nullptr) {
      LOG(WARNING) << "Opening an oat file without a class loader. "
                   << "Are you using the deprecated DexFile APIs?";
@@ -4055,7 +5036,7 @@ index 63e005d..72014be 100644
      auto oat_file_assistant = std::make_unique<OatFileAssistant>(dex_location,
                                                                   kRuntimeISA,
                                                                   context.get(),
-@@ -461,6 +812,36 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
+@@ -461,6 +836,36 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
        error_msgs->push_back("Failed to open dex files from " + std::string(dex_location)
                              + " because: " + error_msg);
      }
@@ -4187,7 +5168,7 @@ index bfe9c8f..cfa940e 100644
  
  ALWAYS_INLINE
 diff --git a/runtime/runtime.cc b/runtime/runtime.cc
-index 36d7d7e..1d19c85 100644
+index 36d7d7e..98120b8 100644
 --- a/runtime/runtime.cc
 +++ b/runtime/runtime.cc
 @@ -328,6 +328,10 @@ Runtime::Runtime()
@@ -4211,7 +5192,17 @@ index 36d7d7e..1d19c85 100644
  
    if (dump_gc_performance_on_shutdown_) {
      heap_->CalculatePreGcWeightedAllocatedBytes();
-@@ -1273,6 +1280,10 @@ void Runtime::StartDaemonThreads() {
+@@ -958,6 +965,9 @@ bool Runtime::Start() {
+   RegisterRuntimeNativeMethods(self->GetJniEnv());
+ 
+   class_linker_->RunEarlyRootClinits(self);
++#if defined(ANDROPKG)
++  if (!GetHeap()->HasBootImageSpace())  // (The image's methods have the flags.)
++#endif
+   InitializeIntrinsics();
+ 
+   self->TransitionFromRunnableToSuspended(ThreadState::kNative);
+@@ -1273,6 +1283,10 @@ void Runtime::StartDaemonThreads() {
    VLOG(startup) << "Runtime::StartDaemonThreads exiting";
  }
  
@@ -4222,7 +5213,7 @@ index 36d7d7e..1d19c85 100644
  static size_t OpenBootDexFiles(ArrayRef<const std::string> dex_filenames,
                                 ArrayRef<const std::string> dex_locations,
                                 ArrayRef<const int> dex_fds,
-@@ -1290,8 +1301,19 @@ static size_t OpenBootDexFiles(ArrayRef<const std::string> dex_filenames,
+@@ -1290,8 +1304,19 @@ static size_t OpenBootDexFiles(ArrayRef<const std::string> dex_filenames,
        continue;
      }
      bool verify = Runtime::Current()->IsVerificationEnabled();
@@ -4243,7 +5234,103 @@ index 36d7d7e..1d19c85 100644
        LOG(WARNING) << "Failed to open .dex from file '" << dex_filename << "' / fd " << dex_fd
                     << ": " << error_msg;
        ++failure_count;
-@@ -1886,6 +1908,9 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+@@ -1300,6 +1325,40 @@ static size_t OpenBootDexFiles(ArrayRef<const std::string> dex_filenames,
+   return failure_count;
+ }
+ 
++#if defined(ANDROPKG)
++// Finds the boot image that scripts/boot-image.sh made, next to Android's framework, and compares
++// it with the boot class path. ANDROPKG_NO_IMAGE=1: start without it.
++static void AndropkgFindBootImage(const std::vector<std::unique_ptr<const DexFile>>& boot_class_path) {
++  gAndropkgBootImage.clear();
++  if (getenv("ANDROPKG_NO_IMAGE") != nullptr || boot_class_path.empty() ||
++      gAndropkgRefBase != kAndropkgRefArenaPreferredBase) {  // (its addresses are absolute)
++    return;
++  }
++  std::vector<const DexFile*> dex_files;
++  for (const std::unique_ptr<const DexFile>& dex_file : boot_class_path) {
++    dex_files.push_back(dex_file.get());
++  }
++  const std::string directory = AndropkgFrameworkDirectory(ArrayRef<const DexFile* const>(dex_files));
++  if (directory.empty()) {
++    return;
++  }
++  const std::string filename =
++      directory + "/" + GetInstructionSetString(kRuntimeISA) + "/boot.art";
++  std::unique_ptr<File> file(OS::OpenFileForReading(filename.c_str()));
++  if (file == nullptr) {
++    VLOG(startup) << "andropkg: no " << filename;
++    return;
++  }
++  ImageHeader header;
++  if (!file->PreadFully(&header, sizeof(header), /*offset=*/ 0u) || !header.IsValid() ||
++      header.GetBootImageChecksum() != AndropkgBootImageKey(ArrayRef<const DexFile* const>(dex_files))) {
++    LOG(WARNING) << "andropkg: " << filename << " was made of another boot class path";
++    return;
++  }
++  gAndropkgBootImage = filename;
++}
++#endif
++
+ void Runtime::SetSentinel(ObjPtr<mirror::Object> sentinel) {
+   CHECK(sentinel_.Read() == nullptr);
+   CHECK(sentinel != nullptr);
+@@ -1624,6 +1683,19 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+                       : (gUseUserfaultfd ? BackgroundGcOption(xgc_option.collector_type_)
+                                          : runtime_options.GetOrDefault(Opt::BackgroundGc));
+ 
++#if defined(ANDROPKG)
++  // andropkg: the boot class path is opened before the heap: a boot image is used only if it was made
++  // of these very jars.
++  std::vector<std::unique_ptr<const DexFile>> andropkg_boot_class_path;
++  if (!IsAotCompiler() && !runtime_options.Exists(Opt::BootClassPathDexList)) {
++    OpenBootDexFiles(ArrayRef<const std::string>(GetBootClassPath()),
++                     ArrayRef<const std::string>(GetBootClassPathLocations()),
++                     ArrayRef<const int>(GetBootClassPathFds()),
++                     &andropkg_boot_class_path);
++    AndropkgFindBootImage(andropkg_boot_class_path);
++  }
++#endif
++
+   heap_ = new gc::Heap(runtime_options.GetOrDefault(Opt::MemoryInitialSize),
+                        runtime_options.GetOrDefault(Opt::HeapGrowthLimit),
+                        runtime_options.GetOrDefault(Opt::HeapMinFree),
+@@ -1831,7 +1903,13 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+         runtime_options.GetOrDefault(Opt::FastClassNotFoundException));
+   }
+   if (GetHeap()->HasBootImageSpace()) {
++#if defined(ANDROPKG)
++    AndropkgAttachBootVerificationCache(andropkg_boot_class_path);
++    const size_t total_components = GetBootClassPath().size();
++    bool result = class_linker_->InitFromBootImage(std::move(andropkg_boot_class_path), &error_msg);
++#else
+     bool result = class_linker_->InitFromBootImage(&error_msg);
++#endif
+     if (!result) {
+       LOG(ERROR) << "Could not initialize from image: " << error_msg;
+       return false;
+@@ -1848,8 +1926,10 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+       }
+     }
+ 
++#if !defined(ANDROPKG)  // (Ours has all of them.)
+     const size_t total_components = gc::space::ImageSpace::GetNumberOfComponents(
+         ArrayRef<gc::space::ImageSpace* const>(heap_->GetBootImageSpaces()));
++#endif
+     if (total_components != GetBootClassPath().size()) {
+       // The boot image did not contain all boot class path components. Load the rest.
+       CHECK_LT(total_components, GetBootClassPath().size());
+@@ -1880,12 +1960,19 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+     std::vector<std::unique_ptr<const DexFile>> boot_class_path;
+     if (runtime_options.Exists(Opt::BootClassPathDexList)) {
+       boot_class_path.swap(*runtime_options.GetOrDefault(Opt::BootClassPathDexList));
++#if defined(ANDROPKG)
++    } else if (!andropkg_boot_class_path.empty()) {
++      boot_class_path = std::move(andropkg_boot_class_path);
++#endif
+     } else {
+       OpenBootDexFiles(ArrayRef<const std::string>(GetBootClassPath()),
+                        ArrayRef<const std::string>(GetBootClassPathLocations()),
                         ArrayRef<const int>(GetBootClassPathFds()),
                         &boot_class_path);
      }
@@ -4253,7 +5340,20 @@ index 36d7d7e..1d19c85 100644
      if (!class_linker_->InitWithoutImage(std::move(boot_class_path), &error_msg)) {
        LOG(ERROR) << "Could not initialize without image: " << error_msg;
        return false;
-@@ -2202,14 +2227,27 @@ void Runtime::InitNativeMethods() {
+@@ -1903,7 +1990,12 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+ 
+   // Now that the boot image space is set, cache the boot classpath checksums,
+   // to be used when validating oat files.
++#if defined(ANDROPKG)
++  // (Nothing is compiled against our image, which has no code: what counts is the jars.)
++  ArrayRef<gc::space::ImageSpace* const> image_spaces;
++#else
+   ArrayRef<gc::space::ImageSpace* const> image_spaces(GetHeap()->GetBootImageSpaces());
++#endif
+   ArrayRef<const DexFile* const> bcp_dex_files(GetClassLinker()->GetBootClassPath());
+   boot_class_path_checksums_ = gc::space::ImageSpace::GetBootClassPathChecksums(image_spaces,
+                                                                                 bcp_dex_files);
+@@ -2202,14 +2294,27 @@ void Runtime::InitNativeMethods() {
      }
    }
    {
@@ -4281,7 +5381,7 @@ index 36d7d7e..1d19c85 100644
    }
    env->DeleteGlobalRef(java_lang_Object);
  
-@@ -2415,6 +2453,15 @@ uint64_t Runtime::GetStat(int kind) {
+@@ -2415,6 +2520,15 @@ uint64_t Runtime::GetStat(int kind) {
  }
  
  void Runtime::BlockSignals() {

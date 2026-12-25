@@ -476,6 +476,7 @@ public final class AndroPkgSystem {
             Configuration config = WindowManagerImpl.displayConfiguration();
             Object compat = Hidden.getField(Hidden.cls("android.content.res.CompatibilityInfo"),
                     "DEFAULT_COMPATIBILITY_INFO");
+            FontMap.install();
             Hidden.call(thread, "bindApplication",
                     appInfo.processName, appInfo, null, null,
                     // The app's own content providers are installed in-process by bindApplication.
