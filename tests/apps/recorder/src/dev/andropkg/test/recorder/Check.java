@@ -41,6 +41,7 @@ final class Check {
         }
     }
 
+    /** (With the silence an encoder puts around a sound, as on Android: AAC's is up to 3136 samples, 71 ms at 44100 Hz, 392 at 8000.) */
     static long durationMs(File f) {
         String d = meta(f, MediaMetadataRetriever.METADATA_KEY_DURATION);
         return d == null ? -1 : Long.parseLong(d);

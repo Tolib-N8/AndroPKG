@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -283,8 +284,14 @@ JNI(jstring, faults)(JNIEnv *env, jclass c) {
     add(" none=%d,%d,%d", s, fault.si_code, fault.si_addr == none + 12);
     s = try(writes, ro + 40);
     add(" read only=%d,%d,%d", s, fault.si_code, fault.si_addr == ro + 40);
-    s = try(runs, ro);
-    add(" not code=%d,%d,%d", s, fault.si_code, fault.si_addr == ro);
+    char model[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.product.model", model);
+    if (!strncmp(model, "iPhone", 6) || !strncmp(model, "iPad", 4)) {
+        add(" not code=never here");  // (iOS kills who runs a page that isn't signed: no signal, no handler)
+    } else {
+        s = try(runs, ro);
+        add(" not code=%d,%d,%d", s, fault.si_code, fault.si_addr == ro);
+    }
     s = try(traps, NULL);
     add(" ill=%d,%d", s, fault.si_code > 0);
     s = try(breaks, NULL);

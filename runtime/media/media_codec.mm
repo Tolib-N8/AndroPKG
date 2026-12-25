@@ -76,7 +76,12 @@ const std::vector<CodecDesc>& Codecs() {
         {"c2.android.aac.encoder", "audio/mp4a-latm", true}, {"c2.android.opus.encoder", "audio/opus", true},
     };
     auto* list = new std::vector<CodecDesc>;
-    for (const CodecDesc& c : kAll) if (!c.hardware || HardwareDecodes(c.hardware)) list->push_back(c);
+    for (const CodecDesc& c : kAll) {
+      if (c.hardware && !HardwareDecodes(c.hardware)) continue;
+      const bool sound = !strncmp(c.mime, "audio/", 6) && strcmp(c.mime, "audio/raw") != 0;
+      if (sound && !c.encoder && !MakeDecoder(c.mime)) continue;
+      list->push_back(c);
+    }
     return list;
   }();
   return *codecs;

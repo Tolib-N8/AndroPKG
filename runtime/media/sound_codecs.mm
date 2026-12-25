@@ -515,6 +515,8 @@ class G711Decoder : public Decoder {
 }  // namespace
 
 std::unique_ptr<Decoder> MakeDecoder(const std::string& mime) {
+  // (macOS decodes AMR, iOS doesn't.)
+  static const bool narrow = AmrDecoder(false).Init({}), wide = AmrDecoder(true).Init({});
   if (mime == "audio/mp4a-latm") return std::make_unique<AacDecoder>();
   if (mime == "audio/mpeg") return std::make_unique<Mp3Decoder>();
   if (mime == "audio/vorbis") return std::make_unique<VorbisDecoder>();
@@ -523,8 +525,8 @@ std::unique_ptr<Decoder> MakeDecoder(const std::string& mime) {
   if (mime == "audio/alac") return std::make_unique<AlacDecoder>();
   if (mime == "audio/ac3") return std::make_unique<DolbyDecoder>(false);
   if (mime == "audio/eac3") return std::make_unique<DolbyDecoder>(true);
-  if (mime == "audio/3gpp") return std::make_unique<AmrDecoder>(false);
-  if (mime == "audio/amr-wb") return std::make_unique<AmrDecoder>(true);
+  if (mime == "audio/3gpp" && narrow) return std::make_unique<AmrDecoder>(false);
+  if (mime == "audio/amr-wb" && wide) return std::make_unique<AmrDecoder>(true);
   if (mime == "audio/g711-alaw") return std::make_unique<G711Decoder>(true);
   if (mime == "audio/g711-mlaw") return std::make_unique<G711Decoder>(false);
   return nullptr;

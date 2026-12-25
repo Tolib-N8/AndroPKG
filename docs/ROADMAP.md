@@ -75,8 +75,9 @@ These questions decided whether the approach could work at all.
   `ASurfaceControl`: buffers, places, crops, order, colors, callbacks, buffers that come back, times
   to come. Closed windows give their GPU memory back.
 - ✅ `MediaCodec` audio decoders (AAC in all its kinds, also when radio stations don't say that it is
-  HE-AAC; MP3, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, AMR, G.711), `MediaExtractor` and `MediaPlayer`.
+  HE-AAC; MP3, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, G.711), `MediaExtractor` and `MediaPlayer`.
   ExoPlayer/Media3 play. Films' surround sound comes out of two speakers with all of its channels.
+- ⏳ AMR (old voice messages) on the iPhone: macOS decodes it, iOS doesn't, so there it isn't offered.
 - ✅ **`MediaExtractor` on readers of our own** (`runtime/media/demuxer_*.cc`): MP4 (also in fragments),
   WebM/Matroska (also live streams), Ogg, MP3, ADTS, AMR; FLAC, WAV and AIFF as PCM. They read piece
   by piece, so a film of many gigabytes opens at once, from a file, the app's `MediaDataSource` or
@@ -180,6 +181,9 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ The iPhone's network as it is, instead of "Wi-Fi, connected" always: `ConnectivityManager`
   callbacks, broadcasts, addresses, DNS and router, metered networks, Low Data Mode as Data
   Saver, `WifiManager`. Jobs (WorkManager) wait for the network and the charger they ask for.
+- ✅ UDP (`DatagramSocket`, `MulticastSocket`, `DatagramChannel`) and the options of sockets with
+  Linux's numbers and meanings on Darwin's, for Java, NIO, `Os` and native code. Sending multicast
+  and broadcast on the Wi-Fi needs an entitlement of Apple's.
 - ✅ `DownloadManager`: redirects, going on after a cut and in the next launch, waiting for
   Wi-Fi, notifications, the list that apps query. A download goes on for a while after the app
   leaves the screen (what iOS allows).
@@ -267,9 +271,9 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   without it.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
-## ⏳ M6: Performance, phase 2
+## 🔄 M6: Performance, phase 2
 
-- ⏳ **AOT compilation.** Machine code instead of the interpreter, with no JIT.
+- ✅ **AOT compilation.** Machine code instead of the interpreter, with no JIT.
   - ✅ The optimizing compiler knows andropkg's object references (32-bit offsets into an arena
     above 4 GB), and dex2oat runs on the Mac without a boot image.
   - ✅ `scripts/aot-compile.sh` compiles a dex, jar or APK; its output is wrapped and signed like
@@ -294,10 +298,10 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
     AndroPkg; if the compiler fails on one, it is interpreted.
   - ✅ Of large apps also the methods that ran: the runtime records what it had to interpret, and
     the app is compiled again when there is enough of it.
-  - 🔄 Third-party code tried with it: D8, Google's dexer, gives the same output as on a computer,
+  - ✅ Third-party code tried with it: D8, Google's dexer, gives the same output as on a computer,
     10 times faster than interpreted. Seven apps from F-Droid (AntennaPod, NewPipe, Feeder, Loop
-    Habit Tracker, Shattered Pixel Dungeon, Mindustry, Element) run compiled on the Mac.
-    ⏳ On the iPhone.
+    Habit Tracker, Shattered Pixel Dungeon, Mindustry, Element) run compiled on the Mac and on the
+    iPhone: first frame after 0.3 to 1.9 s, the games at 60 frames a second.
 - ⏳ **A boot image** with preinitialized framework classes and heap, for near-instant start.
 - ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays
   them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and
@@ -310,7 +314,7 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ **An encoder side.** `MediaCodec` encoders: H.264 and HEVC (VideoToolbox) from buffers,
   images or a Surface, AAC and Opus. Frames drawn with OpenGL get there without a copy in memory.
 
-## ⏳ Delivery
+## 🔄 Delivery
 
 - ✅ Convert APKs to IPAs from the command line (`scripts/convert-ipa.sh app.apk -o app.ipa
   [--install]`): one app per IPA, with its name and launcher icon (drawn by the framework,

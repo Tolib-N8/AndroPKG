@@ -198,6 +198,9 @@ public class MainActivity extends Activity {
         });
         step("sockets", this::sockets);
         step("sockets in files", this::fileSockets);
+        step("datagrams", Datagrams::udp);
+        step("socket options", Datagrams::options);
+        step("datagram channels", Datagrams::channels);
         step("descriptors", this::descriptors);
         step("egl", this::egl);
         step("drm", this::drm);

@@ -27,6 +27,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "andropkg_sockopt.h"
 #include "ndk_internal.h"
 
 #define RET(expr) do { __typeof__(expr) _r = (expr); if (_r == -1) ndk_fix_errno(); return _r; } while (0)
@@ -267,7 +268,7 @@ NDK_EXPORT int bionic_connect(int fd, const void *addr, socklen_t len) {
     struct sockaddr_storage ss;
     int n = addr_to_darwin(addr, len, &ss);
     if (n < 0) return -1;
-    int r = connect(fd, (struct sockaddr *)&ss, (socklen_t)n);
+    int r = ss.ss_family == AF_UNSPEC ? andropkg_disconnect(fd) : connect(fd, (struct sockaddr *)&ss, (socklen_t)n);
     if (r != 0 && errno == EADDRNOTAVAIL) r = connect_to_no_port(fd, &ss, (socklen_t)n);
     if (net_trace()) {
         int e = errno;
@@ -362,6 +363,9 @@ static int map_option(int level, int opt, int *dlevel) {
         case 34: return IP_MULTICAST_LOOP;
         case 35: return IP_ADD_MEMBERSHIP;
         case 36: return IP_DROP_MEMBERSHIP;
+        case 42: return MCAST_JOIN_GROUP;
+        case 45: return MCAST_LEAVE_GROUP;
+        case 49: return IP_MULTICAST_ALL;
         case 8: case 10: case 11: case 15: return OPT_IGNORE;  // PKTINFO, MTU_DISCOVER, RECVERR, FREEBIND
         }
         return OPT_UNSUPPORTED;
@@ -375,6 +379,9 @@ static int map_option(int level, int opt, int *dlevel) {
         case 20: return IPV6_JOIN_GROUP;
         case 21: return IPV6_LEAVE_GROUP;
         case 26: return IPV6_V6ONLY;
+        case 29: return OPT_IGNORE;  // MULTICAST_ALL
+        case 42: return MCAST_JOIN_GROUP;
+        case 45: return MCAST_LEAVE_GROUP;
         case 67: return IPV6_TCLASS;
         case 23: case 25: case 49: return OPT_IGNORE;  // MTU_DISCOVER, RECVERR, RECVPKTINFO
         }
@@ -391,7 +398,16 @@ NDK_EXPORT int bionic_setsockopt(int fd, int level, int opt, const void *val, so
         if (net_trace()) ndk_log(4, "net setsockopt fd %d level %d opt %d: unsupported", fd, level, opt);
         return fail(92);  // ENOPROTOOPT
     }
-    int r = setsockopt(fd, dlevel, dopt, val, len);
+    struct group_req group;
+    if ((level == IPPROTO_IP || level == IPPROTO_IPV6) && (opt == 42 || opt == 45) && len >= 8 + 16) {
+        // (its address is one of Linux's, after a number and four bytes of nothing)
+        memset(&group, 0, sizeof group);
+        memcpy(&group.gr_interface, val, 4);
+        addr_to_darwin((const char *)val + 8, len - 8, &group.gr_group);
+        val = &group;
+        len = sizeof group;
+    }
+    int r = andropkg_setsockopt(fd, dlevel, dopt, val, len);
     if (r < 0 && net_trace()) {
         int e = errno;
         ndk_log(4, "net setsockopt fd %d level %d opt %d -> %s", fd, level, opt, strerror(e));
@@ -439,7 +455,7 @@ NDK_EXPORT int bionic_getsockopt(int fd, int level, int opt, void *val, socklen_
         return 0;
     }
     if (dopt == OPT_UNSUPPORTED) return fail(92);
-    int r = getsockopt(fd, dlevel, dopt, val, len);
+    int r = andropkg_getsockopt(fd, dlevel, dopt, val, len);
     if (r < 0) RET(r);
     if (level == 1 && opt == 4 && val) *(int *)val = ndk_errno_to_linux(*(int *)val);  // SO_ERROR
     return 0;

@@ -25,12 +25,14 @@ struct Bound {
 std::mutex gLock;
 std::map<std::string, Bound> gBound;  // by the short file
 
-// The short file of a name. ($TMPDIR of an iOS app takes 89 of the 103 bytes.)
+// $TMPDIR as it was at first: ActivityThread points it to the app's cache, whose path is longer.
+const std::string& gTemp = *new std::string(getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+
+// The short file of a name. (The temporary folder of an iOS app takes 89 of the 103 bytes.)
 std::string ShortFile(const std::string& name) {
   uint64_t h = 1469598103934665603ull;
   for (unsigned char c : name) h = (h ^ c) * 1099511628211ull;
-  const char* dir = getenv("TMPDIR");
-  std::string file = dir && *dir ? dir : "/tmp";
+  std::string file = gTemp;
   if (file.back() != '/') file += '/';
   file += ".s";
   for (int i = 0; i < 9; i++, h /= 62) {

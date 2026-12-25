@@ -38,7 +38,7 @@ class Decoder {
   int rate = 0, channels = 0;
 };
 
-/// Null: none for that MIME type (audio/raw needs none).
+/// Null: none for that MIME type on this device (audio/raw needs none).
 std::unique_ptr<Decoder> MakeDecoder(const std::string& mime);
 
 /// H.264 and HEVC: Annex B access units in (start codes 00 00 01 / 00 00 00 01), CVPixelBuffers out in presentation

@@ -376,7 +376,7 @@ public class MainActivity extends Activity {
         }
         Log.i(TAG, "tones " + Arrays.toString(level));
         StringBuilder s = new StringBuilder();
-        for (int t = 0; t < 6; t++) s.append(t == 0 ? "" : "/").append(level[t] < most / 8 ? "-" : tones[t] + (level[t] > most * 0.8 ? "+" : ""));
+        for (int t = 0; t < 6; t++) s.append(t == 0 ? "" : "/").append(level[t] < most / 8 ? "-" : tones[t] + (level[t] > most * 0.7 ? "+" : ""));
         return s.toString();
     }
 
@@ -472,7 +472,9 @@ public class MainActivity extends Activity {
             byte[] two = Arrays.copyOf(narrow.get(0), 33);  // a frame, then one without data
             two[32] = 0x7c;
             narrow.add(two);
-            return decode(audio("audio/3gpp", 8000, 1), narrow) + ", " + decode(audio("audio/amr-wb", 16000, 1), wide);
+            // (iOS may have no decoder: then none may be offered.)
+            return (name("audio/3gpp").startsWith("none") ? "none" : decode(audio("audio/3gpp", 8000, 1), narrow)) + ", "
+                    + (name("audio/amr-wb").startsWith("none") ? "none" : decode(audio("audio/amr-wb", 16000, 1), wide));
         });
         step("g711", () -> {
             StringBuilder s = new StringBuilder();

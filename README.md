@@ -52,7 +52,7 @@ the memory of a native app.
 | **UI** | Views and Jetpack Compose. Multi-touch with batched history, the iOS keyboard as the input method (autocorrection, dictation, marked text, password and number fields, windows that make room for it), hardware keyboards, mice and trackpads, Apple Pencil, game controllers, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur, RenderScript's built-in kernels. |
 | **Graphics** | Views record display lists (`RenderNode`), and hwui plays what changed through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`: elevation shadows, outlines, ripples, animated vectors and images, hardware layers. GLES 2/3 for NDK and `GLSurfaceView` (with ETC1), frames shown without a copy in memory. `SurfaceView`, `TextureView`, `SurfaceControl` layers, `SurfaceTexture` as an external texture, and `HardwareBuffer`s as EGL images. |
 | **Native code** | Unmodified NDK `.so` files: ELF in Mach-O, bionic ABI on Darwin, TLS, Linux system calls and signals (Go, Unity, Mono), libraries built for 4 KB pages relaid out for 16 KB pages. The NDK's media and camera libraries (`AMediaCodec`, `AImageReader`, `ACameraManager`, ...) on the same codecs and cameras as Java's. |
-| **Media** | `MediaCodec`:<br>• AAC (LC to xHE), MP3, Opus, Vorbis, FLAC, ALAC, Dolby (AC-3, E-AC-3), AMR, G.711.<br>• **H.264 and HEVC, and VP9 and AV1 where the chip has them, through VideoToolbox**, zero-copy to the GPU.<br>• Encoders: H.264, HEVC, AAC, Opus.<br><br>`MediaExtractor` for MP4 (also in fragments), WebM/Matroska, Ogg, MP3, AAC, AMR, FLAC and WAV, from files, the app's own sources and the network, piece by piece; `MediaPlayer`/`VideoView` for all of these.<br><br>**Recording:** `AudioRecord`, `MediaRecorder` and `MediaMuxer` (MP4, 3GP, Ogg).<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio, with audio effects, audio focus, calls, headphones and the volume.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** and the old `Camera` API on AVCaptureSession: previews (also as OpenGL textures), YUV analysis, photos. |
+| **Media** | `MediaCodec`:<br>• AAC (LC to xHE), MP3, Opus, Vorbis, FLAC, ALAC, Dolby (AC-3, E-AC-3), G.711.<br>• **H.264 and HEVC, and VP9 and AV1 where the chip has them, through VideoToolbox**, zero-copy to the GPU.<br>• Encoders: H.264, HEVC, AAC, Opus.<br><br>`MediaExtractor` for MP4 (also in fragments), WebM/Matroska, Ogg, MP3, AAC, AMR, FLAC and WAV, from files, the app's own sources and the network, piece by piece; `MediaPlayer`/`VideoView` for all of these.<br><br>**Recording:** `AudioRecord`, `MediaRecorder` and `MediaMuxer` (MP4, 3GP, Ogg).<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio, with audio effects, audio focus, calls, headphones and the volume.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** and the old `Camera` API on AVCaptureSession: previews (also as OpenGL textures), YUV analysis, photos. |
 | **Web** | `android.webkit.WebView` on WKWebView: JavaScript bridge, message channels (also through `androidx.webkit`), pages from the APK, requests answered by the app, cookies, downloads, dialogs, new windows, errors, saved history. |
 | **System apps** | Intents for Android's system apps open iOS's screens: links in Safari, browser sign-in (AppAuth, Custom Tabs), the share sheet, Quick Look, Photos, Camera, and the Storage Access Framework on Files. Other iOS apps open a converted app by its links. |
 | **Notifications** | Android's notifications as iOS's: buttons, an answer typed into one, pictures, groups, the badge; they reach the app also after iOS has ended it. |
@@ -60,7 +60,7 @@ the memory of a native app.
 | **Device** | Clipboard, vibration, Face ID (`BiometricPrompt`), location and geocoder, alarms, wake locks, battery, sensors, screen rotation, Bluetooth Low Energy (as a central and as a device), printing and PDFs. |
 | **Speech** | `TextToSpeech` with iOS's voices, `SpeechRecognizer` on iOS's recognizer. |
 | **Personal data** | Contacts, calendars and the media library through Android's providers, each behind iOS's own permission. |
-| **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets (Linux's abstract names, too), TLS (Conscrypt/BoringSSL). The iPhone's real network state (Wi-Fi, cellular, Low Data Mode), `DownloadManager`, service discovery (`NsdManager`), and installing the APKs that apps download. |
+| **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, TCP and UDP sockets (Linux's options and abstract names, too), TLS (Conscrypt/BoringSSL). The iPhone's real network state (Wi-Fi, cellular, Low Data Mode), `DownloadManager`, service discovery (`NsdManager`), and installing the APKs that apps download. |
 | **Getting apps onto the iPhone** | An APK as its own signed iOS app (`scripts/convert-ipa.sh`), or opened on the phone in AndroPkg, a launcher that installs APKs from Files and the share sheet without a computer. |
 
 ### Real apps
@@ -71,8 +71,8 @@ the memory of a native app.
   - music playback through ExoPlayer;
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
-- **From F-Droid**, so far on the Mac: AntennaPod, NewPipe, Feeder, Loop Habit Tracker, Shattered Pixel Dungeon, Mindustry; Element
-  up to its sign-in.
+- **From F-Droid**, compiled, on an iPhone 16 Pro: AntennaPod, NewPipe, Feeder, Loop Habit Tracker, Shattered Pixel Dungeon and
+  Mindustry; Element up to its sign-in.
 
 A corpus of 54 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
 media, video, camera, recording, system intents, notifications, settings, the network, downloads, service discovery, Bluetooth, contacts, calendars, speech, printing, NDK, signals, GLES, WebView and GPU memory, and one of them calls every getter of the Android SDK. It runs on every change.
@@ -267,21 +267,41 @@ docs/           design notes and roadmap
 
 The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In short:
 
-- ✅ **M0–M5:** ART on iOS, the framework, interactive apps, NDK, media, WebView, video, and
-  installing APKs.
-- ✅ **Speed:** nterp, a hardware renderer on the GPU with its own thread, 2× render scale, and
-  machine code compiled ahead of time.
-- 🔜 **Next:**
-  - a boot image for instant start;
-  - wider app compatibility from a corpus of popular APKs;
-  - a replacement for common Google Play Services APIs.
+**Legend:** ✅ done · 🔄 in progress · ⏳ planned
+
+- ✅ **M0–M5:** ART on iOS without JIT, the framework in one process, interactive apps, native code
+  (NDK), media, WebView, video, and installing APKs.
+- 🔄 **M6, speed:**
+  - ✅ nterp, a hardware renderer on the GPU with a thread of its own, 2× render scale;
+  - ✅ machine code compiled ahead of time: the framework, converted apps, and apps on the iPhone
+    itself, the first time they open;
+  - ✅ memory that goes back to iOS when it asks for it;
+  - ⏳ a boot image for instant start.
+- 🔄 **Real apps:**
+  - ✅ iOS's side of Android's services: notifications, camera, recording, contacts, calendars, Bluetooth LE,
+    printing, speech, Face ID, network state, service discovery, jobs;
+  - ✅ sound as on Android: every codec the iPhone has, `MediaExtractor` and `MediaPlayer` of our own,
+    effects, audio focus, headphones, volume;
+  - ✅ Linux's system calls, signals and socket options (TCP and UDP) for Go, Unity and Mono;
+  - ✅ every getter of the Android SDK answers as on a phone;
+  - ✅ seven apps from F-Droid, compiled, on the iPhone;
+  - 🔄 a larger corpus of popular APKs, and the gaps they share;
+  - ⏳ decoders that iOS lacks: VP8, AMR;
+  - ⏳ a replacement for common Google Play Services APIs.
+- 🔄 **Delivery:**
+  - ✅ an APK as its own signed IPA, and AndroPkg, the launcher, with a way home from every app;
+  - ✅ native libraries converted and signed on the iPhone;
+  - ✅ a package for AltStore and SideStore (not yet tried with them);
+  - 🔄 Android's app stores inside AndroPkg: F-Droid's client installs apps on the Mac, RuStore is next.
 
 ## Limitations
 
 - **Experimental.** Many apps will hit unimplemented corners.
 - **Machine code needs a certificate.** An app opened in AndroPkg on the iPhone is compiled there if
   the certificate that signed AndroPkg has been imported (a `.p12`, once). Without it, the app is
-  interpreted, on a compiled framework. Third-party apps have been tried compiled on the Mac only.
+  interpreted, on a compiled framework.
+- **No multicast or broadcast on the Wi-Fi.** iOS keeps sending them for apps with an entitlement of
+  Apple's. (Android's own service discovery, `NsdManager`, works: through Bonjour.)
 - **No Google Play Services.** Apps that require them won't sign in or will degrade.
 - **No anti-tamper apps.** Apps that issue raw syscalls from encrypted code can't be supported:
   the code can't be rewritten before signing.

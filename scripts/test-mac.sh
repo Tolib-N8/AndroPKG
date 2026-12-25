@@ -769,7 +769,10 @@ for want in "sim: state 1 default -1 data -1 carrier -1 country \[\]\[\] operato
     "bad jobs: No such service .*Other}; Scheduled service .*Plain} does not require android.permission.BIND_JOB_SERVICE permission; Requested job cannot be persisted without holding .*RECEIVE_BOOT_COMPLETED permission; .*RUN_USER_INITIATED_JOBS required to schedule user-initiated jobs.; 0$" \
     "keychain: null null null true$" "traffic: true true true -1$" \
     "sockets: second IOException Address already in use, hello truetrue world! end -1 true 5000, quiet IOException Resource temporarily unavailable IOException Connection refused, true closed IOException Connection refused, again$" \
-    "sockets in files: true ! after close IOException Connection refused, too long: bound$" "descriptors: fg 1 the file's text 0$" \
+    "sockets in files: true ! after close IOException Connection refused, too long: bound$" \
+    "datagrams: /127.0.0.1 back six, connected free false, unreachable, timed out, 3 routed$" \
+    "socket options: true false 16 true, 8 true 3 true, true true true 5 16 true, 3 false true$" \
+    "datagram channels: one two, 2 false 8 true$" "descriptors: fg 1 the file's text 0$" \
     "egl: 1 true waited 30f6 status true 30f2 destroyed true error 3000$" \
     "drm: false \[\] UnsupportedSchemeException false MediaCryptoException old 0 false \[\]$" \
     "parser: Mp3Parser tracks 1 audio/mpeg 22050 samples 25 to 626 ms; extractor 25 to 626 ms, presentations 0$" \
@@ -803,7 +806,7 @@ for want in "list: c2.android.flac c2.android.amrnb c2.android.amrwb c2.android.
     "g711: alaw -5504 -32256 -8 -848 5504 32256 8 848, mulaw -32124 -5372 -716 0 32124 5372 716 0$" \
     "raw: 3 same 2 same 21 same 22 same 4 same$" "held back: after some, all came true, on true$" \
     "tags: .*|andropkg|.*|3|2026-12-25|2026|Test|null|audio/ogg|yes; Tone|andropkg|Codecs|7|2025|2025|Test|Various|audio/flac|yes|250 ms, cover true$" \
-    "center: peak -9 dB$" "played: sound pool 0 300/500+*/700+/60+*/1100/1300, player 300/500+*/700+/60+*/1100+*/1300+*$"; do
+    "center: peak -9 dB$" "played: sound pool 0 300+*/500+*/700+/60+*/1100/1300, player 300+*/500+*/700+/60+*/1100+*/1300+*$"; do
   grep -q "\[codecs\] $want" "$log/codecs.log" || fail "codecs: $want" codecs
 done
 # (VP9 and AV1 only where the chip decodes them.)

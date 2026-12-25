@@ -179,7 +179,7 @@ public class MainActivity extends Activity {
         r.stop();
         r.release();
         log("voice " + f.getName() + " amplitude=" + (amplitude > 15000 && amplitude < 17500) + " " + Check.sound(f)
-                + " seconds=" + Check.near(Check.durationMs(f), 1200, 250));
+                + " seconds=" + Check.near(Check.durationMs(f), 1200, 450));
     }
 
     private void nothing(File f) throws Exception {
