@@ -127,6 +127,7 @@ final class WindowManagerImpl {
     static void fillInsets(Object insetsState) {
         int w = display.width, h = display.height;
         Hidden.call(insetsState, "setDisplayFrame", new Rect(0, 0, w, h));
+        Hidden.call(insetsState, "setDisplayShape", display.shape());
         addBar(insetsState, 0, WindowInsets.Type.statusBars(), new Rect(0, 0, w, display.insetTop));
         addBar(insetsState, 1, WindowInsets.Type.navigationBars(), new Rect(0, h - display.insetBottom, w, h));
         addBar(insetsState, 0, WindowInsets.Type.ime(), new Rect(0, h - Math.min(imeHeight, h * 2 / 3), w, h));

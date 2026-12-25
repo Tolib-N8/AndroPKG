@@ -1,12 +1,15 @@
 package dev.andropkg.system;
 
 import android.content.pm.ProviderInfo;
+import android.content.res.AssetFileDescriptor;
 import android.net.Uri;
 import android.os.Binder;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.util.Log;
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -38,7 +41,8 @@ final class SettingsProvider {
         global.put("airplane_mode_on", "0");
         Map<String, String> secure = table("secure");
         secure.put("user_setup_complete", "1");
-        secure.put("default_input_method", "");
+        secure.put("default_input_method", InputMethodManagerImpl.KEYBOARD);
+        secure.put("enabled_input_methods", InputMethodManagerImpl.KEYBOARD);
         secure.put("tts_default_synth", Speech.PACKAGE);
         secure.put("voice_recognition_service", Speech.EARS.flattenToString());
         Map<String, String> system = table("system");
@@ -89,8 +93,38 @@ final class SettingsProvider {
             case "android_id": return androidId();
             case "font_scale": return String.valueOf(HostSettings.fontScale());
             case "time_12_24": return HostSettings.hours();
+            case "ringtone": return sound("ringtones");
+            case "notification_sound": return sound("notifications");
+            case "alarm_alert": return sound("alarms");
             default: return null;
         }
+    }
+
+    private static String sound(String kind) {
+        Uri sound = MediaStoreProvider.systemSound(kind);
+        return sound == null ? null : sound.toString();
+    }
+
+    /** content://settings/system/{ringtone, notification_sound, alarm_alert}[_cache]: the sound that is the default. */
+    public AssetFileDescriptor openAssetFile(Object attribution, Uri uri, String mode, Object cancel) throws FileNotFoundException {
+        String name = uri.getLastPathSegment(), sound = null;
+        if (name != null) {
+            synchronized (this) {
+                String key = name.replace("_cache", "");
+                sound = table("system").getOrDefault(key, live(key));
+            }
+        }
+        if (sound == null || !mode.equals("r")) throw new FileNotFoundException("No sound at " + uri);
+        return SystemIntents.app().getContentResolver().openAssetFileDescriptor(Uri.parse(sound), "r");
+    }
+
+    public AssetFileDescriptor openTypedAssetFile(Object attribution, Uri uri, String type, Bundle opts, Object cancel)
+            throws FileNotFoundException {
+        return openAssetFile(attribution, uri, "r", cancel);
+    }
+
+    public ParcelFileDescriptor openFile(Object attribution, Uri uri, String mode, Object cancel) throws FileNotFoundException {
+        return openAssetFile(attribution, uri, mode, cancel).getParcelFileDescriptor();
     }
 
     private static String androidId;

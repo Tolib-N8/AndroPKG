@@ -158,6 +158,13 @@ extern "C" const char* andropkg_translate_path(const char* path, char* buf, size
     return (n > 0 && static_cast<size_t>(n) < len) ? buf : path;
   }
 
+  // (The rest of /data is where the runtime keeps its own: writable, unlike what is under the root.)
+  const char* data = getenv("ANDROID_DATA");
+  if (data != nullptr && *data != '\0' && Under(path, "/data", 5) && !Under(data, "/data", 5)) {
+    int n = snprintf(buf, len, "%s%s", data, path + 5);
+    return (n > 0 && static_cast<size_t>(n) < len) ? buf : path;
+  }
+
   for (const char* p : kPartitions) {
     if (Under(path, p, strlen(p))) {
       int n = snprintf(buf, len, "%s%s", root, path);
@@ -199,6 +206,10 @@ extern "C" const char* andropkg_android_path(const char* asked, const char* host
   }
   if (n < 0 && storage != nullptr && *storage != '\0') {
     if (const char* rest = Below(host, storage)) n = snprintf(buf, len, "/storage/emulated/0%s", rest);
+  }
+  const char* partition = getenv("ANDROID_DATA");
+  if (n < 0 && partition != nullptr && *partition != '\0') {
+    if (const char* rest = Below(host, partition)) n = snprintf(buf, len, "/data%s", rest);
   }
   if (n < 0) {
     if (const char* rest = Below(host, root)) n = snprintf(buf, len, "%s", *rest ? rest : "/");

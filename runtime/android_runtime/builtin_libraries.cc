@@ -4,6 +4,9 @@
 #include <string.h>
 
 void andropkg_load_audio_effects(JNIEnv* env);  // media/audio_effects.cc
+void andropkg_load_drm_manager(JNIEnv* env);    // absent_devices.cc
+void andropkg_load_media_parser(JNIEnv* env);   // absent_devices.cc
+void andropkg_load_renderscript(JNIEnv* env);   // renderscript/renderscript_jni.cc
 
 namespace {
 
@@ -13,6 +16,9 @@ struct Library {
 };
 const Library kLibraries[] = {
     {"libaudioeffect_jni", andropkg_load_audio_effects},
+    {"libdrmframework_jni", andropkg_load_drm_manager},
+    {"libmediaparser-jni", andropkg_load_media_parser},
+    {"librs_jni", andropkg_load_renderscript},
 };
 
 }  // namespace

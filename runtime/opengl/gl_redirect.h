@@ -9,14 +9,20 @@
 #define eglBindAPI bionic_eglBindAPI
 #define eglBindTexImage bionic_eglBindTexImage
 #define eglChooseConfig bionic_eglChooseConfig
+#define eglClientWaitSync bionic_eglClientWaitSync
 #define eglCopyBuffers bionic_eglCopyBuffers
 #define eglCreateContext bionic_eglCreateContext
+#define eglCreateImage bionic_eglCreateImage
 #define eglCreatePbufferFromClientBuffer bionic_eglCreatePbufferFromClientBuffer
 #define eglCreatePbufferSurface bionic_eglCreatePbufferSurface
 #define eglCreatePixmapSurface bionic_eglCreatePixmapSurface
+#define eglCreatePlatformWindowSurface bionic_eglCreatePlatformWindowSurface
+#define eglCreateSync bionic_eglCreateSync
 #define eglCreateWindowSurface bionic_eglCreateWindowSurface
 #define eglDestroyContext bionic_eglDestroyContext
+#define eglDestroyImage bionic_eglDestroyImage
 #define eglDestroySurface bionic_eglDestroySurface
+#define eglDestroySync bionic_eglDestroySync
 #define eglDupNativeFenceFDANDROID bionic_eglDupNativeFenceFDANDROID
 #define eglGetConfigAttrib bionic_eglGetConfigAttrib
 #define eglGetConfigs bionic_eglGetConfigs
@@ -25,7 +31,9 @@
 #define eglGetCurrentSurface bionic_eglGetCurrentSurface
 #define eglGetDisplay bionic_eglGetDisplay
 #define eglGetError bionic_eglGetError
+#define eglGetPlatformDisplay bionic_eglGetPlatformDisplay
 #define eglGetProcAddress bionic_eglGetProcAddress
+#define eglGetSyncAttrib bionic_eglGetSyncAttrib
 #define eglInitialize bionic_eglInitialize
 #define eglMakeCurrent bionic_eglMakeCurrent
 #define eglPresentationTimeANDROID bionic_eglPresentationTimeANDROID
@@ -42,6 +50,7 @@
 #define eglWaitClient bionic_eglWaitClient
 #define eglWaitGL bionic_eglWaitGL
 #define eglWaitNative bionic_eglWaitNative
+#define eglWaitSync bionic_eglWaitSync
 
 #define glBindFramebuffer bionic_glBindFramebuffer
 #define glBindTexture bionic_glBindTexture

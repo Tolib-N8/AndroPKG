@@ -30,6 +30,11 @@ for app in "$root"/tests/apps/*/; do
       --min-sdk-version 24 --target-sdk-version 34
     assets="-A $w/assets"
   fi
+  if [ -f "$app/assets.py" ]; then  # assets made from the SDK
+    mkdir -p "$w/assets"
+    python3 "$app/assets.py" "$SDK" "$w/assets"
+    assets="-A $w/assets"
+  fi
   "$BT/aapt2" link -I "$SDK" --manifest "$app/AndroidManifest.xml" -o "$w/base.apk" "$w/res.zip" \
     --java "$w/gen" --min-sdk-version 24 --target-sdk-version 34 $assets
   cp "$w/base.apk" "$root/build/apps/$name.apk"

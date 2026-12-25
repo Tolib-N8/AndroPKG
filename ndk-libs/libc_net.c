@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/socket.h>
+#include <sys/ucred.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -30,6 +31,13 @@
 
 #define RET(expr) do { __typeof__(expr) _r = (expr); if (_r == -1) ndk_fix_errno(); return _r; } while (0)
 static int fail(int linux_errno) { errno = ndk_errno_to_darwin(linux_errno); ndk_fix_errno(); return -1; }
+
+// Names of Unix sockets (runtime/compat/include/andropkg/unix_socket.h): Linux's abstract ones, and paths
+// longer than Darwin takes.
+extern int andropkg_unix_bind(int fd, const char *name, size_t len) __attribute__((weak));
+extern int andropkg_unix_connect(int fd, const char *name, size_t len) __attribute__((weak));
+extern int andropkg_unix_address(const char *name, size_t len, struct sockaddr_un *out) __attribute__((weak));
+extern size_t andropkg_unix_name(const struct sockaddr_un *address, char *out, size_t size) __attribute__((weak));
 
 // ---- address families and sockaddrs ----------------------------------------------------------
 enum { L_AF_UNSPEC = 0, L_AF_UNIX = 1, L_AF_INET = 2, L_AF_INET6 = 10, L_AF_NETLINK = 16, L_AF_PACKET = 17 };
@@ -51,6 +59,10 @@ static int family_to_linux(int f) {
     case AF_INET6: return L_AF_INET6;
     }
     return f;
+}
+
+static int is_unix_name(const void *addr, socklen_t len) {
+    return addr && len > 2 && *(const uint16_t *)addr == L_AF_UNIX && andropkg_unix_bind;
 }
 
 /// A Linux sockaddr into Darwin's. Returns the Darwin length, or -1 (errno set).
@@ -81,13 +93,8 @@ static int addr_to_darwin(const void *in, socklen_t len, struct sockaddr_storage
     }
     case L_AF_UNIX: {
         struct sockaddr_un *s = (struct sockaddr_un *)out;
-        size_t n = len > 2 ? len - 2 : 0;
-        const char *path = (const char *)in + 2;
-        if (n > 0 && path[0] == 0) return fail(97);  // abstract namespace: EAFNOSUPPORT
-        if (n >= sizeof s->sun_path) n = sizeof s->sun_path - 1;
-        s->sun_family = AF_UNIX;
-        memcpy(s->sun_path, path, n);
-        s->sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + strnlen(s->sun_path, sizeof s->sun_path));
+        if (!andropkg_unix_address) return fail(97);
+        if (andropkg_unix_address((const char *)in + 2, len - 2, s) != 0) return fail(ndk_errno_to_linux(errno));
         return s->sun_len;
     }
     case L_AF_UNSPEC: {  // (connect(AF_UNSPEC) dissolves a UDP association)
@@ -124,11 +131,9 @@ static void addr_to_linux(const struct sockaddr *in, void *out, socklen_t *len) 
         break;
     }
     case AF_UNIX: {
-        const struct sockaddr_un *s = (const struct sockaddr_un *)in;
         *(uint16_t *)buf = L_AF_UNIX;
-        size_t p = strnlen(s->sun_path, sizeof s->sun_path);
-        memcpy(buf + 2, s->sun_path, p);
-        n = (socklen_t)(2 + p + 1);
+        size_t p = andropkg_unix_name ? andropkg_unix_name((const struct sockaddr_un *)in, (char *)buf + 2, 108) : 0;
+        n = (socklen_t)(2 + p + (p > 0 && buf[2] ? 1 : 0));  // (a path is told with its 0)
         break;
     }
     default:
@@ -227,12 +232,23 @@ NDK_EXPORT int bionic_socketpair(int family, int type, int protocol, int sv[2]) 
 }
 
 NDK_EXPORT int bionic_bind(int fd, const void *addr, socklen_t len) {
+    if (is_unix_name(addr, len)) RET(andropkg_unix_bind(fd, (const char *)addr + 2, len - 2));
+    if (addr && len == 2 && *(const uint16_t *)addr == L_AF_UNIX && andropkg_unix_bind) {
+        // Without a name Linux finds a free one: 0 and five digits.
+        for (;;) {
+            char name[7] = {0};
+            snprintf(name + 1, sizeof name - 1, "%05x", arc4random_uniform(1 << 20));
+            int r = andropkg_unix_bind(fd, name, 6);
+            if (r == 0 || errno != EADDRINUSE) RET(r);
+        }
+    }
     struct sockaddr_storage ss;
     int n = addr_to_darwin(addr, len, &ss);
     if (n < 0) return -1;
     RET(bind(fd, (struct sockaddr *)&ss, (socklen_t)n));
 }
 NDK_EXPORT int bionic_connect(int fd, const void *addr, socklen_t len) {
+    if (is_unix_name(addr, len)) RET(andropkg_unix_connect(fd, (const char *)addr + 2, len - 2));
     struct sockaddr_storage ss;
     int n = addr_to_darwin(addr, len, &ss);
     if (n < 0) return -1;
@@ -384,6 +400,17 @@ NDK_EXPORT int bionic_getsockopt(int fd, int level, int opt, void *val, socklen_
         }
         *(int *)val = v;
         *len = 4;
+        return 0;
+    }
+    if (level == 1 && opt == 17 && val && len && *len >= 12) {  // SO_PEERCRED
+        struct xucred who;
+        pid_t pid = 0;
+        socklen_t l = sizeof who;
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &who, &l) < 0) RET(-1);
+        l = sizeof pid;
+        getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &l);
+        const uint32_t cred[3] = {(uint32_t)pid, who.cr_uid, who.cr_ngroups > 0 ? who.cr_groups[0] : 0};
+        memcpy(val, cred, *len = sizeof cred);
         return 0;
     }
     int dlevel;

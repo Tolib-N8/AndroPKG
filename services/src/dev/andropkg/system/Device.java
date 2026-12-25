@@ -56,6 +56,9 @@ final class Device {
     static native void stopLocation();
     static native void geocode(int id, double latitude, double longitude, String name, String locale);
 
+    /** What the network has brought and taken: {bytes in, packets in, bytes out, packets out}, then of these the mobile network's. */
+    static native long[] traffic(boolean sinceAppStarted);
+
     // ---- called by device.mm, on any thread
 
     static final CopyOnWriteArrayList<Runnable> onBattery = new CopyOnWriteArrayList<>(),

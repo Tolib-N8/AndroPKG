@@ -237,7 +237,19 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   the PDF; PDFs written (`PdfDocument`) and shown (`PdfRenderer`, on CoreGraphics).
 - ✅ The media library for gallery and music apps: items being written, the trash, favorites, the
   questions before an app changes or deletes something (`MediaStore.createDeleteRequest` ...),
-  scans, thumbnails and album covers.
+  scans, thumbnails and album covers. Playlists are `.m3u` files next to the music.
+- ✅ Audio effects: equalizer, bass boost, virtualizer, loudness, dynamics, reverbs and the visualizer
+  (`android.media.audiofx`), on whatever plays the app's sound.
+- ✅ The audio service: focus (calls, other apps' sound, the app's own players by turns), headphones
+  and speakers that come and go, communication devices, volumes, volume shapers, who plays and who
+  records. ⏳ To be tried on the iPhone with real calls and headsets.
+- ✅ Ringtones, notification and alarm sounds, and the system's list to choose one from.
+- ✅ RenderScript's built-in kernels (blur, color matrices, convolutions, blending, tables, histograms,
+  scaling, YUV) and groups of them. An app's own scripts are LLVM bitcode, which nothing on iOS
+  compiles: they can't be loaded.
+- ✅ The SDK, called getter by getter (30,000 calls, `tests/apps/sdk`): services answer as on a phone,
+  and those for hardware that iOS keeps to itself (SIM, USB, NFC, content protection) as on one
+  without it.
 - ⏳ A microG-style replacement for common Google Play Services APIs.
 
 ## ⏳ M6: Performance, phase 2

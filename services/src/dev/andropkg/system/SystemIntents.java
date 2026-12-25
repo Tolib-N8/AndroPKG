@@ -47,8 +47,8 @@ import java.util.function.BooleanSupplier;
  *   MediaStore.createDeleteRequest and the like  a question (MediaRequests)
  *   VIEW_DOWNLOADS                shared storage's Download folder, in Files
  *
- * Photos and the camera are PhotoPicker's, packages PackageInstallerScreen's. ActivityStack pauses the activity that asks and
- * resumes it with the answer, as if a system app's activity had been over it.
+ * Photos and the camera are PhotoPicker's, packages PackageInstallerScreen's, sounds RingtonePicker's. ActivityStack
+ * pauses the activity that asks and resumes it with the answer, as if a system app's activity had been over it.
  */
 final class SystemIntents {
     private static final String TAG = "andropkg";
@@ -92,9 +92,10 @@ final class SystemIntents {
             PRINTER = {PrintManagerImpl.PACKAGE, PrintManagerImpl.PACKAGE + ".ui.PrintActivity", "iOS"},
             MEDIA = {MediaRequests.PACKAGE, "com.android.providers.media.PermissionActivity", "Media"},
             SPEECH = {Speech.PACKAGE, Speech.PACKAGE + ".SpeechActivity", "iOS"},
+            SOUNDS = {RingtonePicker.PACKAGE, RingtonePicker.PACKAGE + ".RingtonePickerActivity", "Sounds"},
             INSTALLER = {"com.android.packageinstaller", "com.android.packageinstaller.InstallStart", "Package installer"};
     private static final List<String[]> APPS =
-            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, CALENDAR, PRINTER, MEDIA, SPEECH, INSTALLER);
+            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, CALENDAR, PRINTER, MEDIA, SPEECH, SOUNDS, INSTALLER);
 
     private static String[] appFor(Intent intent, String type) {
         String a = intent.getAction();
@@ -136,6 +137,7 @@ final class SystemIntents {
         }
         if (PackageInstallerScreen.takes(intent, type)) app = INSTALLER;
         if (Speech.takes(intent)) app = SPEECH;
+        if (RingtonePicker.takes(intent)) app = SOUNDS;
         if (MediaRequests.takes(a)) app = MEDIA;
         if (ContactsProvider.takes(intent, type)) app = CONTACTS;
         if (CalendarProvider.takes(intent, type)) app = CALENDAR;

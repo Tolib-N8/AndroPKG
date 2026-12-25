@@ -64,6 +64,7 @@ void LoadSystemProperties() {
       {"dalvik.vm.heapgrowthlimit", "256m"},
       {"dalvik.vm.heapsize", "512m"},
       {"ro.config.low_ram", "false"},
+      {"gsm.sim.state", "ABSENT"},  // (iOS says nothing of the SIM card)
   };
   for (const auto& [key, value] : kDevice) android::base::SetProperty(key, value);
   for (const auto& [key, value] : image) android::base::SetProperty(key, value);

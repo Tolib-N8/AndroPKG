@@ -188,6 +188,7 @@ jboolean dbg_getMemoryInfoPid(JNIEnv* env, jclass c, jint pid, jobject info) {
 void dbg_getMemInfo(JNIEnv*, jclass, jlongArray) {}
 jlong dbg_minusOne(JNIEnv*, jclass) { return -1; }
 jboolean dbg_false(JNIEnv*, jclass) { return JNI_FALSE; }
+jint dbg_zero(JNIEnv*, jclass) { return 0; }
 
 const JNINativeMethod kDebug[] = {
     M("getNativeHeapSize", "()J", dbg_heapSize),
@@ -202,6 +203,12 @@ const JNINativeMethod kDebug[] = {
     M("getMemInfo", "([J)V", dbg_getMemInfo),
     M("getZramFreeKb", "()J", dbg_minusOne),
     M("isVmapStack", "()Z", dbg_false),
+    // (No binder driver: its counters stay where they start.)
+    M("getBinderSentTransactions", "()I", dbg_zero),
+    M("getBinderReceivedTransactions", "()I", dbg_zero),
+    M("getBinderLocalObjectCount", "()I", dbg_zero),
+    M("getBinderProxyObjectCount", "()I", dbg_zero),
+    M("getBinderDeathObjectCount", "()I", dbg_zero),
 };
 
 }  // namespace

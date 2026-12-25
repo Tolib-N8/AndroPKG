@@ -221,6 +221,7 @@ for want in "java sensors 1 4 2 9 10 11 15 20 3 16 14 6 8w/1 19/1 18/3" "native 
     "timers posix=0,0 ticks ok=1 value=7 left ok=1 stopped=1 | timerfd none=-1,1 woken=1 after ok=1 read=8,1 several=1 | itimer=0 alarms=1 left=1 Alarm clock" \
     "threads count=4000 results=10 once=1 dtors=4 recursive=1 timed out=1" \
     "texts a b o=out.txt o=value flag long300=3 ? rest,file1,file2,-n verbose=1 | getopt a -1 at 2 | glob \[0 g/a1.txt g/a2.txt\] \[0 g/a2.txt g/b.txt\] \[0 g/sub/c.txt\] \[0 g/sub/\] \[-3\] | nftw 0 c.txt:0@1 sub:3@0 | statx 0 dir=1 time=1 | regex 0 6-8 fnmatch=0 | iconv 0 160431 c16 4,-3 d83dde00 back 0,4 1" \
+    "sockets bind=0 again=-1,1 listen=0 name=@andropkg.name connect=0 from=none to=@andropkg.name cred=0,1 fd=1,1! inside gone=-1,1 free=0 | box=0 any=0 of 8 hi same=1 | long bind=0 file=1 connect=0 name=1 closed=-1,1 unlinked=-1,1$" \
     "system ifaddrs=0 loopback=1 v6=1 any=1 host_r=0 127.0.0.1 small=1 mmsg=2,2 one four 4 | ram ok=1 free ok=1 up=1 rss ok=1 cpu ok=1 cpus=1 api=34 target=34 props>5=1 fdsan=sqlite,1234 | vm=4 4242 bad=-1,1 mremap=kept memfd=4 abcd | wait=-1,1 spawn=1 trace=0 tty=-1,1 setuid=0,-1 | logged=2 min=1 info=0 error=1 | tree=3 fenv=1,1 ns=a.bc,1 b64=YWJj long=-1.00 ntohs=3412 wide=Ж-9"; do
   grep -q "\[native\] $want" "$log/native.log" || fail "native: $want" native
 done
@@ -668,19 +669,70 @@ done
 grep -q "host request print file=.*[.]pdf name=Report output=gray landscape=1" "$log/print.log" || fail "print: what the host was told" print
 echo "ok   print checks"
 # The media library: pending items, the trash, favorites, the questions before changes (each kind
-# answered yes, and a deletion refused first), many items at once, scans, thumbnails and covers.
+# answered yes, and a deletion refused first), many items at once, scans, thumbnails and covers, a music
+# app's lists and playlists, every column that MediaStore names, the system's sounds; and once more, for
+# the ids that must have stayed.
+rm -rf build/android-root/data/app/library
 ANDROPKG_TEST_HOST="media=yes|yes|yes|yes|yes||yes" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run library "\[library\] done" $(apk library)
 for want in "pending: \[\] 1 a.png; 1 \[a.png\] 0 64 48$" "observed: yes$" "many: \[a.png b.png c.png\] 2 a renamed$" \
     "renamed: 1 \[a.png b.png d.png\] truefalse$" "not an item: refused$" "write: -1 true$" \
     "trash: -1 true \[d.png\] \[a.png b.png\] \[a.png b.png d.png\] [.]trashed-N-a.png 1 image/png 64 30 days$" \
     "restored: -1 true \[a.png b.png d.png\] \[\] true 0 null$" "favorite: -1 true \[e.png\] 1 0; -1 true \[\]$" \
     "not deleted: 0 false \[a.png d.png e.png\]$" "deleted: -1 true \[d.png\] gone \[d.png\] true$" "scanned: f.png \[d.png f.png\]$" \
-    "picture: 32x24 true$" "video: 106x80 true true$" \
-    "cover: Library tone Library album Library artist 80x80 true 80x80 true 80x80 true$" "cleaned: 2 \[\] 0 true$"; do
+    "picture: 32x24 true$" "film: 2000 320 240 320[^ ]*240 0 Movies$" "video: 106x80 true true$" "lists: \[653\] \[1\] \[1\] \[1\]$" \
+    "playlists: 3\[1 Library tone.2 andropkg other.3 Library tone\] moved true\[1 andropkg other.2 Library tone.3 Library tone\]" \
+    "playlists: .* removed 1 2\[1 andropkg other\] renamed 1\[Andropkg other list\]\[1 Library tone.2 andropkg other\]" \
+    "playlists: .* file Andropkg other list.m3u #EXTM3U.andropkg-library-test.mp3.andropkg other.mp3 foreign Andropkg foreign \[1 andropkg other\]" \
+    "playlists: .* batch 111 left falsefalsefalse\[\]$" "columns: missing$" "ids: kept$" \
+    "system sounds: is_ringtone \[Chimes.*\] is_notification \[Ding.*\] is_alarm \[Beeps.*\] outside \[\]$" \
+    "cover: Library tone Library album Library artist 80x80 true 80x80 true 80x80 true$" "cleaned: 3 \[\] 0 true$"; do
   grep -q "\[library\] $want" "$log/library.log" || fail "library: $want" library
 done
 grep -q "host request media what=delete kind=image count=2 app=Library" "$log/library.log" || fail "library: what the user is asked" library
+ANDROPKG_TEST_HOST="media=yes|yes|yes|yes|yes||yes" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run library-again "\[library\] done" $(apk library)
+grep -q "\[library\] ids: again true kept.png$" "$log/library-again.log" || fail "library: ids that stay" library-again
 echo "ok   library checks"
+# What smaller services say (no SIM card, one keyboard, the app's own screens, folders by their Android names),
+# jobs in namespaces, sockets with names that are no files, content protection that is not there, EGL 1.5's
+# fences, android.media.MediaParser, ringtones.
+rm -rf build/android-root/data/app/answers
+ANDROPKG_TEST_NOTIFICATIONS=1 ANDROPKG_TEST_SCRIPT="wait 60000; exit" run answers "\[answers\] done" $(apk answers)
+for want in "sim: state 1 default -1 data -1 carrier -1 country \[\]\[\] operator \[\] active 0$" "wifi: of 4: 4 3 2 1 0$" \
+    "launcher: dev.andropkg.test.answers/.MainActivity Answers true true other 0 enabled truetruefalse Other 34$" \
+    "me: bucket 10 admin true name true other null full screen true$" "display: hdr 0 false$" "focus: bf39b500 true$" \
+    "keyboard: com.android.inputmethod.latin/.LatinIME true Keyboard 1 \([0-9]*\)/\1 keyboard true voice 0$" \
+    "folders: /data /system true true true true /data true$" \
+    "namespaces: \[start b/7 job 2, start null/7 job 0\] pending null=job 0 a=job 1 b=job 2; a 1 reasons 9 -1 -2; stop b/7 reason 1 left 2 stop null/7 reason 1 0$" \
+    "keychain: null null null true$" "traffic: true true true -1$" \
+    "sockets: second IOException Address already in use, hello truetrue world! end -1 true 5000, quiet IOException Resource temporarily unavailable IOException Connection refused, true closed IOException Connection refused, again$" \
+    "sockets in files: true ! after close IOException Connection refused, too long: bound$" "descriptors: fg 1 the file's text 0$" \
+    "egl: 1 true waited 30f6 status true 30f2 destroyed true error 3000$" \
+    "drm: false \[\] UnsupportedSchemeException false MediaCryptoException old 0 false \[\]$" \
+    "parser: Mp3Parser tracks 1 audio/mpeg 22050 samples 25 to 626 ms; extractor 25 to 626 ms, presentations 0$" \
+    "sounds: 1: 3 true .*, 2: 3 true .*, 4: 2 true .*, played true ended true bytes true$" "shutter: played false$" \
+    "sound picker: com.android.soundpicker, 5 of Default ringtone/None/Ding checked 1 -> 0 -1 Ding, 5 of Default ringtone/None/Ding checked 2 -> 1 -1 silence, 4 of None/Ding/Drop checked 1 -> 2 0 nothing$"; do
+  grep -q "\[answers\] $want" "$log/answers.log" || fail "answers: $want" answers
+done
+echo "ok   answers checks"
+# RenderScript: its own kernels against a calculation in Java, and as groups; memory in all shapes, bitmaps
+# and a Surface; messages, errors, a script that can't be loaded.
+ANDROPKG_TEST_SCRIPT="wait 60000; exit" run renderscript "\[renderscript\] done" $(apk renderscript)
+for want in "create: true same true$" "blur: off by 0 0 0 0 0, in place \[0, 0, 90, 55, 0\]$" "speed: .* fast true$" \
+    "matrix: ff000080 00ff00ff 102030ff, grey 4c4c4c80 969696ff 1d1d1dff, negative 00ffff80 ff00ffff efdfcfff, floats 1.0 1.0019608 1.0 1.5$" \
+    "convolve: off by 0 0 0$" "blend: 00000000 00000000, 80000080 204060ff, 00ff00ff 40400080, 807f00ff 204060ff, 00ff00ff 506030ff, 80000080 10203080, 00800080 40400080, 00000000 1020307f, 007f007f 00000000, 807f00ff 10203080, 00800080 506030ff, 80ff007f 6000607f, 00000080 08100080, 00ff007f 40400000$" \
+    "tables: ef203007 00000001, cube 302010ff 0000ff01$" "histogram: 2 1 1 3 3, red 2 1$" "resize: ff145ac8 ff145ac8 0, slope 50.0 70.0$" \
+    "yuv: ffec4d2c ff9c6391 same truetrue$" "groups: true true true 1$" \
+    "memory: 28 3 color2 at 20, cells 6 0.25 -2, threes \[1.0, 2.0, 3.0, 4.0, 5.0, 6.0\] 7.0 9.0, box 123580, part \[2, 3, 5, 6\] RSIllegalArgumentException, levels true 46, sampler LINEAR 2 null$" \
+    "bitmap: ffff8000 ffff8000, 565 ff00ff00$" "surface: pixel 7,3 is 67$" "messages: 7:12:22, error 3 intrinsic 5: no input" \
+    "own script: android.renderscript.RSRuntimeException: Loading of ScriptC script failed.$" "objects: NullPointerException$" "end: true true again 0$"; do
+  grep -q "\[renderscript\] $want" "$log/renderscript.log" || fail "renderscript: $want" renderscript
+done
+echo "ok   renderscript checks"
+# Every getter of the SDK, on all services and what they give, on views and classes: nothing fails or is null
+# that isn't on a phone, too (tests/apps/sdk has the list).
+ANDROPKG_TEST_CAMERA=1 ANDROPKG_TEST_MIC=1 ANDROPKG_TEST_BLUETOOTH=1 ANDROPKG_TEST_SPEECH=1 ANDROPKG_TEST_CONTACTS="" \
+  ANDROPKG_TEST_CALENDAR="" ANDROPKG_TEST_NOTIFICATIONS=1 ANDROPKG_TEST_SCRIPT="wait 240000; exit" \
+  run sdk "\[sdk\] done: [0-9]* called, 0 null, 0 failed, 0 hung" $(apk sdk)
 # Bluetooth LE with pretend devices: scans (all, first match, batches, an intent), discovery, a bond,
 # a connection with everything a GATT client does, a device that hangs up; a later launch knows the
 # device and stays with it (autoConnect). The app as a device: it advertises a service of its own,
@@ -693,6 +745,7 @@ grep -qE "\[bluetooth\] (WRONG|FAILED)" "$log/bluetooth-again.log" && fail "blue
 for want in "device type=2 bond=10 address true" "discovering true" "broadcast FOUND Pulse 7 rssi=-50" "broadcast BOND_STATE_CHANGED Pulse 7 12" \
     "connected 1 state=2" "service 6e400001-b5a3-f393-e0a9-e50e24dcca9e #[0-9]+ type=0 includes=1" "2a37-0000-1000-8000-00805f9b34fb #[0-9]+ properties=16 2901 2902" \
     "quiet: gatt wrote descriptor 2902 status=0" "broadcast ACL_DISCONNECTED Pulse 7" "server true" \
+    "advertiser true multiple=true le audio=11" \
     "data advertising failed 5" "guest executes true a value that is too long for one packet of the guest" "told 3 status=0" \
     "guest state 0 status=0 now=false" "nobody comes"; do
   grep -qE -- "\[bluetooth\] +(characteristic 0000)?$want" "$log/bluetooth.log" || fail "bluetooth: $want" bluetooth

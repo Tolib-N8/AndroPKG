@@ -49,10 +49,10 @@ the memory of a native app.
 |---|---|
 | **Runtime** | Android 14 ART + libcore on iOS. Machine code compiled ahead of time (dex2oat), nterp assembly interpreter for the rest, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
 | **Framework** | `framework.jar` and `framework-res` in one process. Activities, fragments, services, broadcasts, content providers, settings, accounts, keystore, notifications. |
-| **UI** | Views and Jetpack Compose. Multi-touch with batched history, the iOS keyboard as the input method (autocorrection, dictation, marked text, password and number fields, windows that make room for it), hardware keyboards, mice and trackpads, Apple Pencil, game controllers, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur. |
+| **UI** | Views and Jetpack Compose. Multi-touch with batched history, the iOS keyboard as the input method (autocorrection, dictation, marked text, password and number fields, windows that make room for it), hardware keyboards, mice and trackpads, Apple Pencil, game controllers, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur, RenderScript's built-in kernels. |
 | **Graphics** | Views record display lists (`RenderNode`), and hwui plays what changed through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`: elevation shadows, outlines, ripples, animated vectors and images, hardware layers. GLES 2/3 for NDK and `GLSurfaceView` (with ETC1), frames shown without a copy in memory. `SurfaceView`, `TextureView`, `SurfaceControl` layers, `SurfaceTexture` as an external texture, and `HardwareBuffer`s as EGL images. |
 | **Native code** | Unmodified NDK `.so` files: ELF in Mach-O, bionic ABI on Darwin, TLS, syscall trampolines, libraries built for 4 KB pages relaid out for 16 KB pages. The NDK's media and camera libraries (`AMediaCodec`, `AImageReader`, `ACameraManager`, ...) on the same codecs and cameras as Java's. |
-| **Media** | `MediaCodec`:<br>• AAC, MP3, Opus, Vorbis.<br>• **H.264 and HEVC through VideoToolbox**, zero-copy to the GPU.<br>• Encoders: H.264, HEVC, AAC, Opus.<br><br>`MediaExtractor` for MP4/Ogg, and `MediaPlayer`/`VideoView`.<br><br>**Recording:** `AudioRecord`, `MediaRecorder` and `MediaMuxer` (MP4, 3GP, Ogg).<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** and the old `Camera` API on AVCaptureSession: previews (also as OpenGL textures), YUV analysis, photos. |
+| **Media** | `MediaCodec`:<br>• AAC, MP3, Opus, Vorbis.<br>• **H.264 and HEVC through VideoToolbox**, zero-copy to the GPU.<br>• Encoders: H.264, HEVC, AAC, Opus.<br><br>`MediaExtractor` for MP4/Ogg, and `MediaPlayer`/`VideoView`.<br><br>**Recording:** `AudioRecord`, `MediaRecorder` and `MediaMuxer` (MP4, 3GP, Ogg).<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio, with audio effects, audio focus, calls, headphones and the volume.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** and the old `Camera` API on AVCaptureSession: previews (also as OpenGL textures), YUV analysis, photos. |
 | **Web** | `android.webkit.WebView` on WKWebView: JavaScript bridge, message channels (also through `androidx.webkit`), pages from the APK, requests answered by the app, cookies, downloads, dialogs, new windows, errors, saved history. |
 | **System apps** | Intents for Android's system apps open iOS's screens: links in Safari, browser sign-in (AppAuth, Custom Tabs), the share sheet, Quick Look, Photos, Camera, and the Storage Access Framework on Files. Other iOS apps open a converted app by its links. |
 | **Notifications** | Android's notifications as iOS's: buttons, an answer typed into one, pictures, groups, the badge; they reach the app also after iOS has ended it. |
@@ -60,7 +60,7 @@ the memory of a native app.
 | **Device** | Clipboard, vibration, Face ID (`BiometricPrompt`), location and geocoder, alarms, wake locks, battery, sensors, screen rotation, Bluetooth Low Energy (as a central and as a device), printing and PDFs. |
 | **Speech** | `TextToSpeech` with iOS's voices, `SpeechRecognizer` on iOS's recognizer. |
 | **Personal data** | Contacts, calendars and the media library through Android's providers, each behind iOS's own permission. |
-| **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets, TLS (Conscrypt/BoringSSL). The iPhone's real network state (Wi-Fi, cellular, Low Data Mode), `DownloadManager`, service discovery (`NsdManager`), and installing the APKs that apps download. |
+| **Storage & net** | Android paths mapped into the iOS sandbox. SQLite, SharedPreferences, sockets (Linux's abstract names, too), TLS (Conscrypt/BoringSSL). The iPhone's real network state (Wi-Fi, cellular, Low Data Mode), `DownloadManager`, service discovery (`NsdManager`), and installing the APKs that apps download. |
 | **Getting apps onto the iPhone** | An APK as its own signed iOS app (`scripts/convert-ipa.sh`), or opened on the phone in AndroPkg, a launcher that installs APKs from Files and the share sheet without a computer. |
 
 ### Real apps
@@ -72,8 +72,8 @@ the memory of a native app.
   - video track covers through `TextureView`.
 - **Spotify.** Reaches its first frame in about 2 s and signs in.
 
-A corpus of 43 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
-media, video, camera, recording, system intents, notifications, settings, the network, downloads, service discovery, Bluetooth, contacts, calendars, speech, printing, NDK, GLES, WebView and GPU memory. It runs on every change.
+A corpus of 49 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
+media, video, camera, recording, system intents, notifications, settings, the network, downloads, service discovery, Bluetooth, contacts, calendars, speech, printing, NDK, GLES, WebView and GPU memory, and one of them calls every getter of the Android SDK. It runs on every change.
 
 ## How it works
 

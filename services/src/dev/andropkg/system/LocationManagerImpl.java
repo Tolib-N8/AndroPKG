@@ -74,6 +74,9 @@ final class LocationManagerImpl {
     public String getBestProvider(android.location.Criteria criteria, boolean enabledOnly) {
         return criteria != null && criteria.getAccuracy() == android.location.Criteria.ACCURACY_COARSE ? "network" : "gps";
     }
+    /** (iOS gives places, nothing of the satellites.) */
+    public Object getGnssCapabilities() { return Hidden.callStatic(Hidden.cls("android.location.GnssCapabilities"), "empty"); }
+
     public boolean hasProvider(String provider) { return PROVIDERS.contains(provider); }
     public boolean isProviderEnabledForUser(String provider, int userId) { return PROVIDERS.contains(provider); }
     public boolean isLocationEnabledForUser(int userId) { return true; }

@@ -213,6 +213,11 @@ final class ActiveServices {
     }
 
     int bind(Intent intent, Object connection, long flags) {
+        ServiceInfo keys = MinorServices.KeyChain.service(intent);
+        if (keys != null) {
+            Hidden.call(connection, "connected", new ComponentName(keys.packageName, keys.name), MinorServices.KeyChain.binder(), false);
+            return 1;
+        }
         ServiceInfo speech = AndroPkgSystem.appInfo.packageName.equals(intent.getPackage()) ? null : Speech.service(intent);
         if (speech == null) return bindOwn(intent, connection, flags);
         ComponentName name = new ComponentName(speech.packageName, speech.name);

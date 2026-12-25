@@ -232,7 +232,7 @@ add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media
             ${CMAKE_CURRENT_SOURCE_DIR}/media/container_writer.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_recorder.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/image_core.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/image_reader.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_writer.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_writer.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_natives.cc
             ${CMAKE_CURRENT_SOURCE_DIR}/media/ndk_image.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/ndk_media.cc)
 add_library(andropkg_soundpool OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/soundpool.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm)
@@ -315,10 +315,11 @@ target_link_libraries(andropkg_ndk PRIVATE andropkg_art libandroid_runtime_dylib
 
 # ---- EGL + GLES (runtime/opengl): libandropkg_gl -----------------------------------------------
 # EGL 1.4 (egl.m: OpenGL ES/EAGL on iOS, OpenGL 2.1 as a GLES 2.0 stand-in on macOS) for NDK code
-# (libandropkg_ndk resolves bionic_egl*/bionic_gl* here) and the framework's GL JNI (EGL14, EGL10,
+# (libandropkg_ndk resolves bionic_egl*/bionic_gl* here) and the framework's GL JNI (EGL14, EGL15, EGL10,
 # GLES10-32, GL10, GLUtils), which libandroid_runtime registers at startup through andropkg_register_opengl.
 set(_gljni ${ANDROPKG_AOSP}/frameworks/base/core/jni)
-add_library(andropkg_gljni OBJECT ${_gljni}/android_opengl_EGL14.cpp ${_gljni}/android_opengl_EGLExt.cpp
+add_library(andropkg_gljni OBJECT ${_gljni}/android_opengl_EGL14.cpp ${_gljni}/android_opengl_EGL15.cpp
+  ${_gljni}/android_opengl_EGLExt.cpp
   ${_gljni}/android_opengl_GLES10.cpp ${_gljni}/android_opengl_GLES10Ext.cpp
   ${_gljni}/android_opengl_GLES11.cpp ${_gljni}/android_opengl_GLES11Ext.cpp
   ${_gljni}/android_opengl_GLES20.cpp ${_gljni}/android_opengl_GLES30.cpp

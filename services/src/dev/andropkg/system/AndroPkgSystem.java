@@ -646,6 +646,7 @@ public final class AndroPkgSystem {
         }
 
         public int getCurrentUser$() { return 0; }
+        public boolean isUserRunning(int userId, int flags) { return userId == 0; }
     }
 
     static void schedule(IBinder token, Object callback, Object lifecycle) {
@@ -675,6 +676,8 @@ public final class AndroPkgSystem {
         }
         // Links, sharing, documents -> Safari, the share sheet, Files.
         if (Speech.start(intent, resultTo, resultWho, requestCode, stack)) return 0;
+        if (RingtonePicker.start(intent, resultTo, resultWho, requestCode, stack)) return 0;
+        if (MinorServices.KeyChain.start(intent)) return 0;
         if (SystemIntents.start(intent, type, resultTo, resultWho, requestCode)) return 0;
         // Another installed app (an app store's "Open", getLaunchIntentForPackage): the
         // host switches to it.
@@ -732,6 +735,12 @@ public final class AndroPkgSystem {
         }
 
         public Object getActivityClientController() { return activityClientController; }
+
+        /** How large a picture of itself an app may give the overview: iOS makes its own. */
+        public android.graphics.Point getAppTaskThumbnailSize() {
+            int side = 192 * WindowManagerImpl.display.dpi / 160;
+            return new android.graphics.Point(side, side);
+        }
 
         // ---- the app's task ----
         public Object getTasks(int max, boolean onlyVisible, boolean keepExtras, int display) { return stack.running(max); }
@@ -800,6 +809,7 @@ public final class AndroPkgSystem {
         }
 
         public boolean isTopOfTask(IBinder token) { return stack.isTop(token); }
+        public boolean isActivityStartAllowedOnDisplay(int display, Intent intent, String type, int userId) { return display == 0; }
         public boolean willActivityBeVisible(IBinder token) { return stack.isShown(token); }
 
         // Activity.moveTaskToBack: iOS lets no app do that. It stays, as with BACK on its first
@@ -915,6 +925,12 @@ public final class AndroPkgSystem {
             List<android.content.pm.ResolveInfo> list = query("services", intent, type);
             android.content.pm.ResolveInfo speech = Speech.resolve(intent);
             if (speech != null) list.add(speech);
+            android.content.pm.ServiceInfo keys = MinorServices.KeyChain.service(intent);
+            if (keys != null) {
+                android.content.pm.ResolveInfo r = new android.content.pm.ResolveInfo();
+                r.serviceInfo = keys;
+                list.add(r);
+            }
             return Hidden.newInstance(Hidden.cls("android.content.pm.ParceledListSlice"), list);
         }
 
@@ -1029,6 +1045,20 @@ public final class AndroPkgSystem {
             return Hidden.newInstance(Hidden.cls("android.content.pm.ParceledListSlice"), list);
         }
 
+        public String getPermissionControllerPackageName() { return "com.android.permissioncontroller"; }
+
+        /** (Of an app that cannot be started: one that fails when it is sent.) */
+        public android.content.IntentSender getLaunchIntentSenderForPackage(String pkg, String caller, String feature, int userId) {
+            android.content.Context app = SystemIntents.app();
+            Intent i = app.getPackageManager().getLaunchIntentForPackage(pkg);
+            if (i == null) {
+                i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
+                        .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            return android.app.PendingIntent.getActivity(app, 1, i,
+                    android.app.PendingIntent.FLAG_ONE_SHOT | android.app.PendingIntent.FLAG_IMMUTABLE).getIntentSender();
+        }
+
         public int getComponentEnabledSetting(ComponentName c, int userId) { return 0; }
         public int getApplicationEnabledSetting(String pkg, int userId) { return 0; }
         public String getInstallerPackageName(String pkg) {
@@ -1045,6 +1075,13 @@ public final class AndroPkgSystem {
             return appInfo.packageName.equals(pkg) ? appInfo.uid : -1;
         }
         public String[] getPackagesForUid(int uid) { return new String[] {appInfo.packageName}; }
+        public String getNameForUid(int uid) { return uid == appInfo.uid ? appInfo.packageName : null; }
+        public String[] getNamesForUids(int[] uids) {
+            String[] names = new String[uids.length];
+            for (int i = 0; i < uids.length; i++) names[i] = getNameForUid(uids[i]);
+            return names;
+        }
+        public int getTargetSdkVersion(String pkg) { return appInfo.packageName.equals(pkg) ? appInfo.targetSdkVersion : -1; }
 
         private static <T extends android.content.pm.ComponentInfo> T find(List<T> list, ComponentName c) {
             if (!appInfo.packageName.equals(c.getPackageName())) return null;

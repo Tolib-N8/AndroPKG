@@ -29,6 +29,7 @@ import android.util.Log;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewTreeObserver;
+import android.view.textclassifier.TextClassifier;
 import android.webkit.ConsoleMessage;
 import android.webkit.DownloadListener;
 import android.webkit.RenderProcessGoneDetail;
@@ -131,6 +132,7 @@ public final class WkWebView implements InvocationHandler {
     private WebChromeClient chrome;
     private DownloadListener downloads;
     private WebView.FindListener finds;
+    private TextClassifier classifier;
     @SuppressWarnings("deprecation") private WebView.PictureListener pictures;
     private volatile String url, original, title;
     private volatile int progress = 100;
@@ -203,6 +205,8 @@ public final class WkWebView implements InvocationHandler {
             case "setWebChromeClient": chrome = (WebChromeClient) a[0]; settingsChanged(); return null;
             case "getWebChromeClient": return chrome;
             case "setDownloadListener": downloads = (DownloadListener) a[0]; settingsChanged(); return null;
+            case "setTextClassifier": classifier = (TextClassifier) a[0]; return null;
+            case "getTextClassifier": return classifier != null ? classifier : TextClassifier.NO_OP;
             case "setFindListener": finds = (WebView.FindListener) a[0]; return null;
             case "setPictureListener": pictures = (WebView.PictureListener) a[0]; return null;
             case "loadUrl": load((String) a[0], "GET", a.length > 1 ? (Map<String, String>) a[1] : null, null); return null;

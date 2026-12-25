@@ -1503,6 +1503,7 @@ void RegisterCodecs(JNIEnv* env);  // media_codec.mm
 void RegisterImageReader(JNIEnv* env);  // image_reader.mm
 void RegisterImageWriter(JNIEnv* env);  // image_writer.mm
 void RegisterRecorder(JNIEnv* env);  // media_recorder.mm
+void RegisterMediaNatives(JNIEnv* env);  // media_natives.cc
 }
 
 extern "C" __attribute__((visibility("default"))) int andropkg_media_ready;
@@ -1536,6 +1537,7 @@ extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM* vm, vo
   andropkg_media::RegisterImageReader(env);  // (image_reader.mm)
   andropkg_media::RegisterImageWriter(env);  // (image_writer.mm)
   andropkg_media::RegisterRecorder(env);  // MediaMuxer, MediaRecorder (media_recorder.mm)
+  andropkg_media::RegisterMediaNatives(env);  // (media_natives.cc)
   if (jclass mr = env->FindClass("android/media/MediaMetadataRetriever")) {
     gRetrieverClass = static_cast<jclass>(env->NewGlobalRef(mr));
     env->DeleteLocalRef(mr);

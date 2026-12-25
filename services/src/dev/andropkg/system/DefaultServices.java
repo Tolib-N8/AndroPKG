@@ -9,7 +9,8 @@ import java.util.Map;
  * System services an app may look up that andropkg doesn't implement (yet). Each gets an
  * in-process proxy of its AIDL interface whose methods all return neutral defaults — the same
  * answers a device gives an app without the corresponding hardware or permission, and better
- * than a null binder, which most managers turn into NullPointerExceptions or crashes.
+ * than a null binder, which most managers turn into NullPointerExceptions or crashes. Where
+ * some answers have to be others, MinorServices has them.
  */
 final class DefaultServices {
     private static final String TAG = "andropkg";
@@ -88,6 +89,15 @@ final class DefaultServices {
         {"usb", "android.hardware.usb.IUsbManager"},
         {"wifip2p", "android.net.wifi.p2p.IWifiP2pManager"},
         {"batteryproperties", "android.os.IBatteryPropertiesRegistrar"},
+        {"netpolicy", "android.net.INetworkPolicyManager"},
+        {"ipsec", "android.net.IIpSecService"},
+        {"media_communication", "android.media.IMediaCommunicationService"},
+        {"consumer_ir", "android.hardware.IConsumerIrService"},
+        {"file_integrity", "android.security.IFileIntegrityService"},
+        {"android.security.apc", "android.security.apc.IProtectedConfirmation"},
+        {"device_identifiers", "android.os.IDeviceIdentifiersPolicyService"},
+        {"domain_verification", "android.content.pm.verify.domain.IDomainVerificationManager"},
+        {"healthconnect", "android.health.connect.aidl.IHealthConnectService"},
     };
 
     private static final Map<String, String> BY_NAME = new HashMap<>();
@@ -104,7 +114,8 @@ final class DefaultServices {
         } catch (ClassNotFoundException e) {
             return null;
         }
-        Log.i(TAG, "service \"" + name + "\": defaults only (" + iface + ")");
-        return LocalService.create(iface, new Object());
+        Object impl = MinorServices.of(name);
+        if (impl == null) Log.i(TAG, "service \"" + name + "\": defaults only (" + iface + ")");
+        return LocalService.create(iface, impl != null ? impl : new Object());
     }
 }

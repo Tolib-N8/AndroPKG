@@ -73,6 +73,7 @@ final class BluetoothImpl {
     static native void rssi(String id);
     static native int mtu(String id);
 
+    private static final int NOT_SUPPORTED = 11;  // BluetoothStatusCodes.FEATURE_NOT_SUPPORTED
     private static final int GATT_ERROR = 0x85, CONNECT_TIMEOUT_MS = 30_000, DISCOVERY_MS = 12_000, LOST_AFTER_MS = 10_000;
     private static final String CONFIGURATION = "00002902-0000-1000-8000-00805f9b34fb";
     private static final int KEPT = 200;  // devices remembered past the process
@@ -258,6 +259,11 @@ final class BluetoothImpl {
         public void isOffloadedFilteringSupported(Object receiver) { reply(receiver, true); }
         public void isOffloadedScanBatchingSupported(Object receiver) { reply(receiver, true); }
         public void isMultiAdvertisementSupported(Object receiver) { reply(receiver, true); }
+        // (Headphones are iOS's own business, those with LE Audio, too.)
+        public void isLeAudioSupported(Object receiver) { reply(receiver, NOT_SUPPORTED); }
+        public void isLeAudioBroadcastSourceSupported(Object receiver) { reply(receiver, NOT_SUPPORTED); }
+        public void isLeAudioBroadcastAssistantSupported(Object receiver) { reply(receiver, NOT_SUPPORTED); }
+        public void isDistanceMeasurementSupported(Object attribution, Object receiver) { reply(receiver, NOT_SUPPORTED); }
         public void getNameLengthForAdvertise(Object attribution, Object receiver) {
             reply(receiver, android.os.Build.MODEL.getBytes(StandardCharsets.UTF_8).length);
         }

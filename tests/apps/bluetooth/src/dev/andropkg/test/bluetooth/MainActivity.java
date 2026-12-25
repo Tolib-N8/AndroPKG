@@ -243,7 +243,8 @@ public class MainActivity extends Activity {
 
         BluetoothLeAdvertiser advertiser = adapter.getBluetoothLeAdvertiser();
         AdvertiseSettings settings = new AdvertiseSettings.Builder().setConnectable(true).build();
-        log("advertiser " + (advertiser != null) + " multiple=" + adapter.isMultipleAdvertisementSupported());
+        log("advertiser " + (advertiser != null) + " multiple=" + adapter.isMultipleAdvertisementSupported()
+                + " le audio=" + adapter.isLeAudioSupported());
         advertiser.startAdvertising(settings, new AdvertiseData.Builder().addServiceData(new ParcelUuid(BATTERY), new byte[] {50}).build(),
                 new Advertising("data"));
         expect("data advertising failed 5");

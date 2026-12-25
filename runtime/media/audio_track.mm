@@ -1000,6 +1000,8 @@ const JNINativeMethod kAudioTrack[] = {
 
 // ---- AudioSystem: a device with one speaker output ------------------------------------------
 jint as_sampleRate(JNIEnv*, jclass) { return 48000; }
+/// (What a vendor's audio driver would say of itself: none here, which apps read as an empty string.)
+jstring as_parameters(JNIEnv* env, jclass, jstring) { return env->NewStringUTF(""); }
 jint as_frameCount(JNIEnv*, jclass) { return 960; }
 jint as_outputLatency(JNIEnv*, jclass, jint) { return 40; }
 jint as_maxSampleRate(JNIEnv*, jclass) { return 192000; }
@@ -1036,6 +1038,7 @@ void ap_setup(JNIEnv* env, jobject, jobject weak) {
 jint as_maxIndex(JNIEnv*, jclass, jobject) { return 15; }
 jint as_volumeIndex(JNIEnv*, jclass, jobject, jint) { return 11; }
 const JNINativeMethod kAudioSystem[] = {
+    M("getParameters", "(Ljava/lang/String;)Ljava/lang/String;", as_parameters),
     M("getPrimaryOutputSamplingRate", "()I", as_sampleRate),
     M("getPrimaryOutputFrameCount", "()I", as_frameCount),
     M("getOutputLatency", "(I)I", as_outputLatency),

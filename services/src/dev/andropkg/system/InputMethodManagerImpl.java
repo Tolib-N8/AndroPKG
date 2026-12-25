@@ -1,13 +1,22 @@
 package dev.andropkg.system;
 
+import android.Manifest;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.ResolveInfo;
+import android.content.pm.ServiceInfo;
 import android.os.IBinder;
+import android.os.LocaleList;
 import android.os.ResultReceiver;
 import android.view.WindowManager.LayoutParams;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.InputMethodSubtype;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * com.android.internal.view.IInputMethodManager: what InputMethodManagerService does for the app,
@@ -71,7 +80,7 @@ final class InputMethodManagerImpl {
         Class<?> result = Hidden.cls("com.android.internal.inputmethod.InputBindResult");
         if (info == null) return Hidden.getField(result, "NO_EDITOR");
         return Hidden.newInstance(result, 0 /* SUCCESS_WITH_IME_SESSION */, session, null, null,
-                "dev.andropkg/.HostIme", ++sequence, null, false);
+                KEYBOARD, ++sequence, null, false);
     }
 
     private static android.view.View servedView(Object connection) {
@@ -95,8 +104,46 @@ final class InputMethodManagerImpl {
 
     public int getInputMethodWindowVisibleHeight(Object client) { return WindowManagerImpl.imeShown ? WindowManagerImpl.imeHeight : 0; }
 
-    public List<Object> getInputMethodList(int userId, int directBootAwareness) { return new ArrayList<>(); }
-    public List<Object> getEnabledInputMethodList(int userId) { return new ArrayList<>(); }
+    // The iOS keyboard goes by the name of Android's own one: apps look whether they know the keyboard.
+    static final String KEYBOARD_PACKAGE = "com.android.inputmethod.latin", KEYBOARD = KEYBOARD_PACKAGE + "/.LatinIME";
+
+    private static Object keyboard() {
+        ServiceInfo service = new ServiceInfo();
+        service.packageName = KEYBOARD_PACKAGE;
+        service.name = KEYBOARD_PACKAGE + ".LatinIME";
+        service.exported = true;
+        service.permission = Manifest.permission.BIND_INPUT_METHOD;
+        service.nonLocalizedLabel = "Keyboard";
+        service.applicationInfo = new ApplicationInfo();
+        service.applicationInfo.packageName = KEYBOARD_PACKAGE;
+        service.applicationInfo.flags = ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_INSTALLED;
+        ResolveInfo found = new ResolveInfo();
+        found.serviceInfo = service;
+        return Hidden.newInstance(InputMethodInfo.class, found, false, null, subtypes(), 0, true);
+    }
+
+    /** Its languages: the ones the user has chosen for the phone. */
+    private static List<Object> subtypes() {
+        List<Object> all = new ArrayList<>();
+        LocaleList locales = LocaleList.getDefault();
+        for (int i = 0; i < locales.size(); i++) {
+            Locale l = locales.get(i);
+            all.add(new InputMethodSubtype.InputMethodSubtypeBuilder().setSubtypeId(i + 1).setSubtypeMode("keyboard")
+                    .setSubtypeLocale(l.toString()).setLanguageTag(l.toLanguageTag()).setIsAsciiCapable(true).build());
+        }
+        return all;
+    }
+
+    public List<Object> getInputMethodList(int userId, int directBootAwareness) { return getEnabledInputMethodList(userId); }
+    public List<Object> getEnabledInputMethodList(int userId) {
+        return new ArrayList<>(Collections.singletonList(keyboard()));  // (which apps sort and filter)
+    }
+    public Object getCurrentInputMethodInfoAsUser(int userId) { return keyboard(); }
+    public List<Object> getEnabledInputMethodSubtypeList(String id, boolean implicitly, int userId) {
+        return id == null || KEYBOARD.equals(id) ? subtypes() : new ArrayList<>();
+    }
+    public Object getCurrentInputMethodSubtype(int userId) { return subtypes().get(0); }
+    public Object getLastInputMethodSubtype(int userId) { return subtypes().get(0); }
 
     /** IInputMethodSession: what the framework tells the input method about the editor. */
     static final class Session {
