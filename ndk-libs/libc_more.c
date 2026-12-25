@@ -71,7 +71,6 @@ extern struct l_dirent *bionic_readdir(void *d);
 extern int bionic_closedir(void *d);
 extern int bionic_renameat(int a, const char *p, int b, const char *q);
 extern int bionic_kill(int pid, int s);
-extern int bionic_raise(int s);
 extern int bionic_gettid(void);
 extern int bionic_getpid(void);
 extern uid_t bionic_getuid(void);
@@ -86,7 +85,7 @@ extern char *bionic_strerror(int e);
 typedef struct ndk_timer {
     pthread_mutex_t lock;
     pthread_cond_t changed;
-    int clock, notify, signo, fd, overruns, overruns_told;
+    int clock, notify, signo, tid, fd, overruns, overruns_told;
     int64_t next, interval;  // ns of `clock`; next 0: not armed
     bool dead;
     void (*fn)(uint64_t value);  // (union sigval, by value)
@@ -126,7 +125,7 @@ static void *timer_thread(void *arg) {
             t->next = 0;
         }
         t->overruns_told = (int)(times - 1);
-        int notify = t->notify, signo = t->signo, fd = t->fd;
+        int notify = t->notify, signo = t->signo, tid = t->tid, fd = t->fd;
         if (fd >= 0) {  // (under the lock: closing the descriptor waits)
             ssize_t r;
             uint64_t n = (uint64_t)times;
@@ -135,7 +134,7 @@ static void *timer_thread(void *arg) {
         }
         pthread_mutex_unlock(&t->lock);
         if (notify == 2 && t->fn) t->fn(t->value);           // SIGEV_THREAD
-        else if (notify == 0 || notify == 4) bionic_kill(bionic_getpid(), signo);  // SIGEV_SIGNAL, _THREAD_ID
+        else if (notify == 0 || notify == 4) ndk_send_signal(tid, signo, -2, t->value);  // SIGEV_SIGNAL, _THREAD_ID: SI_TIMER
         pthread_mutex_lock(&t->lock);
     }
     pthread_mutex_unlock(&t->lock);
@@ -193,6 +192,7 @@ NDK_EXPORT int bionic_timer_create(int clock, const struct l_sigevent *e, void *
     t->signo = e ? e->signo : 14;  // SIGALRM
     t->value = e ? e->value : (uint64_t)t;
     t->fn = e && e->notify == 2 ? e->fn : NULL;
+    t->tid = e && e->notify == 4 ? (int)(uintptr_t)e->fn : 0;  // (a union)
     if (start_timer(t)) return -1;
     *id = t;
     return 0;
@@ -1115,17 +1115,6 @@ NDK_EXPORT char *bionic_strsignal(int s) {
 }
 NDK_EXPORT void bionic_psignal(int s, const char *what) { ndk_log(NDK_LOG_WARN, "%s%s%s", what ? what : "", what && *what ? ": " : "", bionic_strsignal(s)); }
 NDK_EXPORT void bionic_psiginfo(const int *info, const char *what) { bionic_psignal(info[0], what); }
-NDK_EXPORT int bionic_tgkill(int pid, int tid, int s) {
-    if (pid != bionic_getpid()) return failing(L_ESRCH);
-    return tid == bionic_gettid() ? bionic_raise(s) : bionic_kill(pid, s);
-}
-NDK_EXPORT int bionic_sigqueue(int pid, int s, uint64_t value) { (void)value; return bionic_kill(pid, s); }
-NDK_EXPORT int bionic_pthread_sigqueue(pthread_t t, int s, uint64_t value) {
-    extern int bionic_pthread_kill(pthread_t t, int s);
-    (void)value;
-    return bionic_pthread_kill(t, s);
-}
-NDK_EXPORT int bionic_killpg(int group, int s) { return group == 0 || group == bionic_getpid() ? bionic_kill(bionic_getpid(), s) : failing(L_ESRCH); }
 NDK_EXPORT int bionic___libc_current_sigrtmin(void) { return 42; }
 NDK_EXPORT int bionic___libc_current_sigrtmax(void) { return 64; }
 
@@ -1276,7 +1265,7 @@ NDK_EXPORT void bionic___android_log_logd_logger(const struct l_log_message *m) 
     __android_log_write(m->priority, m->tag ? m->tag : "native", m->message ? m->message : "");
 }
 NDK_EXPORT void bionic___android_log_stderr_logger(const struct l_log_message *m) {
-    fprintf(stderr, "%c %s: %s\n", "??VDIWEF"[m->priority & 7], m->tag ? m->tag : "", m->message ? m->message : "");
+    fprintf(ndk_std_stream(2), "%c %s: %s\n", "??VDIWEF"[m->priority & 7], m->tag ? m->tag : "", m->message ? m->message : "");
 }
 NDK_EXPORT void bionic___android_log_set_logger(void (*f)(const struct l_log_message *)) { g_logger = f; }
 NDK_EXPORT void bionic___android_log_write_log_message(struct l_log_message *m) {

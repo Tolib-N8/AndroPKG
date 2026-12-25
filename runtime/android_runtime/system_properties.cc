@@ -59,6 +59,12 @@ void LoadSystemProperties() {
       {"ro.debuggable", "0"},
       {"ro.secure", "1"},
       {"ro.zygote", ""},
+      // The heap that the VM is started with (host-app/Sources/main.mm). ActivityManager.getMemoryClass()
+      // is 16 MB without these, and apps size their caches by it.
+      {"dalvik.vm.heapgrowthlimit", "256m"},
+      {"dalvik.vm.heapsize", "512m"},
+      {"ro.config.low_ram", "false"},
+      {"gsm.sim.state", "ABSENT"},  // (iOS says nothing of the SIM card)
   };
   for (const auto& [key, value] : kDevice) android::base::SetProperty(key, value);
   for (const auto& [key, value] : image) android::base::SetProperty(key, value);

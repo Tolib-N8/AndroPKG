@@ -482,11 +482,13 @@ final class PackageInstallerImpl {
             Context app = (Context) Hidden.callStatic(Hidden.cls("android.app.ActivityThread"), "currentApplication");
             if (app != null) {
                 pi = app.getPackageManager().getPackageArchiveInfo(apk.getPath(),
-                        android.content.pm.PackageManager.PackageInfoFlags.of(flags & ~android.content.pm.PackageManager.GET_SIGNATURES));
+                        android.content.pm.PackageManager.PackageInfoFlags.of(flags & ~ParsedPackages.SIGNERS));  // (it would verify it all)
             }
             if (pi != null && pi.applicationInfo != null) {
                 pi.applicationInfo.sourceDir = pi.applicationInfo.publicSourceDir = apk.getPath();
                 pi.applicationInfo.enabled = true;
+                pi.applicationInfo.uid = android.os.Process.FIRST_APPLICATION_UID + 1000 + (pi.packageName.hashCode() & 0xfff);
+                if ((flags & ParsedPackages.SIGNERS) != 0) ParsedPackages.addSigners(pi, ParsedPackages.signers(apk.getPath()), flags);
                 pi.firstInstallTime = pi.lastUpdateTime = apk.lastModified();
             }
         } catch (RuntimeException e) {

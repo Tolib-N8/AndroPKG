@@ -6,6 +6,7 @@
 #include <log/log.h>
 
 int register_android_opengl_jni_EGL14(JNIEnv* env);
+int register_android_opengl_jni_EGL15(JNIEnv* env);
 int register_android_opengl_jni_EGLExt(JNIEnv* env);
 int register_android_opengl_jni_GLES20(JNIEnv* env);
 int register_android_opengl_jni_GLES30(JNIEnv* env);
@@ -27,7 +28,8 @@ extern "C" __attribute__((visibility("default"))) int andropkg_register_opengl(J
     const char* name;
     int (*fn)(JNIEnv*);
   } regs[] = {
-      {"EGL14", register_android_opengl_jni_EGL14},   {"EGLExt", register_android_opengl_jni_EGLExt},
+      {"EGL14", register_android_opengl_jni_EGL14},   {"EGL15", register_android_opengl_jni_EGL15},
+      {"EGLExt", register_android_opengl_jni_EGLExt},
       {"GLES20", register_android_opengl_jni_GLES20}, {"GLES30", register_android_opengl_jni_GLES30},
       {"GLES10", register_android_opengl_jni_GLES10}, {"GLES10Ext", register_android_opengl_jni_GLES10Ext},
       {"GLES11", register_android_opengl_jni_GLES11}, {"GLES11Ext", register_android_opengl_jni_GLES11Ext},

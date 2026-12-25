@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/types.h>
 
 #include "andropkg/loader.h"
@@ -42,7 +43,9 @@ ndk_proc *ndk_current_proc(void);
 void ndk_set_current_proc(ndk_proc *p);
 /// The fd a "process" thread means by 0/1/2 (its pipes), else `fd`.
 int ndk_proc_fd(int fd);
-/// The stream a "process" thread means by stdin/stdout/stderr, else `f`.
+/// The app's stdin, stdout, stderr (libc_stdio.c).
+FILE *ndk_std_stream(int i);
+/// The stream a "process" thread means by one of them, else `f`.
 void *ndk_proc_stream(void *f);
 /// exit() inside a "process": ends that process only. Returns if not in one.
 void ndk_proc_exit(int status);
@@ -66,6 +69,18 @@ void *ndk_trap_stub(const char *name);
 
 // ---- logging -------------------------------------------------------------------------------
 void ndk_log(int prio, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+// The app's audio effects on what AAudio and OpenSL ES play (aaudio.c; runtime/media/audio_effects.h).
+void *ndk_effects_new(int *session, int delay_ms);  // *session 0: a new one; below 0: none
+void ndk_effects_free(void *source);
+void ndk_effects_run(void *source, void *pcm, bool is_float, int channels, int frames, int rate);
+// A stream's place in the audio session (aaudio.c). iOS may silence the app: a call, Siri, an alarm.
+// The stream runs on then, unheard, as on Android: instead of sound(true), take() is called at its pace.
+typedef struct NdkSession NdkSession;
+NdkSession *ndk_session_new(bool (*sound)(void *ctx, bool on), void (*take)(void *ctx), void *ctx, int frames, int rate);
+bool ndk_session_start(NdkSession *s);  // calls sound(true), or take() from now on; false: sound() failed
+void ndk_session_stop(NdkSession *s);   // no call of either follows
+void ndk_session_free(NdkSession *s);
+int ndk_audio_device(bool input);       // the AudioDeviceInfo id in use
 enum { NDK_LOG_DEBUG = 3, NDK_LOG_INFO = 4, NDK_LOG_WARN = 5, NDK_LOG_ERROR = 6 };
 
 // ---- errno (libc_errno.c) ------------------------------------------------------------------
@@ -77,7 +92,16 @@ void ndk_fix_errno(void);
 // ---- virtual kernel files (libc_extra.c) ---------------------------------------------------
 const char *ndk_virtual_file(const char *path, char *buf, size_t n);
 int ndk_virtual_fd(const char *content);
+
+// ---- signals (signals.c) -------------------------------------------------------------------
 int ndk_signal_to_darwin(int linux_signal);
+/// Sends a signal to thread `tid` (0: to the process) with its si_code and si_value: 0 or a Linux errno.
+int ndk_send_signal(int tid, int s, int code, uint64_t value);
+/// The calling thread gets an alternate signal stack if it has none, as bionic gives one to each.
+void ndk_signal_stack(void);
+/// The signals without a Darwin counterpart which the calling thread blocks (Linux's bits).
+uint64_t ndk_blocked_signals(void);
+void ndk_block_signals(uint64_t set);
 
 // ---- eventfd / epoll (libc_net.c): hooks for read/write/close/fcntl -----------------------
 bool ndk_eventfd_read(int fd, void *buf, size_t n, ssize_t *ret);

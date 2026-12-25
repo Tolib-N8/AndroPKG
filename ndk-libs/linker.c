@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "andropkg/tls.h"
 #include "ndk_internal.h"
 
 struct ndk_lib {
@@ -127,14 +128,15 @@ static bool locate(const char *name, const char *near, char *out, size_t cap) {
 
 // ---- symbol resolution ---------------------------------------------------------------------
 
-static void *search_group(ndk_lib *root, const char *name) {
+static void *tls_sym(const apk_image *img, const char *name) { return (void *)apk_image_tls_sym(img, name); }
+static void *search_group(ndk_lib *root, const char *name, void *(*in)(const apk_image *, const char *)) {
     // Breadth-first over root and its dependencies.
     ndk_lib *queue[256];
     size_t head = 0, tail = 0;
     queue[tail++] = root;
     while (head < tail) {
         ndk_lib *l = queue[head++];
-        void *p = apk_image_sym(l->img, name);
+        void *p = in(l->img, name);
         if (p) return p;
         for (size_t i = 0; i < l->ndeps && tail < 256; i++) {
             bool seen = false;
@@ -147,9 +149,10 @@ static void *search_group(ndk_lib *root, const char *name) {
 
 static void *resolve(const apk_image *img, const char *name, const Elf64_Sym *sym, void *ctx) {
     (void)img;
+    if (ELF64_ST_TYPE(sym->st_info) == STT_TLS) return search_group((ndk_lib *)ctx, name, tls_sym);
     void *p = ndk_system_impl(name);
     if (p) return p;
-    p = search_group((ndk_lib *)ctx, name);
+    p = search_group((ndk_lib *)ctx, name, apk_image_sym);
     if (p) return p;
     if (ELF64_ST_BIND(sym->st_info) == STB_WEAK) return NULL;
     int type = ELF64_ST_TYPE(sym->st_info);
@@ -239,7 +242,7 @@ ndk_lib *ndk_load(const char *path_or_name, char *err, size_t errlen) {
     return l;
 }
 
-void *ndk_sym(ndk_lib *lib, const char *name) { return lib ? search_group(lib, name) : NULL; }
+void *ndk_sym(ndk_lib *lib, const char *name) { return lib ? search_group(lib, name, apk_image_sym) : NULL; }
 
 ndk_lib *ndk_load_executable(const char *path, char *err, size_t errlen) {
     lock();
@@ -328,7 +331,7 @@ NDK_EXPORT void *bionic_dlsym(void *handle, const char *symbol) {
             unlock();
         }
     } else {
-        p = search_group((ndk_lib *)handle, symbol);
+        p = search_group((ndk_lib *)handle, symbol, apk_image_sym);
     }
     if (!p) {
         char msg[300];
@@ -422,6 +425,8 @@ NDK_EXPORT int bionic_dl_iterate_phdr(int (*cb)(struct bionic_dl_phdr_info *, si
         info.dlpi_phdr = apk_image_phdr(l->img, &phnum);
         info.dlpi_phnum = (uint16_t)phnum;
         info.dlpi_adds = g_adds;
+        info.dlpi_tls_modid = apk_image_tls(l->img);
+        info.dlpi_tls_data = info.dlpi_tls_modid ? andropkg_tls_address(info.dlpi_tls_modid, 0) : NULL;
         r = cb(&info, sizeof info, data);
     }
     unlock();

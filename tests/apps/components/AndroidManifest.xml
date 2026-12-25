@@ -15,6 +15,26 @@
             <intent-filter>
                 <action android:name="dev.andropkg.test.PING" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="dev.andropkg.test.PING2" />
+                <category android:name="all" />
+            </intent-filter>
         </receiver>
+        <!-- Off until the app switches them on (States.java) -->
+        <activity-alias android:name=".OtherIcon" android:targetActivity=".MainActivity" android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <receiver android:name=".States$OffReceiver" android:enabled="false" android:exported="false">
+            <intent-filter><action android:name="dev.andropkg.test.STATE" /></intent-filter>
+        </receiver>
+        <service android:name=".States$OffService" android:enabled="false" android:exported="false">
+            <intent-filter><action android:name="dev.andropkg.test.STATE" /></intent-filter>
+        </service>
+        <provider android:name=".States$OffProvider" android:enabled="false" android:exported="false"
+            android:authorities="dev.andropkg.test.off" />
     </application>
 </manifest>

@@ -6,9 +6,13 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <stdlib.h>
+#include <unistd.h>
+
+#include <atomic>
 
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColorSpace.h"
+#include "include/core/SkGraphics.h"
 #include "include/core/SkImage.h"
 #include "include/gpu/mtl/GrMtlTypes.h"
 #include "include/core/SkImageInfo.h"
@@ -31,13 +35,20 @@ struct State {
   // Skia acquires the layer's next drawable lazily, when the frame is first flushed, and
   // stores it (retained) here: the slot must outlive the surface's instantiation.
   GrMTLHandle drawable = nullptr;
-  sk_sp<SkSurface> offscreen;  // reused when there is no layer
+  sk_sp<SkSurface> offscreen;  // reused for as long as frames are read back
   CVMetalTextureCacheRef textures = nullptr;  // video frames as Metal textures
+  std::atomic<bool> visible{true};
 };
+
+// HWUI's sizes for a phone's screen (CacheManager::setupCacheLimits): Skia's own are twice as much for the
+// GPU's glyphs (each of up to 4 textures for letters, and for emoji), and 2 MB for all glyphs in memory,
+// which a page of emoji fills.
+constexpr size_t kGlyphTextureBytes = 2 << 20, kFontCacheBytes = 16 << 20;
 
 State& S() {
   static State* s = [] {
     auto* st = new State;
+    SkGraphics::SetFontCacheLimit(kFontCacheBytes);
     if (getenv("ANDROPKG_NO_GPU") != nullptr) return st;  // CPU rendering (raster Skia)
     st->device = MTLCreateSystemDefaultDevice();
     if (st->device == nil) return st;
@@ -46,6 +57,7 @@ State& S() {
     backend.fDevice.retain((__bridge GrMTLHandle)st->device);
     backend.fQueue.retain((__bridge GrMTLHandle)st->queue);
     GrContextOptions options;
+    options.fGlyphCacheTextureMaximumBytes = kGlyphTextureBytes;
     st->context = GrDirectContext::MakeMetal(backend, options);
     return st;
   }();
@@ -56,8 +68,8 @@ State& S() {
 
 bool Enabled() { return S().context != nullptr; }
 
-std::recursive_mutex& Mutex() {
-  static std::recursive_mutex m;
+Lock& Mutex() {
+  static Lock m;
   return m;
 }
 
@@ -88,6 +100,7 @@ SkCanvas* BeginFrame(int width, int height, bool readback) {
   // A frame to keep is composed offscreen: drawables can't be read back (iOS); EndFrame then
   // copies it to the layer.
   if (s.layer != nil && !readback) {
+    s.offscreen.reset();
     SizeLayer(width, height);
     s.frame = SkSurface::MakeFromCAMetalLayer(s.context.get(), (__bridge GrMTLHandle)s.layer,
                                               kTopLeft_GrSurfaceOrigin, 1, kBGRA_8888_SkColorType,
@@ -170,7 +183,7 @@ static id<MTLTexture> WithoutAlpha(id<MTLTexture> t) {
 
 sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer, bool alpha) {
   @autoreleasepool {
-  std::lock_guard<std::recursive_mutex> g(Mutex());
+  std::lock_guard<Lock> g(Mutex());
   State& s = S();
   auto pb = static_cast<CVPixelBufferRef>(pixel_buffer);
   if (!s.context || pb == nullptr || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) return nullptr;
@@ -197,7 +210,7 @@ sk_sp<SkImage> ImageFromPixelBuffer(void* pixel_buffer, bool alpha) {
 
 sk_sp<SkImage> ImageFromSurface(void* io_surface, bool alpha) {
   @autoreleasepool {
-  std::lock_guard<std::recursive_mutex> g(Mutex());
+  std::lock_guard<Lock> g(Mutex());
   State& s = S();
   auto surface = static_cast<IOSurfaceRef>(io_surface);
   if (!s.context || surface == nullptr) return nullptr;
@@ -239,7 +252,7 @@ void WhenDone(std::function<void()> fn) {
 
 sk_sp<SkImage> RasterImageOf(const sk_sp<SkImage>& image) {
   @autoreleasepool {
-  std::lock_guard<std::recursive_mutex> g(Mutex());
+  std::lock_guard<Lock> g(Mutex());
   State& s = S();
   if (!s.context) return nullptr;
   sk_sp<SkImage> raster = image->makeRasterImage();
@@ -274,7 +287,7 @@ struct Buffers::Impl {
 
 Buffers::Buffers() : impl(new Impl) {}
 Buffers::~Buffers() {
-  std::lock_guard<std::recursive_mutex> g(Mutex());
+  std::lock_guard<Lock> g(Mutex());
   impl->Release();
   delete impl;
 }
@@ -321,12 +334,57 @@ sk_sp<SkImage> Buffers::Swap() {
 uint64_t Buffers::Last() const { return impl->last; }
 uint64_t Buffers::BackDrawn() const { return impl->drawn[impl->back]; }
 
+// Everything in the GPU's memory that can be made anew. (Not the windows' buffers, which go with their layers.)
+static void FreeAll(State& s) {
+  s.context->flushAndSubmit(true);
+  s.context->freeGpuResources();
+  s.offscreen.reset();
+  if (s.textures) CVMetalTextureCacheFlush(s.textures, 0);
+}
+
+void Trim(int level) {
+  constexpr int kRunningCritical = 15, kBackground = 40;
+  if (level < kRunningCritical) return;
+  @autoreleasepool {
+  std::lock_guard<Lock> g(Mutex());
+  State& s = S();
+  const bool all = level >= kBackground || !s.visible;
+  if (s.context && all) {
+    FreeAll(s);
+  } else if (s.context) {
+    s.context->flushAndSubmit(true);
+    s.context->purgeUnlockedResources(false);
+    if (s.textures) CVMetalTextureCacheFlush(s.textures, 0);
+  }
+  if (all) {
+    SkGraphics::PurgeAllCaches();
+  } else {
+    SkGraphics::SetFontCacheLimit(kFontCacheBytes / 2);
+    SkGraphics::SetFontCacheLimit(kFontCacheBytes);
+  }
+  }  // @autoreleasepool
+}
+
+void SetVisible(bool visible) {
+  @autoreleasepool {
+  State& s = S();
+  if (s.visible.exchange(visible) == visible || !s.context) return;
+  // (This is the host's main thread, which a thread that draws may be waiting for.)
+  std::unique_lock<Lock> g(Mutex(), std::try_to_lock);
+  for (int i = 0; i < 150 && !g.owns_lock(); i++) {
+    usleep(2000);
+    (void)g.try_lock();
+  }
+  if (g.owns_lock()) FreeAll(s);
+  }  // @autoreleasepool
+}
+
 int64_t AllocatedKB() { return S().device ? (int64_t)(S().device.currentAllocatedSize >> 10) : 0; }
 
 }  // namespace andropkg_gpu
 
 extern "C" __attribute__((visibility("default"))) void andropkg_set_metal_layer(void* layer) {
-  std::lock_guard<std::recursive_mutex> g(andropkg_gpu::Mutex());
+  std::lock_guard<andropkg_gpu::Lock> g(andropkg_gpu::Mutex());
   andropkg_gpu::State& s = andropkg_gpu::S();
   if (!s.context) return;
   s.layer = (__bridge CAMetalLayer*)layer;

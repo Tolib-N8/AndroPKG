@@ -8,8 +8,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
+import android.database.ContentObserver;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.provider.Settings;
 import android.util.Log;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -65,9 +70,57 @@ public class MainActivity extends Activity {
         } catch (PendingIntent.CanceledException e) {
             Log.e(TAG, "pending intent canceled", e);
         }
+        ordered();
+        settings();
+        States.run(this);
         Toast.makeText(this, "hello from components", Toast.LENGTH_SHORT).show();
         if (System.getProperty("andropkg.test.autofinish") != null) {
             getWindow().getDecorView().postDelayed(this::finish, 3000);
+        }
+    }
+
+    private void settings() {
+        getContentResolver().registerContentObserver(Settings.System.getUriFor(Settings.System.SCREEN_OFF_TIMEOUT), false,
+                new ContentObserver(new Handler(Looper.getMainLooper())) {
+                    @Override
+                    public void onChange(boolean self, Uri uri) {
+                        Log.i(TAG, "[components] setting " + uri + " is "
+                                + Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_OFF_TIMEOUT, -1));
+                    }
+                });
+        for (int i = 0; i < 2; i++) Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_OFF_TIMEOUT, 45000);
+    }
+
+    /** One after another by priority, with a result that goes along; the manifest's receiver, of priority 0, too. */
+    private void ordered() {
+        for (int priority : new int[] {-5, 7, 3}) {
+            IntentFilter f = new IntentFilter(PING + "2");
+            f.setPriority(priority);
+            f.addCategory("all");
+            if (priority == 3) f.addCategory("aborted");
+            registerReceiver(new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent i) {
+                    if (priority == 7) {  // (and one that takes its time)
+                        PendingResult r = goAsync();
+                        new Thread(() -> {
+                            r.setResult(r.getResultCode() + 1, r.getResultData() + " 7", null);
+                            r.finish();
+                        }).start();
+                        return;
+                    }
+                    setResult(getResultCode() + 1, getResultData() + " " + priority, null);
+                    if (i.hasCategory("aborted")) abortBroadcast();
+                }
+            }, f, RECEIVER_NOT_EXPORTED);
+        }
+        for (String how : new String[] {"all", "aborted"}) {
+            sendOrderedBroadcast(new Intent(PING + "2").setPackage(getPackageName()).addCategory(how), null, new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent i) {
+                    Log.i(TAG, "[components] ordered, " + how + ": " + getResultCode() + " " + getResultData());
+                }
+            }, null, 40, "from", null);
         }
     }
 

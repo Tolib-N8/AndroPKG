@@ -47,8 +47,8 @@ import java.util.function.BooleanSupplier;
  *   MediaStore.createDeleteRequest and the like  a question (MediaRequests)
  *   VIEW_DOWNLOADS                shared storage's Download folder, in Files
  *
- * Photos and the camera are PhotoPicker's, packages PackageInstallerScreen's. ActivityStack pauses the activity that asks and
- * resumes it with the answer, as if a system app's activity had been over it.
+ * Photos and the camera are PhotoPicker's, packages PackageInstallerScreen's, sounds RingtonePicker's. ActivityStack
+ * pauses the activity that asks and resumes it with the answer, as if a system app's activity had been over it.
  */
 final class SystemIntents {
     private static final String TAG = "andropkg";
@@ -92,9 +92,12 @@ final class SystemIntents {
             PRINTER = {PrintManagerImpl.PACKAGE, PrintManagerImpl.PACKAGE + ".ui.PrintActivity", "iOS"},
             MEDIA = {MediaRequests.PACKAGE, "com.android.providers.media.PermissionActivity", "Media"},
             SPEECH = {Speech.PACKAGE, Speech.PACKAGE + ".SpeechActivity", "iOS"},
-            INSTALLER = {"com.android.packageinstaller", "com.android.packageinstaller.InstallStart", "Package installer"};
+            SOUNDS = {RingtonePicker.PACKAGE, RingtonePicker.PACKAGE + ".RingtonePickerActivity", "Sounds"},
+            INSTALLER = {"com.android.packageinstaller", "com.android.packageinstaller.InstallStart", "Package installer"},
+            SETTINGS = {"com.android.settings", "com.android.settings.Settings", "Settings"};
+    static final String[] HOME = {"com.android.launcher3", "com.android.launcher3.uioverrides.QuickstepLauncher", "Launcher"};
     private static final List<String[]> APPS =
-            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, CALENDAR, PRINTER, MEDIA, SPEECH, INSTALLER);
+            Arrays.asList(BROWSER, SHARE, VIEWER, FILES, DIALER, EMAIL, MESSAGES, MAPS, LINKS, CONTACTS, CALENDAR, PRINTER, MEDIA, SPEECH, SOUNDS, INSTALLER, SETTINGS, HOME);
 
     private static String[] appFor(Intent intent, String type) {
         String a = intent.getAction();
@@ -131,11 +134,16 @@ final class SystemIntents {
             case Intent.ACTION_SENDTO:
                 app = appForLink(scheme, intent, type);
                 break;
+            case Intent.ACTION_MAIN:
+                app = intent.hasCategory(Intent.CATEGORY_HOME) ? HOME : null;
+                break;
             default:
+                if (a.startsWith("android.settings.")) app = SETTINGS;
                 break;
         }
         if (PackageInstallerScreen.takes(intent, type)) app = INSTALLER;
         if (Speech.takes(intent)) app = SPEECH;
+        if (RingtonePicker.takes(intent)) app = SOUNDS;
         if (MediaRequests.takes(a)) app = MEDIA;
         if (ContactsProvider.takes(intent, type)) app = CONTACTS;
         if (CalendarProvider.takes(intent, type)) app = CALENDAR;
@@ -227,6 +235,9 @@ final class SystemIntents {
         }
         return ri;
     }
+
+    /** The home screen: what an app asks for that sends itself to the background. */
+    static boolean isHome(Intent intent) { return appFor(intent, null) == HOME; }
 
     static boolean isBrowserLink(Intent intent) { return appFor(intent, null) == BROWSER; }
 

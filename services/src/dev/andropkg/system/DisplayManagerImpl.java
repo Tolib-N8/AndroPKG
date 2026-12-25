@@ -116,6 +116,20 @@ final class DisplayManagerImpl {
         return Hidden.newInstance(Hidden.cls("android.hardware.display.WifiDisplayStatus"));
     }
 
+    /** The display's outline: all of it (Display.getShape; what the corners cut off is not told). */
+    Object shape() {
+        return Hidden.call(Hidden.callStatic(Hidden.cls("android.view.DisplayShape"), "createDefaultDisplayShape",
+                naturalWidth, naturalHeight, false), "setRotation", rotation);
+    }
+
+    public Object getHdrConversionMode() { return getHdrConversionModeSetting(); }
+    public Object getHdrConversionModeSetting() {
+        return Hidden.newInstance(Hidden.cls("android.hardware.display.HdrConversionMode"), 0 /* HDR_CONVERSION_UNSUPPORTED */);
+    }
+
+    /** What the screen's composer can do by itself: nothing to count on. */
+    public Object getOverlaySupport() { return Hidden.newInstance(Hidden.cls("android.hardware.OverlayProperties"), 0L); }
+
     public Object getDisplayInfo(int displayId) {
         if (displayId != Display.DEFAULT_DISPLAY) return null;
         Object info = Hidden.newInstance(Hidden.cls("android.view.DisplayInfo"));
@@ -138,6 +152,7 @@ final class DisplayManagerImpl {
         set(info, "logicalHeight", height);
         set(info, "rotation", rotation);
         set(info, "displayCutout", cutout);
+        set(info, "displayShape", shape());
         set(info, "modeId", 1);
         set(info, "defaultModeId", 1);
         set(info, "renderFrameRate", refreshRate);
@@ -145,6 +160,8 @@ final class DisplayManagerImpl {
         set(info, "colorMode", 0);
         set(info, "supportedColorModes", new int[] {0});
         set(info, "userDisabledHdrTypes", new int[0]);
+        // (No HDR types: what the app draws is shown as SDR. Nits as on most phones.)
+        set(info, "hdrCapabilities", Hidden.newInstance(Display.HdrCapabilities.class, new int[0], 500f, 500f, 0f));
         set(info, "logicalDensityDpi", dpi);
         set(info, "physicalXDpi", (float) dpi);
         set(info, "physicalYDpi", (float) dpi);

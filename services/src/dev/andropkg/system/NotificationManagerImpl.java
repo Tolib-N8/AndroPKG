@@ -12,6 +12,7 @@ import android.view.WindowManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationChannelGroup;
+import android.app.NotificationManager;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -207,7 +208,7 @@ final class NotificationManagerImpl {
     public boolean areNotificationsEnabled(String pkg) { return HostPermissions.check(HostPermissions.NOTIFICATIONS) == 0; }
     public boolean areNotificationsEnabledForPackage(String pkg, int uid) { return areNotificationsEnabled(pkg); }
     public int getPackageImportance(String pkg) { return areNotificationsEnabled(pkg) ? 3 /* IMPORTANCE_DEFAULT */ : 0; }
-    public boolean canUseFullScreenIntent(Object source) { return false; }
+    public boolean canUseFullScreenIntent(Object source) { return areNotificationsEnabled(null); }
 
     // ---- channels ------------------------------------------------------------------------
     private final Map<String, NotificationChannel> channels = new LinkedHashMap<>();
@@ -319,4 +320,13 @@ final class NotificationManagerImpl {
 
     public boolean onlyHasDefaultChannel(String pkg, int uid) { return false; }
 
+    // ---- do not disturb: iOS keeps it to itself. Off, with Android's own rules for what would get through
+
+    private NotificationManager.Policy policy = new NotificationManager.Policy(
+            NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS | NotificationManager.Policy.PRIORITY_CATEGORY_MEDIA
+                    | NotificationManager.Policy.PRIORITY_CATEGORY_CALLS | NotificationManager.Policy.PRIORITY_CATEGORY_REPEAT_CALLERS,
+            NotificationManager.Policy.PRIORITY_SENDERS_STARRED, NotificationManager.Policy.PRIORITY_SENDERS_STARRED);
+
+    public synchronized NotificationManager.Policy getNotificationPolicy(String pkg) { return policy; }
+    public synchronized NotificationManager.Policy getConsolidatedNotificationPolicy() { return policy; }
 }

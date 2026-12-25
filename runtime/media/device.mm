@@ -19,6 +19,9 @@
 #include <jni.h>
 
 #include <dlfcn.h>
+#include <net/if.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
 
 #include <atomic>
 #include <errno.h>
@@ -30,6 +33,7 @@
 #include <vector>
 
 #include "host_permissions.h"
+#include "objc_log.h"
 
 namespace {
 
@@ -290,7 +294,7 @@ void d_vibrate(JNIEnv* env, jclass, jint device, jfloatArray jevents, jfloat loo
       h.player = nil;
       CHHapticPattern* pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&error];
       if (!pattern || ![h.engine startAndReturnError:&error]) {
-        NSLog(@"andropkg: vibration: %@", error.localizedDescription);
+        ALog(@"vibration: %@", error.localizedDescription);
         return;
       }
       h.player = [h.engine createAdvancedPlayerWithPattern:pattern error:&error];
@@ -528,7 +532,7 @@ void Geocoded(int id, NSArray<NSArray<NSString*>*>* places, std::vector<double> 
   }
 }
 - (void)locationManager:(CLLocationManager*)m didFailWithError:(NSError*)error {
-  NSLog(@"andropkg: location: %@", error.localizedDescription);
+  ALog(@"location: %@", error.localizedDescription);
 }
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager*)m {
   if (_asking < 0 || m.authorizationStatus == kCLAuthorizationStatusNotDetermined) return;
@@ -546,7 +550,7 @@ NSArray<NSString*>* Place(CLPlacemark* m, NSString* name, NSString* city, NSStri
             m.country ?: country ?: @"", m.ISOcountryCode ?: code ?: @"", full ?: @"" ];
 }
 void OnPlaces(int id, NSArray<CLPlacemark*>* marks, NSError* error) {
-  if (error) NSLog(@"andropkg: geocoder: %@", error.localizedDescription);
+  if (error) ALog(@"geocoder: %@", error.localizedDescription);
   NSMutableArray* places = [NSMutableArray array];
   std::vector<double> points;
   for (CLPlacemark* m in marks) {
@@ -557,7 +561,7 @@ void OnPlaces(int id, NSArray<CLPlacemark*>* marks, NSError* error) {
   Geocoded(id, places, points);
 }
 API_AVAILABLE(ios(26.0)) void OnMapItems(int id, NSArray<MKMapItem*>* items, NSError* error) {
-  if (error) NSLog(@"andropkg: geocoder: %@", error.localizedDescription);
+  if (error) ALog(@"geocoder: %@", error.localizedDescription);
   NSMutableArray* places = [NSMutableArray array];
   std::vector<double> points;
   for (MKMapItem* i in items) {
@@ -713,9 +717,64 @@ void d_geocode(JNIEnv* env, jclass, jint id, jdouble lat, jdouble lon, jstring j
   });
 }
 
+// ---- the network's counters -----------------------------------------------------------------------
+
+struct Traffic {
+  int64_t all[4] = {}, mobile[4] = {};  // bytes in, packets in, bytes out, packets out
+};
+
+// Of Wi-Fi (and cables) and the mobile network; what a VPN takes goes through these too.
+Traffic CountTraffic() {
+  Traffic t;
+  // (iOS's SDK is without <net/route.h>, and getifaddrs' counters have 32 bits.)
+  constexpr int kInterfaces2 = 6 /* NET_RT_IFLIST2 */, kInfo2 = 0x12 /* RTM_IFINFO2 */;
+  int what[] = {CTL_NET, PF_ROUTE, 0, 0, kInterfaces2, 0};
+  size_t size = 0;
+  if (sysctl(what, 6, nullptr, &size, nullptr, 0) != 0) return t;
+  std::vector<char> list(size += size / 8);
+  if (sysctl(what, 6, list.data(), &size, nullptr, 0) != 0) return t;
+  for (size_t at = 0; at + sizeof(if_msghdr) <= size;) {
+    if_msghdr head;
+    memcpy(&head, &list[at], sizeof head);
+    if (head.ifm_msglen == 0) break;
+    if (head.ifm_type == kInfo2 && at + sizeof(if_msghdr2) <= size) {
+      if_msghdr2 m;
+      memcpy(&m, &list[at], sizeof m);
+      char name[IF_NAMESIZE] = "";
+      if_indextoname(m.ifm_index, name);
+      const bool mobile = strncmp(name, "pdp_ip", 6) == 0;
+      if (mobile || strncmp(name, "en", 2) == 0) {
+        const int64_t n[4] = {(int64_t)m.ifm_data.ifi_ibytes, (int64_t)m.ifm_data.ifi_ipackets,
+                              (int64_t)m.ifm_data.ifi_obytes, (int64_t)m.ifm_data.ifi_opackets};
+        for (int i = 0; i < 4; i++) {
+          t.all[i] += n[i];
+          if (mobile) t.mobile[i] += n[i];
+        }
+      }
+    }
+    at += head.ifm_msglen;
+  }
+  return t;
+}
+
+Traffic gTrafficAtStart;
+
+jlongArray d_traffic(JNIEnv* env, jclass, jboolean since_start) {
+  const Traffic t = CountTraffic();
+  jlong n[8];
+  for (int i = 0; i < 4; i++) {
+    n[i] = t.all[i] - (since_start ? gTrafficAtStart.all[i] : 0);
+    n[4 + i] = t.mobile[i] - (since_start ? gTrafficAtStart.mobile[i] : 0);
+  }
+  jlongArray a = env->NewLongArray(8);
+  env->SetLongArrayRegion(a, 0, 8, n);
+  return a;
+}
+
 #define M(name, sig, fn) \
   { const_cast<char*>(name), const_cast<char*>(sig), reinterpret_cast<void*>(fn) }
 const JNINativeMethod kMethods[] = {
+    M("traffic", "(Z)[J", d_traffic),
     M("clipCount", "()I", d_clipCount),
     M("clipKinds", "()I", d_clipKinds),
     M("clipText", "(Z)Ljava/lang/String;", d_clipText),
@@ -753,6 +812,7 @@ void andropkg_bind_device(JNIEnv* env, jclass c) {
   gCall.clip = env->GetStaticMethodID(c, "onClipChanged", "()V");
   env->GetJavaVM(&gVm);
   gDevice = static_cast<jclass>(env->NewGlobalRef(c));
+  gTrafficAtStart = CountTraffic();
 #if TARGET_OS_IPHONE
   if (Pretend()) return;
   [NSNotificationCenter.defaultCenter addObserverForName:UIPasteboardChangedNotification object:nil queue:nil

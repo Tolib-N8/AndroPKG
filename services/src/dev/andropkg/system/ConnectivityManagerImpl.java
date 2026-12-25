@@ -364,6 +364,8 @@ final class ConnectivityManagerImpl {
     void watch(Runnable r) { watchers.add(r); }
     synchronized boolean connected() { return now.type >= 0; }
     synchronized boolean cellular() { return now.type == ConnectivityManager.TYPE_MOBILE; }
+    /** TelephonyManager.NETWORK_TYPE_* of the cellular network in use (0: none is). */
+    synchronized int mobileType() { return subtype(now); }
     synchronized boolean metered() { return now.type >= 0 && (now.metered || now.low); }
     /** Whether the network now does for a job (JobInfo.getRequiredNetwork). */
     synchronized boolean satisfies(NetworkRequest r) {
@@ -422,6 +424,7 @@ final class ConnectivityManagerImpl {
         State s = n == null ? null : state(n);
         return s == null ? null : copy(s.link);
     }
+    public synchronized boolean isDefaultNetworkActive() { return now.type >= 0; }
     public LinkProperties getActiveLinkProperties() { return getLinkProperties(getActiveNetwork()); }
     public LinkProperties getLinkPropertiesForType(int type) { return getLinkProperties(getNetworkForType(type)); }
     public boolean isActiveNetworkMetered() { return metered(); }
@@ -479,6 +482,12 @@ final class ConnectivityManagerImpl {
             }
         }
         public List<Object> getScanResults(String pkg, String featureId) { return new ArrayList<>(); }
+        /** 0 (hardly any) to 4: Android's limits. */
+        public int calculateSignalLevel(int rssi) {
+            int level = 0;
+            for (int least : new int[] {-88, -77, -66, -55}) if (rssi >= least) level++;
+            return level;
+        }
         public boolean is5GHzBandSupported() { return true; }
         public boolean is24GHzBandSupported() { return true; }
         public boolean isWifiStandardSupported(int standard) { return standard >= 1 && standard <= 6; }

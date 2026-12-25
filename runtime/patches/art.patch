@@ -706,7 +706,7 @@ index f816890..5b7fbe8 100644
    // the program if MR does not match the value stored in the art::Thread
    // object.
 diff --git a/dex2oat/dex2oat.cc b/dex2oat/dex2oat.cc
-index 6c71372..1c8dd95 100644
+index 6c71372..5737d5b 100644
 --- a/dex2oat/dex2oat.cc
 +++ b/dex2oat/dex2oat.cc
 @@ -73,6 +73,7 @@
@@ -717,7 +717,42 @@ index 6c71372..1c8dd95 100644
  #include "dex/descriptors_names.h"
  #include "dex/dex_file-inl.h"
  #include "dex/dex_file_loader.h"
-@@ -1466,6 +1467,49 @@ class Dex2Oat final {
+@@ -222,6 +223,14 @@ static void UsageErrorV(const char* fmt, va_list ap) {
+   LOG(ERROR) << error;
+ }
+ 
++#if defined(ANDROPKG)
++// andropkg: whether the compiler runs in the app (andropkg_dex2oat() at the end of this file). The
++// process goes on afterwards, with another runtime: this one is then brought down in an orderly way.
++static bool gAndropkgInProcess = false;
++#else
++static constexpr bool gAndropkgInProcess = false;
++#endif
++
+ static void UsageError(const char* fmt, ...) {
+   va_list ap;
+   va_start(ap, fmt);
+@@ -556,7 +565,8 @@ class Dex2Oat final {
+     // the runtime.
+     LogCompletionTime();
+ 
+-    if (!kIsDebugBuild && !(kRunningOnMemoryTool && kMemoryToolDetectsLeaks)) {
++    if (!gAndropkgInProcess &&
++        !kIsDebugBuild && !(kRunningOnMemoryTool && kMemoryToolDetectsLeaks)) {
+       // We want to just exit on non-debug builds, not bringing the runtime down
+       // in an orderly fashion. So release the following fields.
+       if (!compiler_options_->GetDumpStats()) {
+@@ -1049,7 +1059,8 @@ class Dex2Oat final {
+     if (android::base::GetProperty("ro.hardware", "") == "microdroid") {
+       android::base::SetAborter(Runtime::Abort);
+     } else {
+-      InitLogging(argv, Runtime::Abort);
++      // (andropkg: in another program's process its name stays the tag of the messages.)
++      InitLogging(gAndropkgInProcess ? nullptr : argv, Runtime::Abort);
+     }
+ 
+     compiler_options_.reset(new CompilerOptions());
+@@ -1466,6 +1477,49 @@ class Dex2Oat final {
      compiler_options_->image_classes_ = std::move(image_classes);
    }
  
@@ -767,7 +802,7 @@ index 6c71372..1c8dd95 100644
    // Set up the environment for compilation. Includes starting the runtime and loading/opening the
    // boot class path.
    dex2oat::ReturnCode Setup() {
-@@ -1561,6 +1605,11 @@ class Dex2Oat final {
+@@ -1561,6 +1615,11 @@ class Dex2Oat final {
        // Note: Runtime acquires ownership of these dex files.
        runtime_options.Set(RuntimeArgumentMap::BootClassPathDexList, &opened_dex_files_);
      }
@@ -779,7 +814,7 @@ index 6c71372..1c8dd95 100644
      if (!CreateRuntime(std::move(runtime_options))) {
        return dex2oat::ReturnCode::kCreateRuntime;
      }
-@@ -1653,8 +1702,18 @@ class Dex2Oat final {
+@@ -1653,8 +1712,18 @@ class Dex2Oat final {
      } else {
        if (CompilerFilter::DependsOnImageChecksum(original_compiler_filter)) {
          TimingLogger::ScopedTiming t3("Loading image checksum", timings_);
@@ -798,7 +833,7 @@ index 6c71372..1c8dd95 100644
          ArrayRef<ImageSpace* const> image_spaces(runtime->GetHeap()->GetBootImageSpaces());
          key_value_store_->Put(
              OatHeader::kBootClassPathChecksumsKey,
-@@ -1961,7 +2020,7 @@ class Dex2Oat final {
+@@ -1961,7 +2030,7 @@ class Dex2Oat final {
      ClassLinker* const class_linker = Runtime::Current()->GetClassLinker();
  
      jobject class_loader = nullptr;
@@ -807,7 +842,21 @@ index 6c71372..1c8dd95 100644
        class_loader =
            class_loader_context_->CreateClassLoader(compiler_options_->GetDexFilesForOatFile());
      }
-@@ -2995,6 +3054,10 @@ class Dex2Oat final {
+@@ -2769,6 +2838,13 @@ class Dex2Oat final {
+ 
+     // Initialize maps for unstarted runtime. This needs to be here, as running clinits needs this
+     // set up.
++#if defined(ANDROPKG)
++    // (The tables of an earlier compilation in this process are of a runtime that is gone.)
++    static bool unstarted_runtime_initialized = false;
++    if (std::exchange(unstarted_runtime_initialized, true)) {
++      interpreter::UnstartedRuntime::Reinitialize();
++    } else  // NOLINT
++#endif
+     interpreter::UnstartedRuntime::Initialize();
+ 
+     Thread* self = Thread::Current();
+@@ -2995,6 +3071,10 @@ class Dex2Oat final {
    std::vector<MemMap> opened_dex_files_maps_;
    std::vector<std::unique_ptr<const DexFile>> opened_dex_files_;
  
@@ -818,11 +867,48 @@ index 6c71372..1c8dd95 100644
    bool avoid_storing_invocation_;
    android::base::unique_fd invocation_file_;
    std::string swap_file_name_;
+@@ -3230,6 +3310,14 @@ static dex2oat::ReturnCode Dex2oat(int argc, char** argv) {
+ }
+ }  // namespace art
+ 
++#if defined(ANDROPKG)
++// andropkg: compiles in this process, which has no runtime at the time (runtime/aot/compiler.cc).
++extern "C" int andropkg_dex2oat(int argc, char** argv) {
++  art::gAndropkgInProcess = true;
++  return static_cast<int>(art::Dex2oat(argc, argv));
++}
++#endif
++
+ int main(int argc, char** argv) {
+   int result = static_cast<int>(art::Dex2oat(argc, argv));
+   // Everything was done, do an explicit exit here to avoid running Runtime destructors that take
 diff --git a/dex2oat/driver/compiler_driver.cc b/dex2oat/driver/compiler_driver.cc
-index 23bbe14..1faa796 100644
+index 23bbe14..2c9a17b 100644
 --- a/dex2oat/driver/compiler_driver.cc
 +++ b/dex2oat/driver/compiler_driver.cc
-@@ -476,7 +476,14 @@ static void CompileMethodQuick(
+@@ -22,6 +22,7 @@
+ #include <malloc.h>  // For mallinfo
+ #endif
+ 
++#include <atomic>
+ #include <string_view>
+ #include <vector>
+ 
+@@ -91,6 +92,13 @@
+ 
+ namespace art {
+ 
++#if defined(ANDROPKG)
++// andropkg: how many classes have been resolved, verified and compiled so far, for the app that waits
++// for the compiler (runtime/aot/compiler.cc).
++std::atomic<uint32_t> gAndropkgClassesDone[3];
++static size_t gAndropkgPhase = 0;
++#endif
++
+ static constexpr bool kTimeCompileMethod = !kIsDebugBuild;
+ 
+ // Print additional info during profile guided compilation.
+@@ -476,7 +484,14 @@ static void CompileMethodQuick(
      if ((access_flags & kAccNative) != 0) {
        // Are we extracting only and have support for generic JNI down calls?
        const CompilerOptions& compiler_options = driver->GetCompilerOptions();
@@ -838,6 +924,46 @@ index 23bbe14..1faa796 100644
            InstructionSetHasGenericJniStub(compiler_options.GetInstructionSet())) {
          // Leaving this empty will trigger the generic JNI version
        } else {
+@@ -559,6 +574,9 @@ static void CompileMethodQuick(
+ void CompilerDriver::Resolve(jobject class_loader,
+                              const std::vector<const DexFile*>& dex_files,
+                              TimingLogger* timings) {
++#if defined(ANDROPKG)
++  gAndropkgPhase = 0;
++#endif
+   // Resolution allocates classes and needs to run single-threaded to be deterministic.
+   bool force_determinism = GetCompilerOptions().IsForceDeterminism();
+   ThreadPool* resolve_thread_pool = force_determinism
+@@ -1511,6 +1529,9 @@ class ParallelCompilationManager {
+         }
+         fn_(index);
+         self->AssertNoPendingException();
++#if defined(ANDROPKG)
++        gAndropkgClassesDone[gAndropkgPhase].fetch_add(1, std::memory_order_relaxed);
++#endif
+       }
+     }
+ 
+@@ -1800,6 +1821,9 @@ bool CompilerDriver::FastVerify(jobject jclass_loader,
+ void CompilerDriver::Verify(jobject jclass_loader,
+                             const std::vector<const DexFile*>& dex_files,
+                             TimingLogger* timings) {
++#if defined(ANDROPKG)
++  gAndropkgPhase = 1;
++#endif
+   if (FastVerify(jclass_loader, dex_files, timings)) {
+     return;
+   }
+@@ -2650,6 +2674,9 @@ static void CompileDexFile(CompilerDriver* driver,
+ void CompilerDriver::Compile(jobject class_loader,
+                              const std::vector<const DexFile*>& dex_files,
+                              TimingLogger* timings) {
++#if defined(ANDROPKG)
++  gAndropkgPhase = 2;
++#endif
+   if (kDebugProfileGuidedCompilation) {
+     const ProfileCompilationInfo* profile_compilation_info =
+         GetCompilerOptions().GetProfileCompilationInfo();
 diff --git a/dex2oat/linker/oat_writer.cc b/dex2oat/linker/oat_writer.cc
 index 63d2a42..ce6242b 100644
 --- a/dex2oat/linker/oat_writer.cc
@@ -925,20 +1051,22 @@ index 4103154..fccc469 100644
  // TODO: Kernels for arm and x86 in both, 32-bit and 64-bit modes use 512 entries per page-table
  // page. Find a way to confirm that in userspace.
 diff --git a/libartbase/base/mem_map.cc b/libartbase/base/mem_map.cc
-index 04c11ed..a66be30 100644
+index 04c11ed..3f9a277 100644
 --- a/libartbase/base/mem_map.cc
 +++ b/libartbase/base/mem_map.cc
-@@ -15,6 +15,9 @@
+@@ -15,6 +15,11 @@
   */
  
  #include "mem_map.h"
 +#if defined(__APPLE__)
++#include <mach/vm_statistics.h>
++
 +#include "andropkg/ref_arena.h"
 +#endif
  
  #include <inttypes.h>
  #include <stdlib.h>
-@@ -146,6 +149,16 @@ static uintptr_t GenerateNextMemPos() {
+@@ -146,6 +151,16 @@ static uintptr_t GenerateNextMemPos() {
  
  // Initialize linear scan to random position.
  uintptr_t MemMap::next_mem_pos_ = GenerateNextMemPos();
@@ -955,7 +1083,7 @@ index 04c11ed..a66be30 100644
  #endif
  
  // Return true if the address range is contained in a single memory map by either reading
-@@ -261,11 +274,17 @@ void* MemMap::TryMemMapLow4GB(void* ptr,
+@@ -261,11 +276,17 @@ void* MemMap::TryMemMapLow4GB(void* ptr,
                                      int flags,
                                      int fd,
                                      off_t offset) {
@@ -974,7 +1102,7 @@ index 04c11ed..a66be30 100644
        TargetMUnmap(actual, page_aligned_byte_count);
        actual = MAP_FAILED;
      }
-@@ -364,6 +383,16 @@ MemMap MemMap::MapAnonymous(const char* name,
+@@ -364,6 +385,16 @@ MemMap MemMap::MapAnonymous(const char* name,
      }
      return Invalid();
    }
@@ -991,7 +1119,35 @@ index 04c11ed..a66be30 100644
    if (!CheckMapRequest(addr, actual, page_aligned_byte_count, error_msg)) {
      return Invalid();
    }
-@@ -1019,6 +1048,9 @@ void MemMap::Init() {
+@@ -839,8 +870,27 @@ void MemMap::ReleaseReservedMemory(size_t byte_count) {
+   }
+ }
+ 
++#if defined(__APPLE__)
++// andropkg: Apple's madvise() neither zeroes pages nor gives them back. New ones in their place do both,
++// in one step: other threads see the old ones or the new ones. That takes about 2 us, and later a page
++// fault for each page that is used again, so memset() is better for less than this many bytes.
++static constexpr size_t kMinNewPages = 256 * KB;
++
++static bool NewPages(void* begin, size_t size, int prot) {
++  return size >= kMinNewPages &&
++         IsAligned<kPageSize>(begin) &&
++         mmap(begin, size, prot, MAP_PRIVATE | MAP_ANON | MAP_FIXED, VM_MAKE_TAG(VM_MEMORY_JAVA), 0) == begin;
++}
++#endif
++
+ void MemMap::MadviseDontNeedAndZero() {
+   if (base_begin_ != nullptr || base_size_ != 0) {
++#if defined(__APPLE__)
++    if (!NewPages(base_begin_, base_size_, prot_)) {
++      memset(base_begin_, 0, base_size_);
++    }
++    return;
++#endif
+     if (!kMadviseZeroes) {
+       memset(base_begin_, 0, base_size_);
+     }
+@@ -1019,6 +1069,9 @@ void MemMap::Init() {
    gMaps = new Maps;
  
    TargetMMapInit();
@@ -1001,7 +1157,7 @@ index 04c11ed..a66be30 100644
  }
  
  bool MemMap::IsInitialized() { return mem_maps_lock_ != nullptr; }
-@@ -1071,7 +1103,10 @@ void* MemMap::MapInternalArtLow4GBAllocator(size_t length,
+@@ -1071,7 +1124,10 @@ void* MemMap::MapInternalArtLow4GBAllocator(size_t length,
    bool first_run = true;
  
    std::lock_guard<std::mutex> mu(*mem_maps_lock_);
@@ -1013,7 +1169,7 @@ index 04c11ed..a66be30 100644
      // Use gMaps as an optimization to skip over large maps.
      // Find the first map which is address > ptr.
      auto it = gMaps->upper_bound(reinterpret_cast<void*>(ptr));
-@@ -1102,11 +1137,11 @@ void* MemMap::MapInternalArtLow4GBAllocator(size_t length,
+@@ -1102,11 +1158,11 @@ void* MemMap::MapInternalArtLow4GBAllocator(size_t length,
        return actual;
      }
  
@@ -1027,7 +1183,7 @@ index 04c11ed..a66be30 100644
          first_run = false;
          continue;
        } else {
-@@ -1119,6 +1154,11 @@ void* MemMap::MapInternalArtLow4GBAllocator(size_t length,
+@@ -1119,6 +1175,11 @@ void* MemMap::MapInternalArtLow4GBAllocator(size_t length,
  
      // Check pages are free.
      bool safe = true;
@@ -1039,7 +1195,7 @@ index 04c11ed..a66be30 100644
      for (tail_ptr = ptr; tail_ptr < ptr + length; tail_ptr += kPageSize) {
        if (msync(reinterpret_cast<void*>(tail_ptr), kPageSize, 0) == 0) {
          safe = false;
-@@ -1127,6 +1167,7 @@ void* MemMap::MapInternalArtLow4GBAllocator(size_t length,
+@@ -1127,6 +1188,7 @@ void* MemMap::MapInternalArtLow4GBAllocator(size_t length,
          DCHECK_EQ(errno, ENOMEM);
        }
      }
@@ -1047,7 +1203,7 @@ index 04c11ed..a66be30 100644
  
      next_mem_pos_ = tail_ptr;  // update early, as we break out when we found and mapped a region
  
-@@ -1163,11 +1204,21 @@ void* MemMap::MapInternal(void* addr,
+@@ -1163,11 +1225,21 @@ void* MemMap::MapInternal(void* addr,
  #ifdef __LP64__
    // When requesting low_4g memory and having an expectation, the requested range should fit into
    // 4GB.
@@ -1069,7 +1225,7 @@ index 04c11ed..a66be30 100644
      LOG(ERROR) << "The requested address space (" << addr << ", "
                 << reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(addr) + length)
                 << ") cannot fit in low_4gb";
-@@ -1182,6 +1233,30 @@ void* MemMap::MapInternal(void* addr,
+@@ -1182,6 +1254,30 @@ void* MemMap::MapInternal(void* addr,
    // 1) It is doubtful that MAP_32BIT on x86_64 is doing the right job for us
    void* actual = MAP_FAILED;
  #if USE_ART_LOW_4G_ALLOCATOR
@@ -1100,7 +1256,7 @@ index 04c11ed..a66be30 100644
    // MAP_32BIT only available on x86_64.
    if (low_4gb && addr == nullptr) {
      // The linear-scan allocator has an issue when executable pages are denied (e.g., by selinux
-@@ -1196,6 +1271,10 @@ void* MemMap::MapInternal(void* addr,
+@@ -1196,6 +1292,10 @@ void* MemMap::MapInternal(void* addr,
      if (actual == MAP_FAILED) {
        return MAP_FAILED;
      }
@@ -1111,22 +1267,47 @@ index 04c11ed..a66be30 100644
  
      // See if we need to remap with the executable bit now.
      if (orig_prot != prot_non_exec) {
+@@ -1254,6 +1354,13 @@ void ZeroAndReleasePages(void* address, size_t length) {
+   uint8_t* const mem_end = mem_begin + length;
+   uint8_t* const page_begin = AlignUp(mem_begin, kPageSize);
+   uint8_t* const page_end = AlignDown(mem_end, kPageSize);
++#if defined(__APPLE__)
++  if (page_begin < page_end && NewPages(page_begin, page_end - page_begin, PROT_READ | PROT_WRITE)) {
++    std::fill(mem_begin, page_begin, 0);
++    std::fill(page_end, mem_end, 0);
++    return;
++  }
++#endif
+   if (!kMadviseZeroes || page_begin >= page_end) {
+     // No possible area to madvise.
+     std::fill(mem_begin, mem_end, 0);
 diff --git a/libartbase/base/mem_map_unix.cc b/libartbase/base/mem_map_unix.cc
-index ac854df..d38da76 100644
+index ac854df..648b164 100644
 --- a/libartbase/base/mem_map_unix.cc
 +++ b/libartbase/base/mem_map_unix.cc
-@@ -16,6 +16,10 @@
+@@ -16,6 +16,12 @@
  
  #include "mem_map.h"
  
 +#if defined(__APPLE__)
++#include <mach/vm_statistics.h>
++
 +#include "andropkg/ref_arena.h"
 +#endif
 +
  #include "mman.h"
  
  namespace art {
-@@ -29,6 +33,13 @@ void* MemMap::TargetMMap(void* start, size_t len, int prot, int flags, int fd, o
+@@ -25,10 +31,22 @@ void MemMap::TargetMMapInit() {
+ }
+ 
+ void* MemMap::TargetMMap(void* start, size_t len, int prot, int flags, int fd, off_t fd_off) {
++#if defined(__APPLE__)
++  if (fd == -1 && (flags & MAP_ANON) != 0) {
++    fd = VM_MAKE_TAG(VM_MEMORY_JAVA);  // andropkg: how vmmap and Instruments call it
++  }
++#endif
+   return mmap(start, len, prot, flags, fd, fd_off);
  }
  
  int MemMap::TargetMUnmap(void* start, size_t len) {
@@ -1192,10 +1373,10 @@ index f311f09..63524fc 100644
  #endif
  
 diff --git a/libnativeloader/native_loader.cpp b/libnativeloader/native_loader.cpp
-index 2deb5ef..d6b3407 100644
+index 2deb5ef..e07eb31 100644
 --- a/libnativeloader/native_loader.cpp
 +++ b/libnativeloader/native_loader.cpp
-@@ -311,6 +311,27 @@ void* OpenNativeLibrary(JNIEnv* env, int32_t target_sdk_version, const char* pat
+@@ -311,6 +311,32 @@ void* OpenNativeLibrary(JNIEnv* env, int32_t target_sdk_version, const char* pat
      if (handle != nullptr) {
        return handle;
      }
@@ -1212,6 +1393,11 @@ index 2deb5ef..d6b3407 100644
 +        base = name.substr(0, name.size() - 6);  // System.mapLibraryName() on Darwin
 +      }
 +      if (!base.empty()) {
++        // (libandroid_runtime has some of them in itself: builtin_libraries.cc. The handle is of
++        // a library that is there anyway, and has no JNI_OnLoad.)
++        using LoadBuiltin = int (*)(JNIEnv*, const char*);
++        auto load = reinterpret_cast<LoadBuiltin>(dlsym(RTLD_DEFAULT, "andropkg_load_builtin_library"));
++        if (load != nullptr && load(env, base.c_str())) return dlopen("@rpath/libart.dylib", RTLD_NOW);
 +        std::string dylib = "@rpath/" + base + ".dylib";
 +        handle = dlopen(dylib.c_str(), RTLD_NOW);
 +        if (handle != nullptr) {
@@ -2042,8 +2228,22 @@ index a3c1f3b..acb07bc 100644
    if (VLOG_IS_ON(signals)) {
      PrintSignalInfo(VLOG_STREAM(signals) << "Handling SIGBUS fault:\n", info);
    }
+diff --git a/runtime/gc/accounting/atomic_stack.h b/runtime/gc/accounting/atomic_stack.h
+index a90a319..78a2ca7 100644
+--- a/runtime/gc/accounting/atomic_stack.h
++++ b/runtime/gc/accounting/atomic_stack.h
+@@ -299,7 +299,9 @@ class AtomicStack {
+     CHECK(addr != nullptr);
+     debug_is_sorted_ = true;
+     begin_ = reinterpret_cast<StackReference<T>*>(addr);
++#if !defined(ANDROPKG)  // (New memory is zero. Touching it all takes 14 ms and 70 MB when the heap is created.)
+     Reset();
++#endif
+   }
+ 
+   // Name of the mark stack.
 diff --git a/runtime/gc/heap.cc b/runtime/gc/heap.cc
-index f27bddb..bb8f6c3 100644
+index f27bddb..921c183 100644
 --- a/runtime/gc/heap.cc
 +++ b/runtime/gc/heap.cc
 @@ -15,6 +15,9 @@
@@ -2056,7 +2256,17 @@ index f27bddb..bb8f6c3 100644
  
  #include <limits>
  #include "android-base/thread_annotations.h"
-@@ -707,8 +710,13 @@ Heap::Heap(size_t initial_size,
+@@ -448,6 +451,9 @@ Heap::Heap(size_t initial_size,
+   const bool is_zygote = runtime->IsZygote();
+   if (!is_zygote) {
+     // Background compaction is currently not supported for command line runs.
++#if defined(ANDROPKG)  // (There is no zygote here, and this is an app that goes to the background.)
++    if (background_collector_type_ != kCollectorTypeCCBackground)
++#endif
+     if (background_collector_type_ != foreground_collector_type_) {
+       VLOG(heap) << "Disabling background compaction for non zygote";
+       background_collector_type_ = foreground_collector_type_;
+@@ -707,8 +713,13 @@ Heap::Heap(size_t initial_size,
    // Start at 4 KB, we can be sure there are no spaces mapped this low since the address range is
    // reserved by the kernel.
    static constexpr size_t kMinHeapAddress = 4 * KB;
@@ -2070,6 +2280,34 @@ index f27bddb..bb8f6c3 100644
    CHECK(card_table_.get() != nullptr) << "Failed to create card table";
    if (foreground_collector_type_ == kCollectorTypeCC && kUseTableLookupReadBarrier) {
      rb_table_.reset(new accounting::ReadBarrierTable());
+@@ -1538,6 +1549,7 @@ void Heap::ThrowOutOfMemoryError(Thread* self, size_t byte_count, AllocatorType
+ void Heap::DoPendingCollectorTransition() {
+   CollectorType desired_collector_type = desired_collector_type_;
+ 
++#if !defined(ANDROPKG)  // (iOS ends large apps in the background first; and this one may just have dropped its caches)
+   if (collector_type_ == kCollectorTypeCC || collector_type_ == kCollectorTypeCMC) {
+     // App's allocations (since last GC) more than the threshold then do TransitionGC
+     // when the app was in background. If not then don't do TransitionGC.
+@@ -1553,6 +1565,7 @@ void Heap::DoPendingCollectorTransition() {
+       return;
+     }
+   }
++#endif
+ 
+   // Launch homogeneous space compaction if it is desired.
+   if (desired_collector_type == kCollectorTypeHomogeneousSpaceCompact) {
+@@ -3955,6 +3968,11 @@ class Heap::CollectorTransitionTask : public HeapTask {
+   void Run(Thread* self) override {
+     gc::Heap* heap = Runtime::Current()->GetHeap();
+     heap->DoPendingCollectorTransition();
++#if defined(ANDROPKG)
++    if (heap->region_space_ != nullptr && !CareAboutPauseTimes()) {
++      heap->region_space_->ReleaseFreeRegions();
++    }
++#endif
+     heap->ClearPendingCollectorTransition(self);
+   }
+ };
 diff --git a/runtime/gc/space/image_space.cc b/runtime/gc/space/image_space.cc
 index 13966d8..86c2064 100644
 --- a/runtime/gc/space/image_space.cc
@@ -2132,6 +2370,109 @@ index 1a85456..7fd0240 100644
  class ImageSpace : public MemMapSpace {
   public:
    SpaceType GetType() const override {
+diff --git a/runtime/gc/space/region_space.cc b/runtime/gc/space/region_space.cc
+index 60141d6..d7732d9 100644
+--- a/runtime/gc/space/region_space.cc
++++ b/runtime/gc/space/region_space.cc
+@@ -400,6 +400,22 @@ static void ZeroAndProtectRegion(uint8_t* begin, uint8_t* end) {
+   }
+ }
+ 
++#if defined(ANDROPKG)
++void RegionSpace::ReleaseFreeRegions() {
++  // (With the lock held, as a free region can be allocated: this is for the background.)
++  MutexLock mu(Thread::Current(), region_lock_);
++  for (size_t i = 0; i < num_regions_; ++i) {
++    const size_t first = i;
++    while (i < num_regions_ && regions_[i].IsFree()) {
++      ++i;
++    }
++    if (i != first) {
++      ZeroAndReleasePages(regions_[first].Begin(), (i - first) * kRegionSize);
++    }
++  }
++}
++#endif
++
+ void RegionSpace::ClearFromSpace(/* out */ uint64_t* cleared_bytes,
+                                  /* out */ uint64_t* cleared_objects,
+                                  const bool clear_bitmap) {
+@@ -415,6 +431,14 @@ void RegionSpace::ClearFromSpace(/* out */ uint64_t* cleared_bytes,
+   // the lock and loop over the regions to clear the from-space regions and make
+   // them availabe for allocation.
+   std::deque<std::pair<uint8_t*, uint8_t*>> madvise_list;
++#if defined(ANDROPKG)
++  // andropkg: the free regions at the lowest addresses are the next to be used (AllocateRegion()). As
++  // many of them as an app allocates between two collections keep their pages, which is faster than
++  // new ones; the others' go back to iOS. In the background all do: iOS ends large apps there first.
++  size_t regions_to_keep =
++      Runtime::Current()->InJankPerceptibleProcessState() ? 16 * MB / kRegionSize : 0u;
++  uint8_t* keep_end = Begin();
++#endif
+   // Gather memory ranges that need to be madvised.
+   {
+     MutexLock mu(Thread::Current(), region_lock_);
+@@ -432,7 +456,18 @@ void RegionSpace::ClearFromSpace(/* out */ uint64_t* cleared_bytes,
+     // (see b/62194020).
+     uint8_t* clear_block_begin = nullptr;
+     uint8_t* clear_block_end = nullptr;
++#if defined(ANDROPKG)
++    auto keep = [&regions_to_keep, &keep_end] (Region* r) {
++      if (regions_to_keep != 0u) {
++        --regions_to_keep;
++        keep_end = r->End();
++      }
++    };
++    auto expand_madvise_range = [&madvise_list, &clear_block_begin, &clear_block_end, &keep] (Region* r) {
++      keep(r);
++#else
+     auto expand_madvise_range = [&madvise_list, &clear_block_begin, &clear_block_end] (Region* r) {
++#endif
+       if (clear_block_end != r->Begin()) {
+         if (clear_block_begin != nullptr) {
+           DCHECK(clear_block_end != nullptr);
+@@ -450,6 +485,11 @@ void RegionSpace::ClearFromSpace(/* out */ uint64_t* cleared_bytes,
+       if (kCheckLiveBytesAgainstRegionBitmap) {
+         CheckLiveBytesAgainstRegionBitmap(r);
+       }
++#if defined(ANDROPKG)
++      if (r->IsFree()) {
++        keep(r);
++      }
++#endif
+       if (r->IsInFromSpace()) {
+         expand_madvise_range(r);
+       } else if (r->IsInUnevacFromSpace()) {
+@@ -483,7 +523,13 @@ void RegionSpace::ClearFromSpace(/* out */ uint64_t* cleared_bytes,
+   // Madvise the memory ranges.
+   uint64_t start_time = NanoTime();
+   for (const auto &iter : madvise_list) {
++#if defined(ANDROPKG)
++    uint8_t* const middle = std::clamp(keep_end, iter.first, iter.second);
++    memset(iter.first, 0, middle - iter.first);
++    ZeroAndReleasePages(middle, iter.second - middle);
++#else
+     ZeroAndProtectRegion(iter.first, iter.second);
++#endif
+   }
+   madvise_time_ += NanoTime() - start_time;
+ 
+diff --git a/runtime/gc/space/region_space.h b/runtime/gc/space/region_space.h
+index 27b9e9c..5256bdd 100644
+--- a/runtime/gc/space/region_space.h
++++ b/runtime/gc/space/region_space.h
+@@ -316,6 +316,11 @@ class RegionSpace final : public ContinuousMemMapAllocSpace {
+                       const bool clear_bitmap)
+       REQUIRES(!region_lock_);
+ 
++#if defined(ANDROPKG)
++  // Gives the pages of the free regions that ClearFromSpace() has kept back to iOS.
++  void ReleaseFreeRegions() REQUIRES(!region_lock_);
++#endif
++
+   void AddLiveBytes(mirror::Object* ref, size_t alloc_size) {
+     Region* reg = RefToRegionUnlocked(ref);
+     reg->AddLiveBytes(alloc_size);
 diff --git a/runtime/gc/space/space.cc b/runtime/gc/space/space.cc
 index cae9ce8..0c70798 100644
 --- a/runtime/gc/space/space.cc
@@ -4167,6 +4508,57 @@ index 6b1934c..f004983 100644
    tlsPtr_.exception = new_exception.Ptr();
  }
  
+diff --git a/runtime/thread_linux.cc b/runtime/thread_linux.cc
+index afce796..502eda9 100644
+--- a/runtime/thread_linux.cc
++++ b/runtime/thread_linux.cc
+@@ -36,16 +36,30 @@ static void SigAltStack(stack_t* new_stack, stack_t* old_stack) {
+ static constexpr int kHostAltSigStackSize =
+     32 * KB < MINSIGSTKSZ ? MINSIGSTKSZ : 32 * KB;
+ 
++#if defined(__APPLE__)
++static thread_local uint8_t* tls_own_alt_stack = nullptr;  // andropkg: what this thread is to free
++#endif
++
+ void Thread::SetUpAlternateSignalStack() {
+   // Create and set an alternate signal stack.
+ #ifdef ART_TARGET_ANDROID
+   LOG(FATAL) << "Invalid use of alternate signal stack on Android";
+ #endif
+   stack_t ss;
++#if defined(__APPLE__)
++  // andropkg: native code may have given the thread one before it was attached (Go, whose handlers
++  // look for it at their own addresses).
++  if (sigaltstack(nullptr, &ss) == 0 && (ss.ss_flags & SS_DISABLE) == 0) {
++    return;
++  }
++#endif
+   ss.ss_sp = new uint8_t[kHostAltSigStackSize];
+   ss.ss_size = kHostAltSigStackSize;
+   ss.ss_flags = 0;
+   CHECK(ss.ss_sp != nullptr);
++#if defined(__APPLE__)
++  tls_own_alt_stack = reinterpret_cast<uint8_t*>(ss.ss_sp);
++#endif
+   SigAltStack(&ss, nullptr);
+ 
+   // Double-check that it worked.
+@@ -59,6 +73,15 @@ void Thread::TearDownAlternateSignalStack() {
+   stack_t ss;
+   SigAltStack(nullptr, &ss);
+   uint8_t* allocated_signal_stack = reinterpret_cast<uint8_t*>(ss.ss_sp);
++#if defined(__APPLE__)
++  // andropkg: not ART's own, or native code has set another since.
++  if (allocated_signal_stack != tls_own_alt_stack) {
++    delete[] tls_own_alt_stack;
++    tls_own_alt_stack = nullptr;
++    return;
++  }
++  tls_own_alt_stack = nullptr;
++#endif
+ 
+   // Tell the kernel to stop using it.
+   ss.ss_sp = nullptr;
 diff --git a/runtime/thread_list.cc b/runtime/thread_list.cc
 index d98415f..ece7cf7 100644
 --- a/runtime/thread_list.cc

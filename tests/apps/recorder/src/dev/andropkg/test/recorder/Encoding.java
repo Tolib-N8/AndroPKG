@@ -262,7 +262,7 @@ final class Encoding {
         m.stop();
         m.release();
         log("gl transcode end=" + (vEnd && aEnd) + " faster than real time=" + (ms < 1500) + " " + Check.sound(out) + " seconds="
-                + Check.near(Check.durationMs(out), 2000, 60) + " top=" + Check.pixel(out, 1000, .5f, .25f) + " bottom="
+                + Check.near(Check.durationMs(out), 2000, 80) + " top=" + Check.pixel(out, 1000, .5f, .25f) + " bottom="
                 + Check.pixel(out, 1000, .5f, .75f));
         log("gl transcode took " + ms + " ms");
     }

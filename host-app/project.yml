@@ -99,6 +99,11 @@ targets:
         embed: true
         codeSign: true
         link: false
+      # ART's compiler, opened by the launcher (Sources/Compiler.mm).
+      - framework: ../build/runtime-ios/libandropkg_compiler.dylib
+        embed: true
+        codeSign: true
+        link: false
       - framework: ../build/runtime-ios/libframework-connectivity-jni.dylib
         embed: true
         codeSign: true

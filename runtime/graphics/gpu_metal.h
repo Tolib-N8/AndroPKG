@@ -9,6 +9,7 @@
 // One GrDirectContext serves the process; it is not thread-safe, so every use holds Mutex().
 #pragma once
 
+#include <pthread.h>
 #include <stdint.h>
 
 #include <functional>
@@ -28,7 +29,28 @@ bool Enabled();
 
 /// Held for every use of the context and of GPU surfaces (recursive: lockCanvas holds it until
 /// unlockCanvasAndPost, which composes).
-std::recursive_mutex& Mutex();
+/// Recursive, and first come, first served: a thread that draws one frame of an animation after the
+/// other would take it again before another that waits for it is awake.
+class Lock {
+ public:
+  Lock() {
+    pthread_mutexattr_t how;
+    pthread_mutexattr_init(&how);
+    pthread_mutexattr_settype(&how, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutexattr_setpolicy_np(&how, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
+    pthread_mutex_init(&mutex_, &how);
+    pthread_mutexattr_destroy(&how);
+  }
+  Lock(const Lock&) = delete;
+  Lock& operator=(const Lock&) = delete;
+  void lock() { pthread_mutex_lock(&mutex_); }
+  bool try_lock() { return pthread_mutex_trylock(&mutex_) == 0; }
+  void unlock() { pthread_mutex_unlock(&mutex_); }
+
+ private:
+  pthread_mutex_t mutex_;
+};
+Lock& Mutex();
 
 GrDirectContext* Context();
 
@@ -59,6 +81,14 @@ void WhenDone(std::function<void()> fn);
 // A raster copy of a GPU image (for a canvas in memory), under the GPU lock and an autorelease
 // pool: the readback's Metal objects are autoreleased, and ART threads have no pool of their own.
 sk_sp<SkImage> RasterImageOf(const sk_sp<SkImage>& image);
+
+/// Gives memory back, as HWUI does at a level of ComponentCallbacks2.TRIM_MEMORY_*; all of what can be
+/// made anew while the app is in the background.
+void Trim(int level);
+
+/// iOS lets no app use the GPU in the background, and pictures given to it there come out damaged. Gone:
+/// what it was given is finished, and what it holds is let go of. Back: likewise with what came since.
+void SetVisible(bool visible);
 
 /// The Metal device's allocated memory (diagnostics).
 int64_t AllocatedKB();

@@ -78,6 +78,9 @@ typedef void (*SlotCallback)(void *caller, void *context);
 
 typedef struct {  // a PCM buffer queue player or recorder
     AudioQueueRef queue;       // (player)
+    void *effects;             // (player)
+    NdkSession *session;       // (player)
+    void *unheard;             // (player) a buffer that iOS does not let sound
     void *_Atomic mic;         // (recorder) while it records
     uint32_t channels, bits;
     bool isFloat;
@@ -97,6 +100,7 @@ typedef struct {  // a PCM buffer queue player or recorder
     bool muted;
     uint64_t framesPlayed;
     uint32_t rate;
+    uint32_t config[3];  // SLAndroidConfigurationItf's: the recording preset, the stream type, the performance mode
 } Player;
 
 enum { KIND_ENGINE, KIND_OUTPUTMIX, KIND_PLAYER, KIND_RECORDER };
@@ -188,9 +192,8 @@ static SLresult obj_GetInterface(const void *self, SLInterfaceID iid, void *out)
 }
 
 // ---- the player's queue ----------------------------------------------------------------------
-static void player_fill(Object *o, AudioQueueBufferRef buf) {
+static void player_take(Object *o, uint8_t *dst) {
     Player *p = &o->player;
-    uint8_t *dst = buf->mAudioData;
     uint32_t want = p->bufBytes, got = 0;
     SlotCallback cbs[64];
     void *self = &o->bqItf;
@@ -216,15 +219,31 @@ static void player_fill(Object *o, AudioQueueBufferRef buf) {
     void *ctx = p->bqContext;
     pthread_mutex_unlock(&p->lock);
     if (got < want) memset(dst + got, 0, want - got);
-    buf->mAudioDataByteSize = want;
+    if (p->isFloat || p->bits == 16)
+        ndk_effects_run(p->effects, dst, p->isFloat, (int)p->channels, (int)(want / p->frameBytes), (int)p->rate);
     for (int i = 0; i < ncb; i++) cbs[i](self, ctx);  // outside the lock: it enqueues
+}
+
+static void player_fill(Object *o, AudioQueueBufferRef buf) {
+    player_take(o, buf->mAudioData);
+    buf->mAudioDataByteSize = o->player.bufBytes;
+    AudioQueueEnqueueBuffer(o->player.queue, buf, 0, NULL);
 }
 
 static void player_output(void *user, AudioQueueRef q, AudioQueueBufferRef buf) {
     Object *o = user;
-    if (o->state != SL_OBJECT_STATE_REALIZED) return;
-    player_fill(o, buf);
-    AudioQueueEnqueueBuffer(q, buf, 0, NULL);
+    if (o->state == SL_OBJECT_STATE_REALIZED) player_fill(o, buf);
+}
+
+static void player_unheard(void *ctx) {
+    Object *o = ctx;
+    if (atomic_load(&o->player.playState) == SL_PLAYSTATE_PLAYING) player_take(o, o->player.unheard);
+}
+
+static bool player_sound(void *ctx, bool on) {
+    Player *p = &((Object *)ctx)->player;
+    if (!on) return AudioQueuePause(p->queue) == noErr;
+    return atomic_load(&p->playState) != SL_PLAYSTATE_PLAYING || AudioQueueStart(p->queue, NULL) == noErr;
 }
 
 // ---- SLPlayItf ---------------------------------------------------------------------------------
@@ -235,16 +254,15 @@ static SLresult play_SetPlayState(const void *self, SLuint32 state) {
     if (state == old) return SL_RESULT_SUCCESS;
     if (state == SL_PLAYSTATE_PLAYING) {
         if (old == SL_PLAYSTATE_STOPPED) {
-            for (int i = 0; i < 3; i++) {
-                player_fill(o, p->bufs[i]);
-                AudioQueueEnqueueBuffer(p->queue, p->bufs[i], 0, NULL);
-            }
+            for (int i = 0; i < 3; i++) player_fill(o, p->bufs[i]);
         }
-        if (AudioQueueStart(p->queue, NULL) != noErr) return SL_RESULT_RESOURCE_ERROR;
+        if (!ndk_session_start(p->session)) return SL_RESULT_RESOURCE_ERROR;
     } else if (state == SL_PLAYSTATE_PAUSED) {
         AudioQueuePause(p->queue);
+        ndk_session_stop(p->session);
     } else if (state == SL_PLAYSTATE_STOPPED) {
         AudioQueueStop(p->queue, true);
+        ndk_session_stop(p->session);
         pthread_mutex_lock(&p->lock);
         p->framesPlayed = 0;
         p->offset = 0;  // (the queued buffers stay: Clear() drops them)
@@ -354,8 +372,10 @@ static SLresult rec_SetRecordState(const void *self, SLuint32 state) {
         }
         return SL_RESULT_SUCCESS;
     }
-    void *(*open)(int, int, int, MicFn, void *) = dlsym(RTLD_DEFAULT, "andropkg_mic_open");
-    void *mic = open ? open((int)p->rate, (int)p->channels, (int)p->rate / 100, recorder_input, o) : NULL;
+    static const int kSources[] = {0, 1, 5, 6, 7, 9};  // SL_ANDROID_RECORDING_PRESET_* as MediaRecorder.AudioSource
+    int source = p->config[0] < sizeof kSources / sizeof *kSources ? kSources[p->config[0]] : 0;
+    void *(*open)(int, int, int, int, int, MicFn, void *) = dlsym(RTLD_DEFAULT, "andropkg_mic_open");
+    void *mic = open ? open((int)p->rate, (int)p->channels, (int)p->rate / 100, source, 0, recorder_input, o) : NULL;
     if (!mic) {
         atomic_store(&p->playState, old);
         return SL_RESULT_RESOURCE_ERROR;
@@ -472,11 +492,11 @@ static const struct { void *f[9]; } kVolumeVt = {{vol_SetVolumeLevel, vol_GetVol
                                                   vol_IsEnabledStereoPosition, vol_SetStereoPosition,
                                                   vol_GetStereoPosition}};
 
-// ---- SLOutputMixItf, SLEffectSendItf, SLAndroidConfigurationItf (accepted, no effect) --------
+// ---- SLOutputMixItf, SLEffectSendItf (accepted, no effect) ---------------------------------------
 static SLresult ok_any(void) { return SL_RESULT_SUCCESS; }
 static SLresult mix_GetDestinationOutputDeviceIDs(const void *self, int32_t *n, SLuint32 *ids) {
     if (n) {
-        if (ids && *n > 0) ids[0] = 1;
+        if (ids && *n > 0) ids[0] = (SLuint32)ndk_audio_device(false);
         *n = 1;
     }
     return SL_RESULT_SUCCESS;
@@ -496,11 +516,29 @@ static SLresult effect_GetSendLevel(const void *self, const void *aux, int16_t *
 }
 static const struct { void *f[6]; } kEffectSendVt = {{ok_any, effect_IsEnabled, ok_any, effect_GetLevel, ok_any,
                                                       effect_GetSendLevel}};
+
+// ---- SLAndroidConfigurationItf -----------------------------------------------------------------
+static uint32_t *config_of(const void *self, const char *key) {
+    static const char *const kKeys[] = {"androidRecordingPreset", "androidPlaybackStreamType", "androidPerformanceMode"};
+    for (int i = 0; key && i < 3; i++) if (!strcmp(key, kKeys[i])) return &FROM(configItf, self)->player.config[i];
+    return NULL;
+}
+static SLresult config_Set(const void *self, const char *key, const void *value, SLuint32 size) {
+    uint32_t *to = config_of(self, key);
+    if (!to || !value || size < sizeof *to) return SL_RESULT_PARAMETER_INVALID;
+    memcpy(to, value, sizeof *to);
+    return SL_RESULT_SUCCESS;
+}
 static SLresult config_Get(const void *self, const char *key, SLuint32 *size, void *value) {
-    return SL_RESULT_PARAMETER_INVALID;
+    const uint32_t *from = config_of(self, key);
+    if (!from || !size) return SL_RESULT_PARAMETER_INVALID;
+    if (value && *size < sizeof *from) return SL_RESULT_PARAMETER_INVALID;
+    if (value) memcpy(value, from, sizeof *from);
+    *size = sizeof *from;
+    return SL_RESULT_SUCCESS;
 }
 static SLresult config_Acquire(const void *self, SLuint32 type, void *out) { return SL_RESULT_FEATURE_UNSUPPORTED; }
-static const struct { void *f[4]; } kConfigVt = {{ok_any, config_Get, config_Acquire, ok_any}};
+static const struct { void *f[4]; } kConfigVt = {{config_Set, config_Get, config_Acquire, ok_any}};
 
 // ---- realize / destroy -----------------------------------------------------------------------
 static SLresult obj_Realize(const void *self, SLboolean async) {
@@ -521,8 +559,11 @@ static void obj_Destroy(const void *self) {
     Object *o = FROM(objectItf, self);
     if (o->kind == KIND_PLAYER && o->player.queue) {
         o->state = SL_OBJECT_STATE_UNREALIZED;
+        ndk_session_free(o->player.session);
         AudioQueueStop(o->player.queue, true);
         AudioQueueDispose(o->player.queue, true);
+        ndk_effects_free(o->player.effects);
+        free(o->player.unheard);
         pthread_mutex_destroy(&o->player.lock);
     }
     if (o->kind == KIND_RECORDER) {
@@ -610,6 +651,12 @@ static SLresult engine_CreateAudioPlayer(const void *self, const void **out, con
         return SL_RESULT_RESOURCE_ERROR;
     }
     for (int i = 0; i < 3; i++) AudioQueueAllocateBuffer(p->queue, p->bufBytes, &p->bufs[i]);
+    p->bits = bits;
+    p->isFloat = isFloat;
+    int session = 0;
+    p->effects = ndk_effects_new(&session, (int)(3 * 1024 * 1000 / rate) + 10);
+    p->session = ndk_session_new(player_sound, player_unheard, o, 1024, (int)rate);
+    p->unheard = malloc(p->bufBytes);
     ndk_log(NDK_LOG_INFO, "OpenSL ES: player %u Hz x%u, %u-bit%s, %u buffers", rate, channels, bits,
             isFloat ? " float" : "", p->maxBuffers);
     *out = &o->objectItf;

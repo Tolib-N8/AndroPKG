@@ -5,8 +5,10 @@
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -117,9 +119,11 @@ NDK_EXPORT int bionic_openat(int dirfd, const char *path, int flags, int mode) {
 NDK_EXPORT int bionic_openat64(int dirfd, const char *path, int flags, int mode) { return bionic_openat(dirfd, path, flags, mode); }
 NDK_EXPORT int bionic___openat_2(int dirfd, const char *path, int flags) { return bionic_openat(dirfd, path, flags, 0); }
 NDK_EXPORT int bionic_creat(const char *path, int mode) { return bionic_open(path, L_O_CREAT | 1 /* O_WRONLY */ | L_O_TRUNC, mode); }
+static void dents_close(int fd);
 NDK_EXPORT int bionic_close(int fd) {
     ndk_eventfd_close(fd);
     ndk_epoll_close(fd);
+    dents_close(fd);
     RET(close(ndk_proc_fd(fd)));
 }
 NDK_EXPORT ssize_t bionic_read(int fd, void *b, size_t n) {
@@ -141,8 +145,11 @@ NDK_EXPORT ssize_t bionic_pwrite(int fd, const void *b, size_t n, off_t o) { RET
 NDK_EXPORT ssize_t bionic_pwrite64(int fd, const void *b, size_t n, off_t o) { RET(pwrite(fd, b, n, o)); }
 NDK_EXPORT ssize_t bionic_readv(int fd, const struct iovec *v, int n) { RET(readv(ndk_proc_fd(fd), v, n)); }
 NDK_EXPORT ssize_t bionic_writev(int fd, const struct iovec *v, int n) { RET(writev(ndk_proc_fd(fd), v, n)); }
-NDK_EXPORT off_t bionic_lseek(int fd, off_t o, int w) { RET(lseek(fd, o, w)); }
-NDK_EXPORT off_t bionic_lseek64(int fd, off_t o, int w) { RET(lseek(fd, o, w)); }
+NDK_EXPORT off_t bionic_lseek(int fd, off_t o, int w) {
+    if (o == 0 && w == SEEK_SET) dents_close(fd);  // (a directory: read from its start again)
+    RET(lseek(fd, o, w));
+}
+NDK_EXPORT off_t bionic_lseek64(int fd, off_t o, int w) { return bionic_lseek(fd, o, w); }
 NDK_EXPORT int bionic_dup(int fd) { RET(dup(ndk_proc_fd(fd))); }
 NDK_EXPORT int bionic_dup2(int a, int b) { RET(dup2(a, b)); }
 NDK_EXPORT int bionic_dup3(int a, int b, int flags) {
@@ -431,7 +438,7 @@ NDK_EXPORT int bionic_mkfifo(const char *p, mode_t m) { PATH(p); RET(mkfifo(t_p,
 // ---- directories (bionic struct dirent: d_ino, d_off, d_reclen, d_type, d_name[256]) -----------
 
 struct l_dirent { uint64_t d_ino; int64_t d_off; uint16_t d_reclen; uint8_t d_type; char d_name[256]; };
-typedef struct { DIR *dir; struct l_dirent ent; } b_dir;
+typedef struct { DIR *dir; struct l_dirent ent; bool held; } b_dir;
 
 NDK_EXPORT b_dir *bionic_opendir(const char *p) {
     PATH(p);
@@ -465,6 +472,42 @@ NDK_EXPORT int bionic_readdir_r(b_dir *b, struct l_dirent *out, struct l_dirent 
     return 0;
 }
 NDK_EXPORT int bionic_closedir(b_dir *b) { int r = closedir(b->dir); free(b); return r; }
+
+// The system call getdents64(), for code without a C library: a DIR per descriptor, until that is closed.
+#define MAX_DENTS 4096
+static b_dir *_Atomic g_dents[MAX_DENTS];
+long ndk_getdents64(int fd, char *out, size_t n) {
+    if (fd < 0 || fd >= MAX_DENTS) { errno = 9; return -1; }
+    b_dir *b = g_dents[fd];
+    if (!b) {
+        int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (own < 0) { ndk_fix_errno(); return -1; }
+        if (!(b = bionic_fdopendir(own))) { close(own); return -1; }
+        g_dents[fd] = b;
+    }
+    size_t at = 0;
+    for (;; b->held = false) {
+        struct l_dirent *e = b->held ? &b->ent : bionic_readdir(b);
+        if (!e) return (long)at;
+        size_t name = strlen(e->d_name) + 1, size = (offsetof(struct l_dirent, d_name) + name + 7) & ~(size_t)7;
+        if (at + size > n) {
+            b->held = true;  // for the next call
+            if (at == 0) { errno = 22; return -1; }
+            return (long)at;
+        }
+        struct l_dirent *o = (struct l_dirent *)(out + at);
+        o->d_ino = e->d_ino;
+        o->d_off = e->d_off;
+        o->d_reclen = (uint16_t)size;
+        o->d_type = e->d_type;
+        memcpy(o->d_name, e->d_name, name);
+        at += size;
+    }
+}
+static void dents_close(int fd) {
+    b_dir *b = fd >= 0 && fd < MAX_DENTS ? atomic_exchange(&g_dents[fd], NULL) : NULL;
+    if (b) bionic_closedir(b);
+}
 NDK_EXPORT void bionic_rewinddir(b_dir *b) { rewinddir(b->dir); }
 NDK_EXPORT int bionic_dirfd(b_dir *b) { return dirfd(b->dir); }
 NDK_EXPORT long bionic_telldir(b_dir *b) { return telldir(b->dir); }
@@ -502,7 +545,31 @@ NDK_EXPORT void *bionic_mmap(void *addr, size_t len, int prot, int flags, int fd
 NDK_EXPORT void *bionic_mmap64(void *a, size_t l, int p, int f, int fd, off_t o) { return bionic_mmap(a, l, p, f, fd, o); }
 NDK_EXPORT int bionic_munmap(void *a, size_t l) { RET(munmap(a, l)); }
 NDK_EXPORT int bionic_mprotect(void *a, size_t l, int p) { RET(mprotect(a, l, p)); }
+// Linux's MADV_DONTNEED empties anonymous private memory: it reads as zeros again, which allocators count on, and its
+// pages go back to the system. Darwin's does neither. New pages in place of the old ones do both.
+static int dont_need(char *at, size_t n) {
+    const size_t page = (size_t)getpagesize();
+    if ((uintptr_t)at % page) { errno = 22; return -1; }
+    char *const end = at + ((n + page - 1) & ~(page - 1));
+    while (at < end) {
+        vm_address_t from = (vm_address_t)at;
+        vm_size_t size;
+        natural_t depth = 64;
+        vm_region_submap_short_info_data_64_t i;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &from, &size, &depth, (vm_region_recurse_info_t)&i, &count) ||
+            (char *)from > at) { errno = 12; return -1; }  // ENOMEM: nothing is mapped there
+        char *const to = (char *)from + size < end ? (char *)from + size : end;
+        const size_t part = (size_t)(to - at);
+        if (i.external_pager || i.inheritance == VM_INHERIT_SHARE) madvise(at, part, MADV_DONTNEED);  // a file's, or shared
+        else if (i.user_tag >= VM_MEMORY_MALLOC && i.user_tag <= 13) madvise(at, part, MADV_ZERO);  // libmalloc's own
+        else if (i.share_mode != SM_EMPTY && mmap(at, part, i.protection, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) RET(-1);
+        at = to;
+    }
+    return 0;
+}
 NDK_EXPORT int bionic_madvise(void *a, size_t l, int adv) {
+    if (adv == 4) return dont_need(a, l);
     // MADV_NORMAL..MADV_DONTNEED (0..4) match; Linux MADV_FREE (8) -> Darwin MADV_FREE; others: hints.
     int d = adv <= 4 ? adv : adv == 8 ? MADV_FREE : -1;
     if (d < 0) return 0;
@@ -516,7 +583,10 @@ NDK_EXPORT int bionic_mlock(const void *a, size_t l) { (void)a; (void)l; return 
 NDK_EXPORT int bionic_munlock(const void *a, size_t l) { (void)a; (void)l; return 0; }
 NDK_EXPORT int bionic_mlockall(int f) { (void)f; return 0; }
 NDK_EXPORT int bionic_munlockall(void) { return 0; }
-NDK_EXPORT int bionic_mincore(void *a, size_t l, unsigned char *v) { RET(mincore(a, l, (char *)v)); }
+NDK_EXPORT int bionic_mincore(void *a, size_t l, unsigned char *v) {
+    if ((uintptr_t)a % (size_t)getpagesize()) { errno = 22; return -1; }  // (Go finds the page size by this error)
+    RET(mincore(a, l, (char *)v));
+}
 
 // ---- polling -----------------------------------------------------------------------------------------
 

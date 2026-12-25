@@ -18,6 +18,8 @@ class PcmDecoder {
   virtual int channels() const = 0;
   /// Total frames, or -1 if unknown.
   virtual int64_t frames() const = 0;
+  /// Of a sample, before it became a float.
+  virtual int bits() const { return 16; }
   /// Reads up to `max_frames` interleaved frames; returns frames read, 0 at the end.
   virtual int Read(float* out, int max_frames) = 0;
   virtual bool Seek(int64_t frame) = 0;

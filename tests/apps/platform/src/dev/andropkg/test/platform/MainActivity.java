@@ -58,6 +58,8 @@ public class MainActivity extends Activity {
         parcel.recycle();
         Log.i(TAG, "[platform] parcel bitmap " + copy.getWidth() + "x" + copy.getHeight() + " pixel="
                 + Integer.toHexString(copy.getPixel(2, 2)));
+        Memory.run(this);
+        Packages.run(this);
         // RenderNodes drawn into a software canvas (Compose's GraphicsLayer does this).
         android.graphics.RenderNode outer = new android.graphics.RenderNode("outer");
         android.graphics.RenderNode inner = new android.graphics.RenderNode("inner");
@@ -218,6 +220,11 @@ public class MainActivity extends Activity {
             new Intent(this, SecondActivity.class).putExtra("n", 1),
             new Intent(this, SecondActivity.class).putExtra("n", 2),
         }), 1500);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] names, int[] results) {
+        Log.i(TAG, "[platform] asked " + request + " " + java.util.Arrays.toString(results));
     }
 
     @Override

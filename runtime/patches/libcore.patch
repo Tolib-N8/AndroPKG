@@ -15,7 +15,7 @@ index 1a13029..e75d25d 100644
  static const int BLOCKED_THREAD_SIGNAL = __SIGRTMIN + 2;
  #endif
 diff --git a/luni/src/main/native/libcore_io_Linux.cpp b/luni/src/main/native/libcore_io_Linux.cpp
-index 43a6b1a..7979c4c 100644
+index 43a6b1a..70aae5a 100644
 --- a/luni/src/main/native/libcore_io_Linux.cpp
 +++ b/luni/src/main/native/libcore_io_Linux.cpp
 @@ -77,6 +77,12 @@
@@ -31,7 +31,34 @@ index 43a6b1a..7979c4c 100644
  
  #ifndef __unused
  #define __unused __attribute__((__unused__))
-@@ -1029,6 +1035,14 @@ static jobject Linux_accept(JNIEnv* env, jobject, jobject javaFd, jobject javaSo
+@@ -114,6 +120,17 @@ static bool isIPv4MappedAddress(const sockaddr *sa) {
+             IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr));  // We map 0.0.0.0 to ::, so :: is mapped.
+ }
+ 
++// andropkg: what the kernel says of an IPv6 address for an IPv4 socket (Darwin: that its length is wrong; an
++// iPhone's sandbox, which is asked first: that it isn't allowed). And Linux's socket options.
++#if defined(__APPLE__)
++#include "andropkg_sockopt.h"
++#define setsockopt andropkg_setsockopt
++#define getsockopt andropkg_getsockopt
++#define ANDROPKG_WRONG_FAMILY(e) ((e) == EAFNOSUPPORT || (e) == EINVAL || (e) == EPERM)
++#else
++#define ANDROPKG_WRONG_FAMILY(e) ((e) == EAFNOSUPPORT)
++#endif
++
+ /**
+  * Perform a socket operation that specifies an IP address, possibly falling back from specifying
+  * the address as an IPv4-mapped IPv6 address in a struct sockaddr_in6 to specifying it as an IPv4
+@@ -140,7 +157,7 @@ static bool isIPv4MappedAddress(const sockaddr *sa) {
+         /* inetAddressToSockaddr always returns an IPv6 sockaddr. Assume that java_fd was created \
+          * by Java API calls, which always create IPv6 socket fds, and pass it in as is. */ \
+         _rc = NET_FAILURE_RETRY(jni_env, return_type, syscall_name, java_fd, ##args, _sa, _salen); \
+-        if (_rc == -1 && errno == EAFNOSUPPORT && _salen && isIPv4MappedAddress(_sa)) { \
++        if (_rc == -1 && ANDROPKG_WRONG_FAMILY(errno) && _salen && isIPv4MappedAddress(_sa)) { \
+             /* We passed in an IPv4 address in an IPv6 sockaddr and the kernel told us that we got \
+              * the address family wrong. Pass in the same address in an IPv4 sockaddr. */ \
+             (jni_env)->ExceptionClear(); \
+@@ -1029,6 +1046,14 @@ static jobject Linux_accept(JNIEnv* env, jobject, jobject javaFd, jobject javaSo
      sockaddr* peer = (javaSocketAddress != NULL) ? reinterpret_cast<sockaddr*>(&ss) : NULL;
      socklen_t* peerLength = (javaSocketAddress != NULL) ? &sl : 0;
      jint clientFd = NET_FAILURE_RETRY(env, int, accept, javaFd, peer, peerLength);
@@ -46,7 +73,42 @@ index 43a6b1a..7979c4c 100644
      if (clientFd == -1 || !fillSocketAddress(env, javaSocketAddress, ss, *peerLength)) {
          close(clientFd);
          return NULL;
-@@ -1542,6 +1556,25 @@ static jint Linux_getsockoptInt(JNIEnv* env, jobject, jobject javaFd, jint level
+@@ -1235,6 +1260,24 @@ static jlong Linux_android_fdsan_get_tag_value(JNIEnv* env, jclass, jlong tag) {
+ }
+ 
+ static void Linux_connect(JNIEnv* env, jobject, jobject javaFd, jobject javaAddress, jint port) {
++#if defined(__APPLE__)
++    // andropkg: Linux "connects" a UDP socket to port 0, too (DnsResolver asks that way whether there
++    // is a route); Darwin wants a port: any will do, nothing is sent.
++    int type = 0;
++    socklen_t length = sizeof(type);
++    if (port == 0 && javaFd != nullptr &&
++        getsockopt(jniGetFDFromFileDescriptor(env, javaFd), SOL_SOCKET, SO_TYPE, &type, &length) == 0 &&
++        type == SOCK_DGRAM) {
++        sockaddr_storage ss;
++        socklen_t sa_len;
++        if (inetAddressToSockaddr(env, javaAddress, port, ss, sa_len) && ss.ss_family == AF_UNSPEC) {  // (DatagramSocket.disconnect())
++            throwIfMinusOne(env, "connect", andropkg_disconnect(jniGetFDFromFileDescriptor(env, javaFd)));
++            return;
++        }
++        if (env->ExceptionCheck()) return;
++        port = 9;
++    }
++#endif
+     (void) NET_IPV4_FALLBACK(env, int, connect, javaFd, javaAddress, port, NULL_ADDR_FORBIDDEN);
+ }
+ 
+@@ -1448,6 +1491,9 @@ static jstring Linux_getenv(JNIEnv* env, jobject, jstring javaName) {
+     if (name.c_str() == NULL) {
+         return NULL;
+     }
++    // andropkg: Java knows the directories by their Android names (Environment.getDataDirectory()).
++    if (strcmp(name.c_str(), "ANDROID_DATA") == 0) return env->NewStringUTF("/data");
++    if (strcmp(name.c_str(), "ANDROID_ROOT") == 0) return env->NewStringUTF("/system");
+     return env->NewStringUTF(getenv(name.c_str()));
+ }
+ 
+@@ -1542,6 +1588,25 @@ static jint Linux_getsockoptInt(JNIEnv* env, jobject, jobject javaFd, jint level
      int fd = jniGetFDFromFileDescriptor(env, javaFd);
      jint result = 0;
      socklen_t size = sizeof(result);
@@ -72,7 +134,7 @@ index 43a6b1a..7979c4c 100644
      throwIfMinusOne(env, "getsockopt", TEMP_FAILURE_RETRY(getsockopt(fd, level, option, &result, &size)));
      return result;
  }
-@@ -1595,9 +1628,13 @@ static jobject Linux_getsockoptUcred(JNIEnv* env, jobject, jobject javaFd, jint
+@@ -1595,9 +1660,13 @@ static jobject Linux_getsockoptUcred(JNIEnv* env, jobject, jobject javaFd, jint
  static jint Linux_gettid(JNIEnv* env __unused, jobject) {
  #if defined(__BIONIC__)
    return TEMP_FAILURE_RETRY(gettid());
@@ -86,7 +148,7 @@ index 43a6b1a..7979c4c 100644
  }
  
  static jint Linux_getuid(JNIEnv*, jobject) {
-@@ -2158,6 +2195,10 @@ static jstring Linux_realpath(JNIEnv* env, jobject, jstring javaPath) {
+@@ -2158,6 +2227,10 @@ static jstring Linux_realpath(JNIEnv* env, jobject, jstring javaPath) {
          return NULL;
      }
  
@@ -97,7 +159,7 @@ index 43a6b1a..7979c4c 100644
      return env->NewStringUTF(real_path.get());
  }
  
-@@ -2665,8 +2706,12 @@ static jstring Linux_strerror(JNIEnv* env, jobject, jint errnum) {
+@@ -2665,8 +2738,12 @@ static jstring Linux_strerror(JNIEnv* env, jobject, jint errnum) {
        return env->NewStringUTF(android::base::StringPrintf("Unknown error %d", errnum).c_str());
      }
      return env->NewStringUTF(buffer);
@@ -110,7 +172,7 @@ index 43a6b1a..7979c4c 100644
      return env->NewStringUTF(message);
  #endif
  }
-@@ -2716,6 +2761,15 @@ static jobject Linux_uname(JNIEnv* env, jobject) {
+@@ -2716,6 +2793,15 @@ static jobject Linux_uname(JNIEnv* env, jobject) {
      if (TEMP_FAILURE_RETRY(uname(&buf)) == -1) {
          return NULL; // Can't happen.
      }
@@ -157,6 +219,39 @@ index ded578a..66980b1 100644
      nativeFreeFunction(nativePtr);
  }
  
+diff --git a/ojluni/src/main/native/DatagramChannelImpl.c b/ojluni/src/main/native/DatagramChannelImpl.c
+index 11d149d..cb1f0f4 100644
+--- a/ojluni/src/main/native/DatagramChannelImpl.c
++++ b/ojluni/src/main/native/DatagramChannelImpl.c
+@@ -46,6 +46,9 @@
+ 
+ 
+ #include <nativehelper/JNIHelp.h>
++#ifdef __APPLE__
++#include "andropkg_sockopt.h"
++#endif
+ 
+ #define NATIVE_METHOD(className, functionName, signature) \
+ { #functionName, signature, (void*)(Java_sun_nio_ch_ ## className ## _ ## functionName) }
+@@ -92,13 +95,17 @@ Java_sun_nio_ch_DatagramChannelImpl_disconnect0(JNIEnv *env, jobject this,
+     jint fd = fdval(env, fdo);
+     int rv;
+ 
++#ifdef __APPLE__
++    // andropkg: (Darwin's connect() to no family does it, too, but fails.)
++    rv = andropkg_disconnect(fd);
++#endif
+ #ifdef __solaris__
+     rv = connect(fd, 0, 0);
+ #endif
+ 
+ // Android-changed: Fuchsia: Pass linux-style args to connect.
+ // #if defined(__linux__) || defined(_ALLBSD_SOURCE) || defined(_AIX)
+-#if defined(__linux__) || defined(_ALLBSD_SOURCE) || defined(_AIX) || defined(__Fuchsia__)
++#if !defined(__APPLE__) && (defined(__linux__) || defined(_ALLBSD_SOURCE) || defined(_AIX) || defined(__Fuchsia__))
+     {
+         int len;
+         SOCKADDR sa;
 diff --git a/ojluni/src/main/native/FileDescriptor_md.c b/ojluni/src/main/native/FileDescriptor_md.c
 index 880f5ea..66d6de8 100644
 --- a/ojluni/src/main/native/FileDescriptor_md.c
@@ -188,6 +283,46 @@ index 83aa0ae..d182a8c 100644
  #elif __solaris__
    #include <thread.h>
    #include <signal.h>
+diff --git a/ojluni/src/main/native/Net.c b/ojluni/src/main/native/Net.c
+index e1da723..e79e2cd 100644
+--- a/ojluni/src/main/native/Net.c
++++ b/ojluni/src/main/native/Net.c
+@@ -59,6 +59,13 @@
+ 
+ #include <nativehelper/JNIHelp.h>
+ 
++#ifdef __APPLE__
++// andropkg: Linux's options on Darwin's sockets. (SocketOptionRegistry.java has Linux's numbers.)
++#include "andropkg_sockopt.h"
++#define setsockopt andropkg_setsockopt
++#define getsockopt andropkg_getsockopt
++#endif
++
+ #define NATIVE_METHOD(className, functionName, signature) \
+ { #functionName, signature, (void*)(Java_sun_nio_ch_ ## className ## _ ## functionName) }
+ 
+@@ -450,6 +457,10 @@ Java_sun_nio_ch_Net_getIntOption0(JNIEnv *env, jclass clazz, jobject fdo,
+     socklen_t arglen;
+     int n;
+ 
++#ifdef __APPLE__
++    andropkg_option_from_linux(&level, &opt);
++#endif
++
+     /* Option value is an int except for a few specific cases */
+ 
+     arg = (void *)&result;
+@@ -502,6 +513,10 @@ Java_sun_nio_ch_Net_setIntOption0(JNIEnv *env, jclass clazz, jobject fdo,
+     socklen_t arglen;
+     int n;
+ 
++#ifdef __APPLE__
++    andropkg_option_from_linux(&level, &opt);
++#endif
++
+     /* Option value is an int except for a few specific cases */
+ 
+     parg = (void*)&arg;
 diff --git a/ojluni/src/main/native/UNIXProcess_md.c b/ojluni/src/main/native/UNIXProcess_md.c
 index 8fdb6a0..868b6cf 100644
 --- a/ojluni/src/main/native/UNIXProcess_md.c
@@ -733,6 +868,24 @@ index f588d63..bd58dec 100644
  #else
  static int sigWakeup = (__SIGRTMIN + 2);
  #endif
+diff --git a/ojluni/src/main/native/net_util_md.c b/ojluni/src/main/native/net_util_md.c
+index 23c4d24..b729682 100644
+--- a/ojluni/src/main/native/net_util_md.c
++++ b/ojluni/src/main/native/net_util_md.c
+@@ -67,6 +67,13 @@
+ // Android-removed: unused
+ #if 0
+ #include "java_net_SocketOptions.h"
++
++#ifdef __APPLE__
++// andropkg: Linux's options on Darwin's sockets.
++#include "andropkg_sockopt.h"
++#define setsockopt andropkg_setsockopt
++#define getsockopt andropkg_getsockopt
++#endif
+ #endif
+ 
+ 
 diff --git a/ojluni/src/main/native/net_util_md.h b/ojluni/src/main/native/net_util_md.h
 index 67a6c97..d8bb44b 100644
 --- a/ojluni/src/main/native/net_util_md.h

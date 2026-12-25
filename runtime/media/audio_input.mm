@@ -1,15 +1,19 @@
 // andropkg: the microphone, and android.media.AudioRecord on it.
 //
 // Each client has an AudioQueue input in its own sample rate (Core Audio resamples), always mono:
-// a phone app sees one microphone, and stereo clients get it in both channels. iOS records only
-// in the PlayAndRecord category, which the audio session has while a client is open.
+// a phone app sees one microphone, and stereo clients get it in both channels. Calls, and whoever
+// wants an echo canceller or the like, have iOS' voice processing instead (voice_input.h). While iOS
+// has the microphone for something else (a call), it is silent, as on Android.
 //
 // The Mac (tests) and ANDROPKG_TEST_MIC have a test microphone instead: a 1 kHz tone at half of
 // the full scale. ANDROPKG_TEST_MIC=ask: once the app was asked for the permission.
 #include "audio_input.h"
 
+#include "attached_env.h"
+#include "audio_effects.h"
+#include "audio_session.h"
+
 #import <AudioToolbox/AudioToolbox.h>
-#import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #include <TargetConditionals.h>
 #include <jni.h>
@@ -26,6 +30,7 @@
 
 #include "host_permissions.h"
 #include "jni_defaults.h"
+#include "voice_input.h"
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
 
@@ -46,65 +51,28 @@ int64_t HostTimeNs(uint64_t host) {  // mach_absolute_time is the same clock in 
   return int64_t(__uint128_t(host) * base.numer / base.denom);
 }
 
-// ---- the audio session --------------------------------------------------------------------------
-
-std::mutex gSessionLock;
-int gRecording = 0;
-
-void SessionRecords(bool on) {
-#if TARGET_OS_IPHONE
-  std::lock_guard<std::mutex> g(gSessionLock);
-  gRecording += on ? 1 : -1;
-  if (gRecording != (on ? 1 : 0)) return;
-  AVAudioSession* s = [AVAudioSession sharedInstance];
-  NSError* error = nil;
-  if (on) {
-    // (The speaker, not the earpiece; Bluetooth headsets with their microphones.)
-    [s setCategory:AVAudioSessionCategoryPlayAndRecord
-              mode:AVAudioSessionModeDefault
-           options:AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetoothHFP |
-                   AVAudioSessionCategoryOptionAllowBluetoothA2DP
-             error:&error];
-    if (!error) [s setActive:YES error:&error];
-  } else {
-    [s setCategory:AVAudioSessionCategoryPlayback error:&error];
-  }
-  if (error) fprintf(stderr, "andropkg-audio W audio session: %s\n", error.localizedDescription.UTF8String);
-#endif
-}
-
 // ---- the microphone ---------------------------------------------------------------------------------
 
 class Mic {
  public:
-  Mic(int rate, int channels, int block, andropkg_mic_fn fn, void* ctx)
-      : rate_(rate), channels_(channels), block_(block > 0 ? block : std::max(rate / 50, 64)), fn_(fn), ctx_(ctx) {}
+  Mic(int rate, int channels, int block, int source, int session, andropkg_mic_fn fn, void* ctx)
+      : rate_(rate), channels_(channels), block_(block > 0 ? block : std::max(rate / 50, 64)), source_(source),
+        session_(session), fn_(fn), ctx_(ctx) {}
 
   bool Start() {
-    if (andropkg_permissions::UseTest(andropkg_permissions::kMicrophone)) {
-      tone_ = std::thread([this] { Tone(); });
-      return true;
-    }
-    SessionRecords(true);
-    AudioStreamBasicDescription f = {};
-    f.mSampleRate = rate_;
-    f.mFormatID = kAudioFormatLinearPCM;
-    f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-    f.mBitsPerChannel = 32;
-    f.mChannelsPerFrame = 1;
-    f.mBytesPerFrame = f.mBytesPerPacket = 4;
-    f.mFramesPerPacket = 1;
-    OSStatus e = AudioQueueNewInput(&f, Input, this, nullptr, nullptr, 0, &queue_);
-    for (int i = 0; e == noErr && i < kBuffers; i++) {
-      AudioQueueBufferRef b;
-      e = AudioQueueAllocateBuffer(queue_, UInt32(block_ * 4), &b);
-      if (e == noErr) e = AudioQueueEnqueueBuffer(queue_, b, 0, nullptr);
-    }
-    if (e == noErr) e = AudioQueueStart(queue_, nullptr);
-    if (e == noErr) return true;
-    fprintf(stderr, "andropkg-audio W the microphone does not start: %d\n", int(e));
-    Stop();
-    return false;
+    test_ = andropkg_permissions::UseTest(andropkg_permissions::kMicrophone);
+    member_ = andropkg_audio_join(1, [](void* self, int event) {
+      if (event == ANDROPKG_AUDIO_ROUTE) return;
+      static_cast<Mic*>(self)->allowed_ = event == ANDROPKG_AUDIO_BACK;
+      static_cast<Mic*>(self)->Later();
+    }, this);
+    andropkg_effects_watch([](void* self) { static_cast<Mic*>(self)->Later(); }, this);
+    int unknown = -1;
+    allowed_.compare_exchange_strong(unknown, andropkg_audio_start(member_));
+    __block bool ok;
+    dispatch_sync(work_, ^{ ok = Apply(); });
+    if (!ok) Stop();
+    return ok;
   }
 
   // From the callback itself: nothing follows it, and another thread cleans up after it.
@@ -123,26 +91,115 @@ class Mic {
 
   void Stop() {
     stopping_ = true;
-    if (tone_.joinable()) {
-      tone_.join();
-      return;
-    }
-    if (queue_) {
-      AudioQueueStop(queue_, true);
-      AudioQueueDispose(queue_, true);
-      queue_ = nullptr;
-    }
+    andropkg_effects_unwatch(this);
+    andropkg_audio_leave(member_);
+    member_ = nullptr;
+    dispatch_sync(work_, ^{ CloseDevice(); });
+    if (generator_.joinable()) generator_.join();
     // A callback that was already running when the queue stopped.
     std::lock_guard<std::mutex> g(calling_);
-    SessionRecords(false);
   }
 
  private:
   static constexpr int kBuffers = 4;
 
+  void Later() {
+    dispatch_async(work_, ^{ Apply(); });
+  }
+
+  /// On work_: records in the way that is right by now. False if iOS has no sound for it.
+  bool Apply() {
+    if (stopping_) return true;
+    const bool on = allowed_ > 0;
+    if (test_ || !on) {
+      if (queue_ && running_) AudioQueuePause(queue_);
+#if TARGET_OS_IPHONE
+      if (voice_ && running_) voice_->Stop();
+#endif
+      running_ = false;
+      Generate(test_ && on ? 0.5f : 0);
+      return true;
+    }
+    int voice = andropkg_effects_voice(session_);
+    if (source_ == kVoiceCommunication) voice |= ANDROPKG_VOICE_AEC | ANDROPKG_VOICE_NS;
+    if (queue_ && voice && !voiceless_) CloseDevice();
+#if TARGET_OS_IPHONE
+    if (voice_ && !voice) CloseDevice();
+    if (!queue_ && !voice_ && voice && !voiceless_) {
+      voice_ = andropkg_media::VoiceInput::Open(rate_, block_, HostTimeNs,
+                                                [this](const float* pcm, int frames, int64_t t) { Deliver(pcm, frames, t); });
+      voiceless_ = !voice_ || !voice_->Start();
+      running_ = !voiceless_;
+      if (voiceless_) voice_.reset();
+    }
+    if (voice_) {
+      voice_->SetGainControl(voice & ANDROPKG_VOICE_AGC);
+      if (!running_ && !voice_->Start()) return false;
+      running_ = true;
+      generating_ = false;
+      return true;
+    }
+#endif
+    if (!queue_ && !Open()) {
+      CloseDevice();
+      return false;
+    }
+    if (!running_ && !Run()) return false;
+    running_ = true;
+    generating_ = false;
+    return true;
+  }
+
+  void CloseDevice() {
+    if (queue_) {
+      AudioQueueStop(queue_, true);
+      AudioQueueDispose(queue_, true);
+      queue_ = nullptr;
+    }
+#if TARGET_OS_IPHONE
+    voice_.reset();
+#endif
+    running_ = false;
+  }
+
+  bool Open() {
+    AudioStreamBasicDescription f = {};
+    f.mSampleRate = rate_;
+    f.mFormatID = kAudioFormatLinearPCM;
+    f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    f.mBitsPerChannel = 32;
+    f.mChannelsPerFrame = 1;
+    f.mBytesPerFrame = f.mBytesPerPacket = 4;
+    f.mFramesPerPacket = 1;
+    OSStatus e = AudioQueueNewInput(&f, Input, this, nullptr, nullptr, 0, &queue_);
+    for (int i = 0; e == noErr && i < kBuffers; i++) {
+      AudioQueueBufferRef b;
+      e = AudioQueueAllocateBuffer(queue_, UInt32(block_ * 4), &b);
+      if (e == noErr) e = AudioQueueEnqueueBuffer(queue_, b, 0, nullptr);
+    }
+    if (e != noErr) fprintf(stderr, "andropkg-audio W the microphone does not open: %d\n", int(e));
+    return e == noErr;
+  }
+
+  bool Run() {
+    OSStatus e = AudioQueueStart(queue_, nullptr);
+    if (e != noErr) fprintf(stderr, "andropkg-audio W the microphone does not start: %d\n", int(e));
+    return e == noErr;
+  }
+
+  void Generate(float amplitude) {
+    amplitude_ = amplitude;
+    generating_ = true;
+    if (!generator_.joinable()) generator_ = std::thread([this] { Tone(); });
+  }
+
   void Deliver(const float* mono, int frames, int64_t timeNs) {
     std::lock_guard<std::mutex> g(calling_);
     if (stopping_ || frames <= 0) return;
+    if (andropkg_microphone_muted()) {
+      silence_.assign(size_t(frames), 0.f);
+      mono = silence_.data();
+    }
     if (channels_ > 1) {
       all_.resize(size_t(frames) * channels_);
       for (int i = 0; i < frames; i++) std::fill_n(&all_[size_t(i) * channels_], channels_, mono[i]);
@@ -164,12 +221,12 @@ class Mic {
   }
 
   void Tone() {
-    pthread_setname_np("andropkg-test-mic");
+    pthread_setname_np("andropkg-mic");
     std::vector<float> pcm(static_cast<size_t>(block_));
     int64_t start = NowNs(), done = 0;
     while (!stopping_) {
       for (int i = 0; i < block_; i++) {
-        pcm[size_t(i)] = 0.5f * sinf(float((done + i) % rate_) * 1000.f * 2.f * float(M_PI) / float(rate_));
+        pcm[size_t(i)] = amplitude_ * sinf(float((done + i) % rate_) * 1000.f * 2.f * float(M_PI) / float(rate_));
       }
       int64_t first = start + done * 1000000000 / rate_;
       done += block_;
@@ -178,19 +235,31 @@ class Mic {
         struct timespec ts = {time_t(wait / 1000000000), long(wait % 1000000000)};
         nanosleep(&ts, nullptr);
       }
-      Deliver(pcm.data(), block_, first);
+      if (generating_) Deliver(pcm.data(), block_, first);
     }
   }
 
-  const int rate_, channels_, block_;
+  static constexpr int kVoiceCommunication = 7;  // MediaRecorder.AudioSource, AAUDIO_INPUT_PRESET_*
+
+  const int rate_, channels_, block_, source_, session_;
   const andropkg_mic_fn fn_;
   void* const ctx_;
+  void* member_ = nullptr;        // of the audio session
+  std::atomic<int> allowed_{-1};  // by it
+  bool test_ = false;
+  // On work_: where the sound comes from.
+  const dispatch_queue_t work_ = dispatch_queue_create("andropkg.microphone", DISPATCH_QUEUE_SERIAL);
   AudioQueueRef queue_ = nullptr;
-  std::thread tone_;
-  std::atomic<bool> stopping_{false};
+#if TARGET_OS_IPHONE
+  std::unique_ptr<andropkg_media::VoiceInput> voice_;
+#endif
+  bool running_ = false, voiceless_ = !TARGET_OS_IPHONE;  // (the voice unit does not work)
+  std::thread generator_;   // of the test microphone's tone, or of silence
+  std::atomic<float> amplitude_{0};
+  std::atomic<bool> stopping_{false}, generating_{false};
   std::atomic<std::thread::id> thread_{};  // the one in fn_
   std::mutex calling_;
-  std::vector<float> all_;
+  std::vector<float> all_, silence_;
 };
 
 }  // namespace
@@ -199,9 +268,9 @@ EXPORT int andropkg_mic_allowed(void) {
   return andropkg_permissions::Allowed(andropkg_permissions::kMicrophone);
 }
 
-EXPORT void* andropkg_mic_open(int rate, int channels, int block_frames, andropkg_mic_fn fn, void* ctx) {
+EXPORT void* andropkg_mic_open(int rate, int channels, int block_frames, int source, int session, andropkg_mic_fn fn, void* ctx) {
   if (rate < 4000 || rate > 192000 || channels < 1 || channels > 8 || !fn || !andropkg_mic_allowed()) return nullptr;
-  auto* m = new Mic(rate, channels, block_frames, fn, ctx);
+  auto* m = new Mic(rate, channels, block_frames, source, session, fn, ctx);
   if (m->Start()) return m;
   delete m;
   return nullptr;
@@ -209,18 +278,6 @@ EXPORT void* andropkg_mic_open(int rate, int channels, int block_frames, andropk
 
 EXPORT void andropkg_mic_close(void* mic) {
   if (mic) Mic::Close(static_cast<Mic*>(mic));
-}
-
-EXPORT void andropkg_audio_session_play(void) {
-#if TARGET_OS_IPHONE
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    std::lock_guard<std::mutex> g(gSessionLock);
-    AVAudioSession* s = [AVAudioSession sharedInstance];
-    if (gRecording == 0) [s setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [s setActive:YES error:nil];
-  });
-#endif
 }
 
 // ---- android.media.AudioRecord --------------------------------------------------------------------
@@ -233,7 +290,7 @@ jclass gAudioRecord;
 jmethodID gPostEvent;  // static void postEventFromNative(Object ref, int what, int arg1, int arg2, Object obj)
 
 constexpr int kSuccess = 0, kBadValue = -2, kInvalidOperation = -3;
-constexpr int kEventMarker = 2, kEventNewPos = 3;  // AudioRecord.NATIVE_EVENT_*
+constexpr int kEventMarker = 2, kEventNewPos = 3, kEventRoute = 1000;  // AudioRecord.NATIVE_EVENT_*
 
 int BytesPerSample(int format) {
   switch (format) {
@@ -271,46 +328,47 @@ void PutSample(float v, int format, uint8_t* to) {
 
 class Record {
  public:
-  Record(JNIEnv* env, jobject weak, int rate, int channels, int format, int capacity)
-      : rate_(rate), channels_(channels), format_(format), capacity_(size_t(std::max(capacity, rate / 25))),
-        ring_(capacity_ * size_t(channels)) {
+  Record(JNIEnv* env, jobject weak, int session, int source, int rate, int channels, int format, int capacity)
+      : session_(session), source_(source), rate_(rate), channels_(channels), format_(format),
+        capacity_(size_t(std::max(capacity, rate / 25))), ring_(capacity_ * size_t(channels)) {
     weak_ = env->NewGlobalRef(weak);
-  }
-  ~Record() { Stop(); }
-  void ReleaseRef(JNIEnv* env) { env->DeleteGlobalRef(weak_); }
-
-  bool Start() {
-    std::lock_guard<std::mutex> c(control_);
-    if (mic_) return true;
-    {
-      std::lock_guard<std::mutex> g(lock_);
-      running_ = true;
-      fill_ = head_ = 0;
-      captured_ = read_ = 0;
-      markerReached_ = false;
-      nextPeriod_ = period_;
-    }
-    mic_ = andropkg_mic_open(rate_, channels_, 0, [](void* self, const float* pcm, int frames, int64_t t) {
-      static_cast<Record*>(self)->Captured(pcm, frames, t);
+    member_ = andropkg_audio_join(0, [](void* self, int event) {
+      auto* r = static_cast<Record*>(self);
+      if (event == ANDROPKG_AUDIO_ROUTE && r->watchesRoute) r->Post(kEventRoute, 1);
     }, this);
-    if (!mic_) {
-      std::lock_guard<std::mutex> g(lock_);
-      running_ = false;
-    }
-    return mic_ != nullptr;
+  }
+  void Release(JNIEnv* env) {
+    andropkg_audio_leave(member_);
+    Stop(env);
+    env->DeleteGlobalRef(weak_);
   }
 
-  void Stop() {
-    std::lock_guard<std::mutex> c(control_);
+  std::atomic<bool> watchesRoute{false};
+
+  bool Start(JNIEnv* env) {
     {
-      std::lock_guard<std::mutex> g(lock_);
-      running_ = false;
-      cond_.notify_all();
+      std::lock_guard<std::mutex> c(control_);
+      if (mic_) return true;
+      if (!StartLocked()) return false;
     }
-    if (mic_) andropkg_mic_close(mic_);
-    mic_ = nullptr;
+    andropkg_audio_records(env, true, session_, source_, rate_, channels_, format_);
+    return true;
   }
 
+  void Stop(JNIEnv* env) {
+    {
+      std::lock_guard<std::mutex> c(control_);
+      {
+        std::lock_guard<std::mutex> g(lock_);
+        running_ = false;
+        cond_.notify_all();
+      }
+      if (!mic_) return;
+      andropkg_mic_close(mic_);
+      mic_ = nullptr;
+    }
+    andropkg_audio_records(env, false, session_, source_, rate_, channels_, format_);
+  }
   // Up to `samples`; blocking: all of them, unless recording stops.
   int Read(uint8_t* to, int samples, bool blocking) {
     const size_t want = size_t(samples / channels_);
@@ -360,6 +418,31 @@ class Record {
   int format() const { return format_; }
 
  private:
+  bool StartLocked() {
+    {
+      std::lock_guard<std::mutex> g(lock_);
+      running_ = true;
+      fill_ = head_ = 0;
+      captured_ = read_ = 0;
+      markerReached_ = false;
+      nextPeriod_ = period_;
+    }
+    mic_ = andropkg_mic_open(rate_, channels_, 0, source_, session_, [](void* self, const float* pcm, int frames, int64_t t) {
+      static_cast<Record*>(self)->Captured(pcm, frames, t);
+    }, this);
+    if (mic_) return true;
+    std::lock_guard<std::mutex> g(lock_);
+    running_ = false;
+    return false;
+  }
+
+  void Post(int event, int times) {
+    AttachedEnv env(gVm);
+    if (!env) return;
+    while (times-- > 0) env->CallStaticVoidMethod(gAudioRecord, gPostEvent, weak_, event, 0, 0, nullptr);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+
   void Captured(const float* pcm, int frames, int64_t t) {
     bool marker = false;
     int periods = 0;
@@ -382,22 +465,14 @@ class Record {
       }
       cond_.notify_all();
     }
-    if (!marker && periods == 0) return;
-    JNIEnv* env = nullptr;
-    bool attached = false;
-    if (gVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-      if (gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
-      attached = true;
-    }
-    if (marker) env->CallStaticVoidMethod(gAudioRecord, gPostEvent, weak_, kEventMarker, 0, 0, nullptr);
-    while (periods-- > 0) env->CallStaticVoidMethod(gAudioRecord, gPostEvent, weak_, kEventNewPos, 0, 0, nullptr);
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    if (attached) gVm->DetachCurrentThread();
+    if (marker) Post(kEventMarker, 1);
+    if (periods > 0) Post(kEventNewPos, periods);
   }
 
-  const int rate_, channels_, format_;
+  const int session_, source_, rate_, channels_, format_;
   const size_t capacity_;  // frames
   jobject weak_;
+  void* member_;           // of the audio session, for its route
   std::mutex control_;     // start, stop; before lock_
   void* mic_ = nullptr;
   std::mutex lock_;        // the rest
@@ -411,7 +486,16 @@ class Record {
 
 Record* Get(JNIEnv* env, jobject thiz) { return reinterpret_cast<Record*>(env->GetLongField(thiz, gHandle)); }
 
-jint ar_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attributes*/, jintArray jrate, jint mask, jint index_mask,
+/// AudioAttributes.mSource (MediaRecorder.AudioSource).
+int Source(JNIEnv* env, jobject attributes) {
+  if (!attributes) return 0;
+  jclass c = env->GetObjectClass(attributes);
+  int source = env->GetIntField(attributes, env->GetFieldID(c, "mSource", "I"));
+  env->DeleteLocalRef(c);
+  return std::max(source, 0);
+}
+
+jint ar_setup(JNIEnv* env, jobject thiz, jobject weak, jobject attributes, jintArray jrate, jint mask, jint index_mask,
               jint format, jint buffer_bytes, jintArray jsession, jobject /*attribution*/, jlong, jint, jint) {
   andropkg_media_bind_services(env);
   int channels = __builtin_popcount(unsigned(mask)), bps = BytesPerSample(format);
@@ -431,11 +515,10 @@ jint ar_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attributes*/, j
   jint session = 0;
   env->GetIntArrayRegion(jsession, 0, 1, &session);
   if (session == 0) {
-    static std::atomic<int> next{100001};  // (AudioTrack's count from 1)
-    session = next++;
+    session = andropkg_new_audio_session();
     env->SetIntArrayRegion(jsession, 0, 1, &session);
   }
-  auto* r = new Record(env, weak, rate, channels, format, buffer_bytes / (channels * bps));
+  auto* r = new Record(env, weak, session, Source(env, attributes), rate, channels, format, buffer_bytes / (channels * bps));
   env->SetLongField(thiz, gHandle, reinterpret_cast<jlong>(r));
   return kSuccess;
 }
@@ -444,16 +527,15 @@ void ar_release(JNIEnv* env, jobject thiz) {
   Record* r = Get(env, thiz);
   if (!r) return;
   env->SetLongField(thiz, gHandle, 0);
-  r->Stop();
-  r->ReleaseRef(env);
+  r->Release(env);
   delete r;
 }
 jint ar_start(JNIEnv* env, jobject thiz, jint, jint) {
   Record* r = Get(env, thiz);
-  return r && r->Start() ? kSuccess : kInvalidOperation;
+  return r && r->Start(env) ? kSuccess : kInvalidOperation;
 }
 void ar_stop(JNIEnv* env, jobject thiz) {
-  if (Record* r = Get(env, thiz)) r->Stop();
+  if (Record* r = Get(env, thiz)) r->Stop(env);
 }
 
 // Reads `count` elements of `elem` bytes through a copy: a blocking read must not hold the array.
@@ -520,8 +602,14 @@ jint ar_minBufferSize(JNIEnv*, jclass, jint rate, jint channels, jint format) {
   if (rate < 4000 || rate > 192000 || channels < 1 || channels > 8 || bps == 0) return kBadValue;
   return std::max(rate / 25, 256) * channels * bps;  // 40 ms
 }
-jint ar_deviceId(JNIEnv*, jobject) { return 2; }
+jint ar_deviceId(JNIEnv*, jobject) { return andropkg_audio_input(); }
 jboolean ar_setInputDevice(JNIEnv*, jobject, jint) { return JNI_TRUE; }
+void ar_watchRoute(JNIEnv* env, jobject thiz) {
+  if (Record* r = Get(env, thiz)) r->watchesRoute = true;
+}
+void ar_unwatchRoute(JNIEnv* env, jobject thiz) {
+  if (Record* r = Get(env, thiz)) r->watchesRoute = false;
+}
 
 }  // namespace
 
@@ -556,6 +644,8 @@ void andropkg_register_audio_record(JNIEnv* env) {
       M("native_get_min_buff_size", "(III)I", ar_minBufferSize),
       M("native_getRoutedDeviceId", "()I", ar_deviceId),
       M("native_setInputDevice", "(I)Z", ar_setInputDevice),
+      M("native_enableDeviceCallback", "()V", ar_watchRoute),
+      M("native_disableDeviceCallback", "()V", ar_unwatchRoute),
   };
 #undef M
   andropkg_media::RegisterNativeDefaults(env, "android/media/AudioRecord");

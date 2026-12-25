@@ -47,6 +47,7 @@
 #include <android/hardware_buffer_jni.h>
 #include "surface_consumer.h"
 #include "web_layers.h"
+#include "../media/attached_env.h"
 #include <CoreVideo/CoreVideo.h>
 #include "include/core/SkSurface.h"
 #include "include/core/SkBitmap.h"
@@ -79,6 +80,7 @@ void andropkg_bind_skcanvas(JNIEnv* env, jobject canvas, SkCanvas* sk);
 }
 
 void andropkg_notifications_refresh();  // notifications.mm
+extern "C" void andropkg_audio_returned(void);  // audio_session.mm
 
 // ---- host frame sink ------------------------------------------------------------------
 
@@ -86,7 +88,8 @@ using FrameSink = void (*)(const void* rgba, int width, int height, int stride_b
 static std::atomic<FrameSink> gSink{nullptr};
 static void* gSinkCtx = nullptr;
 
-/// Called by the host app: every posted window frame (RGBA8888, premultiplied) goes to `sink`.
+/// Called by the host app: the display's frames (RGBA8888, premultiplied) go to `sink`. Those that a layer
+/// shows only if they are kept; of the first one it is told in any case (`rgba` null).
 extern "C" __attribute__((visibility("default"))) void andropkg_set_frame_sink(FrameSink sink, void* ctx) {
   gSinkCtx = ctx;
   gSink = sink;
@@ -105,6 +108,7 @@ void InjectStylus(int action, float x, float y, float pressure, float tilt, floa
 void InjectJoystick(int device, const int* axes, const float* values, int count);
 void InputDeviceChanged(const char* description);
 void SetHostVisible(bool visible);
+void LowMemory();
 void SetDeviceRotation(int rotation);
 void HostTurned();
 void LinkOpened();
@@ -130,8 +134,12 @@ extern "C" __attribute__((visibility("default"))) void andropkg_device_turned(in
 /// The host app moved to the background (0) or foreground (1).
 extern "C" __attribute__((visibility("default"))) void andropkg_app_visibility(int visible) {
   if (visible) andropkg_notifications_refresh();
+  if (visible) andropkg_audio_returned();
   SetHostVisible(visible != 0);
 }
+
+/// iOS is short of memory, or this app near its limit (UIApplicationDidReceiveMemoryWarning).
+extern "C" __attribute__((visibility("default"))) void andropkg_low_memory() { LowMemory(); }
 
 /// Another iOS app opened a link of this one's: the URL is in the environment, ANDROPKG_LINK,
 /// where an app that is only now starting finds it, too (dev.andropkg.system.HostApp).
@@ -203,8 +211,16 @@ namespace {
 bool WritePngTo(const char* path, const void* rgba, int w, int h, int stride) {
   SkPixmap pm(SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType), rgba,
               static_cast<size_t>(stride));
-  SkFILEWStream out(path);
-  return out.isValid() && SkPngEncoder::Encode(&out, pm, {});
+  // Whole or not at all: the process may end meanwhile.
+  const std::string part = std::string(path) + ".part";
+  {
+    SkPngEncoder::Options fast;  // (every frame of a test is written)
+    fast.fFilterFlags = SkPngEncoder::FilterFlag::kNone;
+    fast.fZLibLevel = 1;
+    SkFILEWStream out(part.c_str());
+    if (!out.isValid() || !SkPngEncoder::Encode(&out, pm, fast)) return false;
+  }
+  return rename(part.c_str(), path) == 0;
 }
 
 // The last frame shown (tests: "shot" in ANDROPKG_TEST_SCRIPT).
@@ -359,7 +375,7 @@ struct Dropped {
   }
   ~Dropped() {
     if (images.empty()) return;
-    std::lock_guard<std::recursive_mutex> g(andropkg_gpu::Mutex());
+    std::lock_guard<andropkg_gpu::Lock> g(andropkg_gpu::Mutex());
     images.clear();
   }
 };
@@ -1179,7 +1195,7 @@ extern "C" void andropkg_fix_pointer_dispatch(JNIEnv* env);  // (runtime/art/fra
 
 // Host input for the focused window, delivered on its Looper: a touch, or keyboard text.
 struct TouchEvent {
-  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink, kPhone, kDevice, kEdit, kCovers } kind = kTouch;
+  enum Kind { kTouch, kText, kDeleteBackward, kEnter, kKey, kFocus, kVisibility, kTurned, kLink, kPhone, kDevice, kEdit, kCovers, kLowMemory } kind = kTouch;
   int keycode = 0;
   int device = kTouchscreen, source = kSourceTouchscreen, meta = 0;
   int repeat = 0, scancode = 0, flags = 0;  // keys
@@ -1222,7 +1238,7 @@ struct {
 // dev.andropkg.system.HostApp: the host app's foreground/background state.
 struct {
   jclass clazz;
-  jmethodID setVisible, deviceTurned, openLink, phoneChanged, inputDevice, fallbackKey, keyboardCovers;
+  jmethodID setVisible, deviceTurned, openLink, phoneChanged, inputDevice, fallbackKey, keyboardCovers, lowMemory;
 } gHostApp;
 
 jclass LoadServicesClass(JNIEnv* env, const char* name) {
@@ -1247,6 +1263,7 @@ bool InitHostApp(JNIEnv* env) {
   gHostApp.deviceTurned = env->GetStaticMethodID(c, "deviceTurned", "()V");
   gHostApp.phoneChanged = env->GetStaticMethodID(c, "phoneChanged", "(Ljava/lang/String;)V");
   gHostApp.openLink = env->GetStaticMethodID(c, "openLink", "()V");
+  gHostApp.lowMemory = env->GetStaticMethodID(c, "lowMemory", "()V");
   gHostApp.inputDevice = env->GetStaticMethodID(c, "inputDevice", "(Ljava/lang/String;)V");
   gHostApp.keyboardCovers = env->GetStaticMethodID(c, "keyboardCovers", "(I)V");
   gHostApp.fallbackKey = env->GetStaticMethodID(c, "fallbackKey", "(III)J");
@@ -1312,6 +1329,11 @@ class InputReceiver : public android::MessageHandler {
       if (e.kind == TouchEvent::kLink) {
         if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.openLink);
         queue_->raiseAndClearException(env, "HostApp.openLink");
+        continue;
+      }
+      if (e.kind == TouchEvent::kLowMemory) {
+        if (InitHostApp(env)) env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.lowMemory);
+        queue_->raiseAndClearException(env, "HostApp.lowMemory");
         continue;
       }
       if (e.kind == TouchEvent::kPhone || e.kind == TouchEvent::kDevice) {
@@ -1818,13 +1840,16 @@ void ComposeLocked() {
     children[w] = LayerTree(w->layer).Take();
     anyChildren |= !children[w].empty();
   }
+  if (!gHostVisible) return;  // (nobody looks, and iOS lets no app use the GPU)
   if (andropkg_gpu::Enabled()) {
-    std::lock_guard<std::recursive_mutex> gpuLock(andropkg_gpu::Mutex());
-    // A copy in memory only when someone looks at it: no layer (the Mac), tests, the first
-    // frame (the runner checks it), test taps.
-    static uint64_t gpuFrames = 0;
+    std::lock_guard<andropkg_gpu::Lock> gpuLock(andropkg_gpu::Mutex());
+    // A copy in memory only when someone looks at it: no layer (the Mac), tests, test taps, and
+    // the first frame when the runner wants to check it.
+    static uint64_t shown = 0;
     static const bool keepFrames = TestsEnabled() || getenv("ANDROPKG_TEST_TAP") || getenv("ANDROPKG_FRAME_PNG");
-    bool readback = !andropkg_gpu::PresentsToLayer() || keepFrames || gpuFrames++ == 0;
+    static const bool keepFirst = getenv("ANDROPKG_KEEP_FRAME") != nullptr;
+    const bool first = shown++ == 0;
+    bool readback = !andropkg_gpu::PresentsToLayer() || keepFrames || (first && keepFirst);
     SkCanvas* canvas = andropkg_gpu::BeginFrame(gDisplayW, gDisplayH, readback);
     if (canvas != nullptr) {
       canvas->clear(SK_ColorBLACK);
@@ -1857,7 +1882,12 @@ void ComposeLocked() {
       }
       if (readback) gScreen.assign(static_cast<size_t>(gDisplayW) * gDisplayH, 0);
       andropkg_gpu::EndFrame(readback ? gScreen.data() : nullptr);
-      if (readback) Present(gScreen.data(), gDisplayW, gDisplayH, gDisplayW * 4);
+      if (readback) {
+        Present(gScreen.data(), gDisplayW, gDisplayH, gDisplayW * 4);
+        if (andropkg_gpu::PresentsToLayer() && !keepFrames) std::vector<uint32_t>().swap(gScreen);
+      } else if (FrameSink sink = first ? gSink.load() : nullptr) {
+        sink(nullptr, gDisplayW, gDisplayH, 0, gSinkCtx);
+      }
       return;
     }
   }
@@ -1903,7 +1933,7 @@ void ComposeLocked() {
 // What was drawn into a surface that no layer shows any more: a window's buffers are large. (The
 // surface itself stays: whoever draws into it may outlive the layer.)
 void Empty(WindowSurface* s) {
-  std::lock_guard<std::recursive_mutex> gpu(andropkg_gpu::Mutex());
+  std::lock_guard<andropkg_gpu::Lock> gpu(andropkg_gpu::Mutex());
   std::lock_guard<std::mutex> g(s->lock);
   s->gpuFrame.reset();
   s->videoImage.reset();
@@ -2210,6 +2240,26 @@ void wm_setWindow(JNIEnv*, jclass, jint id, jlong sc, jint fx, jint fy, jint fw,
   if (wasShown || visible) ComposeLocked();
 }
 
+// WindowManagerImpl.nativeSetOrder: all windows, the topmost last.
+void wm_setOrder(JNIEnv* env, jclass, jintArray jids) {
+  std::vector<jint> ids(static_cast<size_t>(env->GetArrayLength(jids)));
+  env->GetIntArrayRegion(jids, 0, static_cast<jsize>(ids.size()), ids.data());
+  std::lock_guard<std::mutex> g(gWmLock);
+  auto shown = [] {
+    std::vector<int> v;
+    for (HostWindow* w : VisibleTopDownLocked()) v.push_back(w->id);
+    return v;
+  };
+  const std::vector<int> before = shown();
+  for (size_t i = 0; i < ids.size(); i++) {
+    auto it = gWindows.find(ids[i]);
+    if (it != gWindows.end()) it->second.z = static_cast<int>(i);
+  }
+  if (shown() == before) return;
+  UpdateFocusLocked();
+  ComposeLocked();
+}
+
 // WindowManagerImpl.nativeSetDisplay: the display has this size and rotation now.
 void wm_setDisplay(JNIEnv*, jclass, jint w, jint h, jint rotation) {
   std::lock_guard<std::mutex> g(gWmLock);
@@ -2266,6 +2316,7 @@ void andropkg_graphics::RegisterWindowManager(void* jniEnv) {
   static const JNINativeMethod kMethods[] = {
       {"nativeSetWindow", "(IJIIIIIIIIIIFZ)V", reinterpret_cast<void*>(wm_setWindow)},
       {"nativeRemoveWindow", "(I)V", reinterpret_cast<void*>(wm_removeWindow)},
+      {"nativeSetOrder", "([I)V", reinterpret_cast<void*>(wm_setOrder)},
       {"nativeSetDisplay", "(III)V", reinterpret_cast<void*>(wm_setDisplay)},
       {"nativeDisplayDrawn", "()V", reinterpret_cast<void*>(wm_displayDrawn)},
       {"nativeDeviceRotation", "()I", reinterpret_cast<void*>(wm_deviceRotation)},
@@ -2586,7 +2637,8 @@ void PostHostEvent(const TouchEvent& e) {
 }
 
 void SetHostVisible(bool visible) {
-  gHostVisible = visible;
+  if (visible) andropkg_gpu::SetVisible(true);
+  if (gHostVisible.exchange(visible) != visible && !visible) andropkg_gpu::SetVisible(false);
   TouchEvent e;
   e.kind = TouchEvent::kVisibility;
   e.action = visible ? 1 : 0;
@@ -2596,6 +2648,12 @@ void SetHostVisible(bool visible) {
 void LinkOpened() {
   TouchEvent e;
   e.kind = TouchEvent::kLink;
+  PostHostEvent(e);
+}
+
+void LowMemory() {
+  TouchEvent e;
+  e.kind = TouchEvent::kLowMemory;
   PostHostEvent(e);
 }
 
@@ -2666,7 +2724,7 @@ namespace {
 //   ANDROPKG_TEST_TAP=x,y [+ ANDROPKG_TEST_TYPE=text], ANDROPKG_TEST_SWIPE=x1,y1,x2,y2,
 //   ANDROPKG_TEST_BACK=1, ANDROPKG_TEST_BACKGROUND=1 — one action each;
 //   ANDROPKG_TEST_SCRIPT="cmd; cmd; ..." — a scenario, with commands
-//     wait MS | tap X,Y | swipe X1,Y1,X2,Y2 | type TEXT | del | enter | key CODE | back |
+//     wait MS | tap X,Y | press TEXT (what shows it) | until TEXT (is there: a minute at most) | views (logs them) | swipe X1,Y1,X2,Y2 | type TEXT | del | enter | key CODE | back |
 //     ime type TEXT|enter|back N|correct N,TEXT|mark TEXT|unmark|select A,B|away (what the user does with
 //     iOS's keyboard; the display is covered by it with ANDROPKG_TEST_KEYBOARD=<height>) |
 //     accel X,Y,Z | shake (accelerometer samples) | mediacmd play|pause|toggle|next|previous|seek MS |
@@ -2676,7 +2734,7 @@ namespace {
 //     pad CODE[,MS] | stick AXIS=VALUE ... (the controller with id 10) |
 //     notify KEY|last open|dismiss|N [answer] (what the user does with a notification) |
 //     link URL (another iOS app opens it) | phone NAME=VALUE ... (andropkg_phone_changed) |
-//     bg | fg | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
+//     audio EVENT (andropkg_test_audio) | bg | fg | lowmem (iOS warns of it) | turn 0|90|180|270 (the device is turned: 90 has its top to the left) |
 //     shot PATH (the screen as shown now, as PNG) | log TEXT
 
 void Tap(float x, float y) {
@@ -2717,6 +2775,7 @@ extern "C" void andropkg_sensor_push(int type, const float* values, int count);
 extern "C" void andropkg_sensor_push_accuracy(int type, const float* values, int count, int accuracy);
 extern "C" void andropkg_media_command(const char* cmd, long long arg);
 extern "C" void andropkg_test_notify(const char* arg);
+extern "C" void andropkg_test_audio(const char* command);
 
 // Accelerometer samples at 50 Hz for `ms`; with `shake`, the x axis swings +-2.5 g.
 void PushAccel(float x, float y, float z, int ms, bool shake) {
@@ -2725,6 +2784,30 @@ void PushAccel(float x, float y, float z, int ms, bool shake) {
     andropkg_sensor_push(1 /* TYPE_ACCELEROMETER */, v, 3);
     usleep(20 * 1000);
   }
+}
+
+// dev.andropkg.system.TestViews: touches what shows `text`, once it is there; "": logs all that is on the screen.
+void TestPress(const std::string& text, int tries = 25, bool touch = true) {
+  AttachedEnv env(android::AndroidRuntime::getJavaVM());
+  if (!env) return;
+  jclass c = LoadServicesClass(env.get(), "dev.andropkg.system.TestViews");
+  if (c == nullptr) return;
+  if (text.empty()) {
+    env->CallStaticVoidMethod(c, env->GetStaticMethodID(c, "dump", "()V"));
+    return;
+  }
+  jmethodID find = env->GetStaticMethodID(c, "find", "(Ljava/lang/String;)J");
+  jstring what = env->NewStringUTF(text.c_str());
+  for (int i = 0; i < tries; i++, usleep(200 * 1000)) {
+    jlong at = env->CallStaticLongMethod(c, find, what);
+    if (env->ExceptionCheck()) return;
+    if (at == -1) continue;
+    const int x = static_cast<int>(at >> 32), y = static_cast<int>(at);
+    ALOGI("test: \"%s\" is at %d,%d", text.c_str(), x, y);
+    if (touch) Tap(static_cast<float>(x), static_cast<float>(y));
+    return;
+  }
+  ALOGW("test: \"%s\" is not on the screen", text.c_str());
 }
 
 void RunTestScript(std::string script) {
@@ -2753,6 +2836,12 @@ void RunTestScript(std::string script) {
         static const auto hit = reinterpret_cast<void (*)(float, float)>(dlsym(RTLD_DEFAULT, "andropkg_host_test_hit"));
         if (hit) hit(x, y);  // (logs the view that iOS finds there)
       }
+    } else if (op == "press") {
+      TestPress(arg);
+    } else if (op == "until") {
+      TestPress(arg, 300, /*touch=*/false);
+    } else if (op == "views") {
+      TestPress("");
     } else if (op == "hold" && sscanf(arg.c_str(), "%f,%f", &x, &y) == 2) {
       InjectTouch(0, x, y);
       usleep(900 * 1000);
@@ -2818,6 +2907,8 @@ void RunTestScript(std::string script) {
       size_t sp2 = arg.find(' ');
       std::string c = arg.substr(0, sp2);
       andropkg_media_command(c.c_str(), sp2 == std::string::npos ? 0 : atoll(arg.c_str() + sp2 + 1));
+    } else if (op == "audio") {
+      andropkg_test_audio(arg.c_str());
     } else if (op == "notify") {
       andropkg_test_notify(arg.c_str());
     } else if (op == "link") {
@@ -2831,6 +2922,8 @@ void RunTestScript(std::string script) {
       SetDeviceRotation(atoi(arg.c_str()) / 90);
     } else if (op == "bg" || op == "fg") {
       SetHostVisible(op == "fg");
+    } else if (op == "lowmem") {
+      LowMemory();
     } else if (op == "shot") {
       // A relative path is under $TMPDIR (on iOS: the app container's tmp/).
       std::string path = arg;
@@ -3105,7 +3198,7 @@ void DropSurface(JNIEnv* env, RendererProxy* p) {
 // The GPU's lock, where there is one, and that this thread draws: transactions made meanwhile
 // (a SurfaceView that moves with the tree) are applied with the frame.
 struct Drawing {
-  std::unique_lock<std::recursive_mutex> gpu{andropkg_gpu::Mutex(), std::defer_lock};
+  std::unique_lock<andropkg_gpu::Lock> gpu{andropkg_gpu::Mutex(), std::defer_lock};
   void* pool = objc_autoreleasePoolPush();
   bool outer = !std::exchange(tDrawing, true);
   Drawing() { Lock(); }
@@ -3121,6 +3214,8 @@ struct Drawing {
     if (outer) Drew();
   }
 };
+
+void hr_trimMemory(JNIEnv*, jclass, jint level) { andropkg_gpu::Trim(level); }
 
 jlong hr_createProxy(JNIEnv*, jclass, jboolean, jlong root) {
   Drawing d;
@@ -3725,7 +3820,7 @@ int UpdateTexImage(Texture* t, bool gpuHeld = false) {
   t->context = context;
   if (LatchLocked(t, gpuHeld)) return 0;
   g.unlock();
-  std::lock_guard<std::recursive_mutex> gpu(andropkg_gpu::Mutex());
+  std::lock_guard<andropkg_gpu::Lock> gpu(andropkg_gpu::Mutex());
   return UpdateTexImage(t, true);
 }
 
@@ -4179,6 +4274,7 @@ int register_andropkg_window(JNIEnv* env) {
   ZeroFillNatives(env, "android/graphics/HardwareRenderer");
   register_android_view_ThreadedRenderer(env);  // the process-wide config natives, as before
   static const JNINativeMethod kHardwareRenderer[] = {
+      M("nTrimMemory", "(I)V", hr_trimMemory),
       M("nCreateRootRenderNode", "()J", hr_createRootRenderNode),
       M("nCreateProxy", "(ZJ)J", hr_createProxy),
       M("nDeleteProxy", "(J)V", hr_deleteProxy),

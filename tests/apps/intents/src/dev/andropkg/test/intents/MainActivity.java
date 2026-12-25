@@ -169,6 +169,13 @@ public class MainActivity extends Activity {
         } catch (ActivityNotFoundException e) {
             log("no store: ActivityNotFoundException");
         }
+        // How apps send themselves to the background (iOS lets none).
+        Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ResolveInfo launcher = pm.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
+        startActivity(home);
+        log("home=" + launcher.activityInfo.packageName + " settings="
+                + has(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())))
+                + has(new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)));
     }
 
     private boolean has(Intent i) { return i.resolveActivity(getPackageManager()) != null; }

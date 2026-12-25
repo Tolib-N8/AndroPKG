@@ -218,20 +218,29 @@ target_include_directories(libinput PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen/inpu
 # Audio and media on Core Audio / AVFoundation (runtime/media, Objective-C++ with ARC; no AOSP
 # headers, so the Linux compat include setup does not apply to them).
 add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_session.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/notifications.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/host_bridge.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/camera.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_input.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/host_permissions.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/device.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/service_discovery.cc
             ${CMAKE_CURRENT_SOURCE_DIR}/media/bluetooth.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/bluetooth_peripheral.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/speech.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/contacts.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/calendar.mm)
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/calendar.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/face_detector.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_effects.cc)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/player_sound.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/player_film.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/player_av.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/sound_out.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/sound_codecs.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/video_codec.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/media_input.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_retriever.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/tags.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/media_extractor.cc
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer_mp4.cc
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer_matroska.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer_streams.cc
             ${CMAKE_CURRENT_SOURCE_DIR}/media/codec_encoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/encoders.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/container_writer.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_recorder.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/image_core.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/image_reader.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_writer.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/image_writer.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_natives.cc
             ${CMAKE_CURRENT_SOURCE_DIR}/media/ndk_image.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/ndk_media.cc)
 add_library(andropkg_soundpool OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/soundpool.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm)
@@ -247,7 +256,7 @@ endforeach()
 andropkg_jni_dylib(libmedia_jni andropkg_media_player libvorbisidec libopus)
 target_link_libraries(libmedia_jni_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework CoreMedia"
                       "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreVideo" "-framework QuartzCore"
-                      "-framework Accelerate" "-framework CoreGraphics")
+                      "-framework Accelerate" "-framework CoreGraphics" "-framework MediaToolbox" "-framework ImageIO")
 andropkg_jni_dylib(libsoundpool andropkg_soundpool libvorbisidec libopus)
 target_link_libraries(libsoundpool_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework AudioToolbox"
                       "-framework CoreMedia" "-framework VideoToolbox" "-framework CoreVideo")
@@ -314,10 +323,11 @@ target_link_libraries(andropkg_ndk PRIVATE andropkg_art libandroid_runtime_dylib
 
 # ---- EGL + GLES (runtime/opengl): libandropkg_gl -----------------------------------------------
 # EGL 1.4 (egl.m: OpenGL ES/EAGL on iOS, OpenGL 2.1 as a GLES 2.0 stand-in on macOS) for NDK code
-# (libandropkg_ndk resolves bionic_egl*/bionic_gl* here) and the framework's GL JNI (EGL14, EGL10,
+# (libandropkg_ndk resolves bionic_egl*/bionic_gl* here) and the framework's GL JNI (EGL14, EGL15, EGL10,
 # GLES10-32, GL10, GLUtils), which libandroid_runtime registers at startup through andropkg_register_opengl.
 set(_gljni ${ANDROPKG_AOSP}/frameworks/base/core/jni)
-add_library(andropkg_gljni OBJECT ${_gljni}/android_opengl_EGL14.cpp ${_gljni}/android_opengl_EGLExt.cpp
+add_library(andropkg_gljni OBJECT ${_gljni}/android_opengl_EGL14.cpp ${_gljni}/android_opengl_EGL15.cpp
+  ${_gljni}/android_opengl_EGLExt.cpp
   ${_gljni}/android_opengl_GLES10.cpp ${_gljni}/android_opengl_GLES10Ext.cpp
   ${_gljni}/android_opengl_GLES11.cpp ${_gljni}/android_opengl_GLES11Ext.cpp
   ${_gljni}/android_opengl_GLES20.cpp ${_gljni}/android_opengl_GLES30.cpp
@@ -380,21 +390,34 @@ if(ANDROPKG_PLATFORM STREQUAL "macos")
   add_dependencies(dalvikvm libjavacore_dylib libopenjdk_dylib libicu_jni_dylib libmedia_jni_dylib libsoundpool_dylib andropkg_ndk andropkg_gl)
 endif()
 
-# dex2oat: Android bytecode -> arm64 code on the Mac, ahead of time (iOS runs no code made on the
-# phone). Its own copy of nothing: the runtime it needs is libart.dylib.
+# dex2oat: Android bytecode -> arm64 code, ahead of time (iOS runs no code that is not signed). Its
+# own copy of nothing: the runtime it needs is libart.dylib.
 if(TARGET dex2oat_main)
   foreach(_t libart-compiler libart-dex2oat dex2oat_main)
     target_include_directories(${_t} PRIVATE ${ANDROPKG_ASM_DEFINES_DIR})
     add_dependencies(${_t} andropkg_asm_defines)
   endforeach()
-  add_executable(dex2oat $<TARGET_OBJECTS:dex2oat_main> $<TARGET_OBJECTS:libart-dex2oat>
-                 $<TARGET_OBJECTS:libart-compiler> $<TARGET_OBJECTS:libart-dexlayout>
-                 $<TARGET_OBJECTS:libart-disassembler> $<TARGET_OBJECTS:libvixl>)
-  target_link_libraries(dex2oat PRIVATE andropkg_art z)
-  set_target_properties(dex2oat PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
+  set(_dex2oat $<TARGET_OBJECTS:dex2oat_main> $<TARGET_OBJECTS:libart-dex2oat>
+      $<TARGET_OBJECTS:libart-compiler> $<TARGET_OBJECTS:libart-dexlayout>
+      $<TARGET_OBJECTS:libart-disassembler> $<TARGET_OBJECTS:libvixl>)
 
-  # profman: which methods dex2oat compiles.
-  add_executable(profman $<TARGET_OBJECTS:profman_main>)
-  target_link_libraries(profman PRIVATE andropkg_art z)
-  set_target_properties(profman PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
+  # In the process that asks for it: AndroPkg's launcher, for the apps installed on the iPhone.
+  add_library(andropkg_compiler SHARED ${_dex2oat} ${CMAKE_CURRENT_SOURCE_DIR}/aot/compiler.cc)
+  target_include_directories(andropkg_compiler PRIVATE $<TARGET_PROPERTY:dex2oat_main,INCLUDE_DIRECTORIES>)
+  target_compile_options(andropkg_compiler PRIVATE $<TARGET_PROPERTY:dex2oat_main,COMPILE_OPTIONS>)
+  target_link_libraries(andropkg_compiler PRIVATE andropkg_art z)
+  target_link_options(andropkg_compiler PRIVATE "LINKER:-dead_strip" "LINKER:-exported_symbol,_andropkg_compile*")
+  set_target_properties(andropkg_compiler PROPERTIES LINKER_LANGUAGE CXX INSTALL_NAME_DIR "@rpath"
+                        BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
+
+  if(ANDROPKG_PLATFORM STREQUAL "macos")
+    add_executable(dex2oat ${_dex2oat})
+    target_link_libraries(dex2oat PRIVATE andropkg_art z)
+    set_target_properties(dex2oat PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
+
+    # profman: which methods dex2oat compiles.
+    add_executable(profman $<TARGET_OBJECTS:profman_main>)
+    target_link_libraries(profman PRIVATE andropkg_art z)
+    set_target_properties(profman PROPERTIES BUILD_RPATH "@loader_path" LINKER_LANGUAGE CXX)
+  endif()
 endif()

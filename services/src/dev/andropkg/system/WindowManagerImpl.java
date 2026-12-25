@@ -127,6 +127,7 @@ final class WindowManagerImpl {
     static void fillInsets(Object insetsState) {
         int w = display.width, h = display.height;
         Hidden.call(insetsState, "setDisplayFrame", new Rect(0, 0, w, h));
+        Hidden.call(insetsState, "setDisplayShape", display.shape());
         addBar(insetsState, 0, WindowInsets.Type.statusBars(), new Rect(0, 0, w, display.insetTop));
         addBar(insetsState, 1, WindowInsets.Type.navigationBars(), new Rect(0, h - display.insetBottom, w, h));
         addBar(insetsState, 0, WindowInsets.Type.ime(), new Rect(0, h - Math.min(imeHeight, h * 2 / 3), w, h));
@@ -147,10 +148,12 @@ final class WindowManagerImpl {
             Hidden.call(insetsState, "removeSource", id);
             return;
         }
-        Object source = Hidden.call(insetsState, "getOrCreateSource", id, type);
+        // (A new one each time: the window keeps those it was given last, and compares.)
+        Object source = Hidden.newInstance(Hidden.cls("android.view.InsetsSource"), id, type);
         Hidden.call(source, "setFrame", frame);
         Hidden.call(source, "setVisible", type == WindowInsets.Type.ime() ? imeShown
                 : (type & WindowInsets.Type.systemBars() & ~shownBars) == 0);
+        Hidden.call(insetsState, "addSource", source);
     }
 
     /** The system bars shown now (WindowInsets.Type): the app in front may hide them. */
@@ -162,6 +165,13 @@ final class WindowManagerImpl {
     private static IBinder imeTarget;  // the window it types into: that one shows and hides it, animated
 
     static void imeCovers(int height) { session.imeCovers(height); }
+    /** The windows of an activity that has come to the front. */
+    static void toFront(IBinder activity) {
+        if (android.os.Looper.getMainLooper().isCurrentThread()) session.toFront(activity);
+        else new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> session.toFront(activity));
+    }
+    /** How far up a window is (by its IWindow), -1: it is not there. */
+    static int position(IBinder window) { return session.position(window); }
     static void setImeTarget(IBinder window, boolean show, boolean hide) { session.setImeTarget(window, show, hide); }
 
     /** The process's configuration: the phone's settings, on this display. */
@@ -187,7 +197,6 @@ final class WindowManagerImpl {
             final Object window;  // IWindow
             final IBinder client;
             final Win parent;  // sub-windows (panels, popups): the window they are attached to
-            final int z;
             final android.view.WindowManager.LayoutParams attrs = new android.view.WindowManager.LayoutParams();
             int requestedVisibleTypes = android.view.WindowInsets.Type.systemBars();
             SurfaceControl sc;
@@ -196,18 +205,21 @@ final class WindowManagerImpl {
             final Rect frame = new Rect();
             final Object configuration = Hidden.newInstance(Hidden.cls("android.util.MergedConfiguration"));  // reported last
 
-            Win(int id, Object window, Win parent, int z) {
+            Win(int id, Object window, Win parent, android.view.WindowManager.LayoutParams attrs) {
                 this.id = id;
                 this.window = window;
                 this.client = key(window);
                 this.parent = parent;
-                this.z = z;
+                this.attrs.copyFrom(attrs);
             }
+
+            /** Itself, or the window its parents come from. */
+            Win root() { return parent != null ? parent.root() : this; }
         }
 
-        private final Map<IBinder, Win> windows = new HashMap<>();
+        private final Map<IBinder, Win> windows = java.util.Collections.synchronizedMap(new HashMap<>());
+        private final List<Win> order = new ArrayList<>();  // the same, the topmost last (synchronized: any thread may have windows)
         private int nextId = 1;
-        private int nextSeq = 1;
         private final Object layout = Hidden.newInstance(Hidden.cls("android.view.WindowLayout"));
 
         private static IBinder key(Object window) {
@@ -218,23 +230,103 @@ final class WindowManagerImpl {
             return type >= 1000 && type <= 1999;  // FIRST_SUB_WINDOW .. LAST_SUB_WINDOW
         }
 
-        /** Z-order as WMS's policy layers it: app windows, their sub-windows, then system windows. */
-        private int zFor(android.view.WindowManager.LayoutParams a, Win parent) {
-            int seq = nextSeq++;
-            if (parent != null && isSubWindow(a.type)) {
-                int sub;
-                switch (a.type) {
-                    case 1001: sub = -2; break;  // TYPE_APPLICATION_MEDIA: below its parent
-                    case 1004: sub = -1; break;  // TYPE_APPLICATION_MEDIA_OVERLAY
-                    case 1002: sub = 2; break;   // TYPE_APPLICATION_SUB_PANEL
-                    case 1005: sub = 3; break;   // TYPE_APPLICATION_ABOVE_SUB_PANEL
-                    default: sub = 1;            // PANEL, ATTACHED_DIALOG
-                }
-                return parent.z + sub * 1000 + seq % 1000;
+        /** How far above the window it belongs to a sub-window is (WindowManagerPolicy.getSubWindowLayerFromTypeLw). */
+        private static int subLayer(int type) {
+            switch (type) {
+                case 1001: return -2;  // TYPE_APPLICATION_MEDIA: below it
+                case 1004: return -1;  // TYPE_APPLICATION_MEDIA_OVERLAY
+                case 1002: return 2;   // TYPE_APPLICATION_SUB_PANEL
+                case 1005: return 3;   // TYPE_APPLICATION_ABOVE_SUB_PANEL
+                default: return 1;     // PANEL, ATTACHED_DIALOG
             }
-            int base = a.type < 1000 ? 1 : 2;  // application windows, then system (toasts, overlays)
-            return base * 100_000_000 + seq * 10_000;
         }
+
+        /** Application windows, then system ones: toasts, then overlays. */
+        private static int layer(Win root) {
+            return root.attrs.type < 1000 ? 0 : root.attrs.type == android.view.WindowManager.LayoutParams.TYPE_TOAST ? 1 : 2;
+        }
+
+        /**
+         * Puts a new window where WMS has it. The windows of an activity are together, in the order of the
+         * activities; its own is under its others, whichever came first (a dialog from onCreate is there
+         * before it). Sub-windows are around the one they belong to.
+         */
+        private void insert(Win w) {
+            List<IBinder> activities = AndroPkgSystem.stack.tokens();
+            synchronized (order) {
+                order.add(placeFor(w, activities), w);
+            }
+            tellOrder();
+        }
+
+        private int placeFor(Win w, List<IBinder> activities) {
+            if (w.parent != null) {
+                Win root = w.root();
+                int sub = subLayer(w.attrs.type), at = order.indexOf(root);
+                if (sub < 0) {
+                    while (at > 0 && order.get(at - 1).root() == root && subLayer(order.get(at - 1).attrs.type) >= sub) at--;
+                } else {
+                    for (at++; at < order.size() && order.get(at).root() == root && subLayer(order.get(at).attrs.type) <= sub; ) at++;
+                }
+                return at;
+            }
+            int first = -1, last = -1, over = -1, end = order.size();
+            int mine = activities.indexOf(w.attrs.token);
+            for (int i = 0; i < order.size(); i++) {
+                Win root = order.get(i).root();
+                if (layer(root) > layer(w)) {
+                    end = i;
+                    break;
+                }
+                if (layer(w) != 0) continue;
+                if (w.attrs.token != null && root.attrs.token == w.attrs.token) {
+                    if (first < 0) first = i;
+                    last = i + 1;
+                } else if (mine >= 0 && over < 0 && activities.indexOf(root.attrs.token) > mine) {
+                    over = i;
+                }
+            }
+            if (first < 0) return over >= 0 ? over : end;
+            return w.attrs.type == android.view.WindowManager.LayoutParams.TYPE_BASE_APPLICATION ? first : last;
+        }
+
+        /** An activity has come to the front: its windows with it. */
+        void toFront(IBinder token) {
+            synchronized (order) {
+                List<Win> its = new ArrayList<>(order);
+                its.removeIf(w -> w.root().attrs.token != token);
+                order.removeAll(its);
+                int end = 0;
+                while (end < order.size() && layer(order.get(end).root()) == 0) end++;
+                order.addAll(end, its);
+            }
+            tellOrder();
+        }
+
+        private List<Win> all() {
+            synchronized (order) {
+                return new ArrayList<>(order);
+            }
+        }
+
+        private int position(Win w) {
+            synchronized (order) {
+                return order.indexOf(w);
+            }
+        }
+
+        private void tellOrder() {
+            List<Win> all = all();
+            int[] ids = new int[all.size()];
+            for (int i = 0; i < ids.length; i++) ids[i] = all.get(i).id;
+            try {
+                nativeSetOrder(ids);
+            } catch (UnsatisfiedLinkError e) {
+                // (No window has a surface yet: each comes with its place then.)
+            }
+        }
+
+        int position(IBinder window) { return position(windows.get(window)); }
 
         // addToDisplayAsUser(IWindow, LayoutParams, int viewVisibility, int displayId, int userId,
         //     int requestedVisibleTypes, InputChannel out, InsetsState out,
@@ -244,13 +336,13 @@ final class WindowManagerImpl {
                 Object outActiveControls, Rect outAttachedFrame, float[] outSizeCompatScale) {
             android.view.WindowManager.LayoutParams lp = (android.view.WindowManager.LayoutParams) attrs;
             Win parent = isSubWindow(lp.type) && lp.token != null ? windows.get(lp.token) : null;
-            Win w = new Win(nextId++, window, parent, zFor(lp, parent));
-            w.attrs.copyFrom(lp);
+            Win w = new Win(nextId++, window, parent, lp);
             w.requestedVisibleTypes = requestedVisibleTypes;
             windows.put(w.client, w);
+            insert(w);
             // The window's input channel names it: the runtime routes input by this id.
             if (outInputChannel != null) Hidden.setField(outInputChannel, "mPtr", (long) w.id);
-            Log.i(TAG, "window added: " + lp.getTitle() + (DEBUG ? " type=" + lp.type + " z=" + w.z : ""));
+            Log.i(TAG, "window added: " + lp.getTitle() + (DEBUG ? " type=" + lp.type + " at " + position(w) + " of " + windows.size() : ""));
             fillInsets(outInsetsState);
             if (outActiveControls != null) Hidden.call(outActiveControls, "set", controls(w, false));
             if (outAttachedFrame != null) {
@@ -327,7 +419,7 @@ final class WindowManagerImpl {
                 nativeSetWindow(w.id, (long) Hidden.getField(w.sc, "mNativeObject"),
                         w.frame.left, w.frame.top, w.frame.width(), w.frame.height(),
                         w.frame.left - si.left, w.frame.top - si.top, sw, sh,
-                        w.z, w.attrs.flags, dim, visible);
+                        position(w), w.attrs.flags, dim, visible);
                 updateBars();  // (the first window: the host can be told now)
             }
             return result;
@@ -366,8 +458,8 @@ final class WindowManagerImpl {
 
         /** IWindow.resized for the windows there are: another display size, other system bars. */
         void resizeAll(boolean layoutAgain) {
-            List<Win> all = new ArrayList<>(windows.values());
-            all.sort((a, b) -> Integer.compare(a.z, b.z));  // (a parent's frame before its panels')
+            List<Win> all = all();
+            all.sort((a, b) -> Boolean.compare(a.parent != null, b.parent != null));  // (a parent's frame before its panels')
             for (Win w : all) {
                 if (!w.visible || !isShown(w)) continue;  // it asks again when it is shown
                 Object frames = Hidden.newInstance(Hidden.cls("android.window.ClientWindowFrames"));
@@ -441,8 +533,8 @@ final class WindowManagerImpl {
         /** The top window that fills the display says which system bars show, as in WMS's DisplayPolicy. */
         private void updateBars() {
             Win front = null;
-            for (Win w : windows.values()) {
-                if (!w.visible || w.attrs.type >= 1000 || (front != null && w.z < front.z)) continue;
+            for (Win w : all()) {
+                if (!w.visible || w.attrs.type >= 1000) continue;
                 if (w.attrs.width != -1 || w.attrs.height != -1) continue;  // MATCH_PARENT
                 front = w;
             }
@@ -464,6 +556,10 @@ final class WindowManagerImpl {
         public void remove(Object window) {
             Win w = windows.remove(key(window));
             if (w == null) return;
+            synchronized (order) {
+                order.remove(w);
+            }
+            tellOrder();
             updateBars();
             screenChanged();
             if (w.sc != null) {
@@ -476,11 +572,10 @@ final class WindowManagerImpl {
 
         /** What the windows want of the screen: the top one last. */
         private void screenChanged() {
-            List<Win> all = new ArrayList<>(windows.values());
-            all.removeIf(w -> !w.visible);
-            all.sort((a, b) -> Integer.compare(a.z, b.z));
             List<android.view.WindowManager.LayoutParams> attrs = new ArrayList<>();
-            for (Win w : all) attrs.add(w.attrs);
+            for (Win w : all()) {
+                if (w.visible) attrs.add(w.attrs);
+            }
             PowerImpl.INSTANCE.windows(attrs);
         }
 
@@ -495,6 +590,9 @@ final class WindowManagerImpl {
             boolean visible);
 
     static native void nativeRemoveWindow(int id);
+
+    /** All windows, the topmost last. */
+    static native void nativeSetOrder(int[] ids);
 
     /** The display has another size and rotation: shown once the windows are drawn for it. */
     static native void nativeSetDisplay(int width, int height, int rotation);

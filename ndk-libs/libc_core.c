@@ -66,7 +66,7 @@ NDK_EXPORT char *bionic___gnu_strerror_r(int e, char *buf, size_t len) {
 }
 
 NDK_EXPORT void bionic_perror(const char *s) {
-    fprintf(stderr, "%s%s%s\n", s && *s ? s : "", s && *s ? ": " : "", bionic_strerror(errno));
+    fprintf(ndk_std_stream(2), "%s%s%s\n", s && *s ? s : "", s && *s ? ": " : "", bionic_strerror(errno));
 }
 
 // ---- atexit / __cxa_atexit / __cxa_finalize ------------------------------------------------------
@@ -136,6 +136,9 @@ NDK_EXPORT int bionic___cxa_thread_atexit_impl(void (*fn)(void *), void *obj, vo
     return 0;
 }
 
+/// Thread-local variables of code built with the traditional dialect (others: andropkg_tlsdesc).
+NDK_EXPORT void *bionic___tls_get_addr(const uint64_t variable[2]) { return andropkg_tls_address(variable[0], variable[1]); }
+
 // ---- stack protector, abort, assert -----------------------------------------------------------
 
 NDK_EXPORT uintptr_t bionic___stack_chk_guard;
@@ -173,12 +176,6 @@ NDK_EXPORT void bionic_exit(int status) {
 }
 
 // ---- process / thread identity ---------------------------------------------------------------
-
-NDK_EXPORT int bionic_gettid(void) {
-    uint64_t tid = 0;
-    pthread_threadid_np(NULL, &tid);
-    return (int)(tid & 0x7fffffff);
-}
 
 NDK_EXPORT char **bionic_environ;
 NDK_EXPORT const char *bionic___progname = "app_process64";
@@ -365,97 +362,5 @@ NDK_EXPORT char *bionic___gnu_basename(const char *path) {
     return (char *)(s ? s + 1 : path);
 }
 
-// ---- syscall(2): Linux numbers through the shim's dispatcher (also behind `svc #0`) ------------
-#include "andropkg/syscall.h"
-// Linux arm64 syscall numbers served by the NDK layer's translating wrappers (paths, flags,
-// structs): raw syscall() users (root checkers, crash reporters) get the same semantics.
-typedef long (*sysfn)(long, long, long, long, long, long);
-#define W(name) extern long bionic_##name();
-#define WRAPPERS(X) X(openat) X(fstat) X(fstatat) X(readlinkat) X(faccessat) X(unlinkat) X(mkdirat) \
-    X(renameat) X(lseek) X(pipe2) X(dup) X(dup3) X(ppoll) X(prctl) X(uname) X(nanosleep)                \
-    X(clock_nanosleep) X(kill) X(madvise) X(mmap) X(munmap) X(mprotect) X(sched_getaffinity) X(statfs) \
-    X(fstatfs) X(getrlimit) X(eventfd) X(epoll_create1) X(epoll_ctl) X(epoll_pwait) X(socket)           \
-    X(connect) X(sendto) X(recvfrom) X(sigaltstack) X(sigprocmask) X(ioctl) X(fcntl) X(sigaction)
-WRAPPERS(W)
-#undef W
-static sysfn syscall_wrapper(long nr) {
-    switch (nr) {
-    case 56: return (sysfn)bionic_openat;
-    case 80: return (sysfn)bionic_fstat;
-    case 79: return (sysfn)bionic_fstatat;
-    case 78: return (sysfn)bionic_readlinkat;
-    case 48: return (sysfn)bionic_faccessat;
-    case 35: return (sysfn)bionic_unlinkat;
-    case 34: return (sysfn)bionic_mkdirat;
-    case 38: return (sysfn)bionic_renameat;
-    case 62: return (sysfn)bionic_lseek;
-    case 59: return (sysfn)bionic_pipe2;
-    case 23: return (sysfn)bionic_dup;
-    case 24: return (sysfn)bionic_dup3;
-    case 73: return (sysfn)bionic_ppoll;
-    case 167: return (sysfn)bionic_prctl;
-    case 160: return (sysfn)bionic_uname;
-    case 101: return (sysfn)bionic_nanosleep;
-    case 115: return (sysfn)bionic_clock_nanosleep;
-    case 129: return (sysfn)bionic_kill;
-    case 233: return (sysfn)bionic_madvise;
-    case 222: return (sysfn)bionic_mmap;
-    case 215: return (sysfn)bionic_munmap;
-    case 226: return (sysfn)bionic_mprotect;
-    case 123: return (sysfn)bionic_sched_getaffinity;
-    case 43: return (sysfn)bionic_statfs;
-    case 44: return (sysfn)bionic_fstatfs;
-    case 163: return (sysfn)bionic_getrlimit;
-    case 19: return (sysfn)bionic_eventfd;  // eventfd2(initval, flags)
-    case 20: return (sysfn)bionic_epoll_create1;
-    case 21: return (sysfn)bionic_epoll_ctl;
-    case 22: return (sysfn)bionic_epoll_pwait;
-    case 198: return (sysfn)bionic_socket;
-    case 203: return (sysfn)bionic_connect;
-    case 206: return (sysfn)bionic_sendto;
-    case 207: return (sysfn)bionic_recvfrom;
-    case 132: return (sysfn)bionic_sigaltstack;
-    case 135: return (sysfn)bionic_sigprocmask;  // rt_sigprocmask(how, set, old, sigsetsize)
-    case 134: return (sysfn)bionic_sigaction;    // rt_sigaction(sig, act, old, sigsetsize)
-    case 29: return (sysfn)bionic_ioctl;
-    case 25: return (sysfn)bionic_fcntl;
-    }
-    return NULL;
-}
-
-// Raw `svc` instructions (anti-tamper code makes syscalls without libc) reach the shim's
-// andropkg_syscall, which asks this first: the same emulation syscall() gets. Linux convention:
-// the result, or -errno.
-static long svc_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
-    static int trace = -1;
-    if (trace < 0) trace = getenv("ANDROPKG_LOG_SVC") != NULL;
-    sysfn f = syscall_wrapper(nr);
-    if (trace) ndk_log(NDK_LOG_INFO, "svc %ld (%lx, %lx, %lx)%s", nr, a0, a1, a2, f ? "" : " -> shim");
-    if (!f) return ANDROPKG_SYSCALL_UNHANDLED;
-    errno = 0;
-    long r = f(a0, a1, a2, a3, a4, a5);
-    bool wide = nr == 222 || nr == 62 || nr == 206 || nr == 207;  // mmap, lseek, sendto, recvfrom
-    if (!wide) r = (long)(int)r;
-    if (r == -1 && errno != 0) return -(long)errno;  // (errno holds the Linux value: ndk_fix_errno)
-    return r;
-}
-
-__attribute__((constructor)) static void install_svc_syscalls(void) { andropkg_syscall_hook = svc_syscall; }
-
-NDK_EXPORT long bionic_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
-    sysfn f = syscall_wrapper(nr);
-    if (f) {  // (errno set by it)
-        long r = f(a0, a1, a2, a3, a4, a5);
-        bool wide = nr == 222 || nr == 62 || nr == 206 || nr == 207;  // mmap, lseek, sendto, recvfrom
-        return wide ? r : (long)(int)r;  // the others return int: the upper half is undefined
-    }
-    long r = andropkg_syscall(nr, a0, a1, a2, a3, a4, a5);
-    if (r < 0 && r > -4096) {
-        if (r == -38) ndk_log(NDK_LOG_WARN, "syscall %ld is not emulated", nr);
-        errno = (int)-r;
-        return -1;
-    }
-    return r;
-}
 NDK_EXPORT ssize_t bionic_getrandom(void *buf, size_t n, unsigned flags) { (void)flags; arc4random_buf(buf, n); return (ssize_t)n; }
 NDK_EXPORT int bionic_getentropy(void *buf, size_t n) { arc4random_buf(buf, n); return 0; }

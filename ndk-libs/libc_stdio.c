@@ -17,12 +17,24 @@
 
 // ---- streams -------------------------------------------------------------------------------------
 
+// The app's own, on descriptors 0, 1 and 2. It may put others in their place with dup2(), to log what it prints: the
+// runtime's output does not go there (runtime/compat/src/own_streams.cc).
+static FILE *g_std[3];
+FILE *ndk_std_stream(int i) { return g_std[i]; }
+#undef stdin
+#undef stdout
+#undef stderr
+#define stdin g_std[0]
+#define stdout g_std[1]
+#define stderr g_std[2]
+
 NDK_EXPORT char bionic___sF[3][152];  // sizeof(FILE) in bionic (LP64)
 NDK_EXPORT FILE *bionic_stdin, *bionic_stdout, *bionic_stderr;
 __attribute__((constructor)) static void init_streams(void) {
-    bionic_stdin = stdin;
-    bionic_stdout = stdout;
-    bionic_stderr = stderr;
+    bionic_stdin = stdin = fdopen(0, "r");
+    bionic_stdout = stdout = fdopen(1, "w");
+    bionic_stderr = stderr = fdopen(2, "w");
+    if (stderr) setvbuf(stderr, NULL, _IONBF, 0);
 }
 
 static inline FILE *F(FILE *f) {

@@ -35,6 +35,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     static native String timers();
     static native String threads();
     static native String texts(String dir);
+    static native String sockets(String dir);
     static native String system();
 
     private static final boolean PRETEND = System.getenv("ANDROPKG_TEST_SENSORS") != null;
@@ -143,6 +144,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         log("timers " + timers());
         log("threads " + threads());
         log("texts" + texts(getCacheDir().getPath()));
+        log("sockets" + sockets(getCacheDir().getPath()));
         log("system " + system());
         log("done");
         if (System.getProperty("andropkg.test.autofinish") != null) finish();

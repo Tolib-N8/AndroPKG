@@ -80,6 +80,9 @@ final class HostApp {
         if (link != null) AndroPkgSystem.startActivity(link, null, null, null, -1);
     }
 
+    /** iOS needs memory (window_jni.cc). */
+    static void lowMemory() { AppProcess.lowMemory(); }
+
     static void setVisible(boolean v) {
         if (v == visible) return;
         visible = v;
@@ -91,9 +94,11 @@ final class HostApp {
             AlarmManagerImpl.INSTANCE.arm();
             DownloadsProvider.resume();
             AndroPkgSystem.clipboard.changed();
+            AppProcess.shown();
             AndroPkgSystem.stack.foreground();
         } else {
             AndroPkgSystem.stack.background();
+            AppProcess.hidden();
         }
     }
 }

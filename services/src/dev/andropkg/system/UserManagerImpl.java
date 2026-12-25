@@ -13,7 +13,7 @@ final class UserManagerImpl {
             int flags = (int) Hidden.getField(ui, "FLAG_PRIMARY") | (int) Hidden.getField(ui, "FLAG_ADMIN")
                     | (int) Hidden.getField(ui, "FLAG_FULL") | (int) Hidden.getField(ui, "FLAG_SYSTEM")
                     | (int) Hidden.getField(ui, "FLAG_MAIN");
-            owner = Hidden.newInstance(ui, 0, "Owner", flags);
+            owner = Hidden.newInstance(ui, 0, "Owner", null, flags, "android.os.usertype.full.SYSTEM");
         }
         return owner;
     }
@@ -22,6 +22,7 @@ final class UserManagerImpl {
     public boolean isUserUnlockingOrUnlocked(int userId) { return userId == 0; }
     public boolean isUserRunning(int userId) { return userId == 0; }
     public boolean isUserForeground(int userId) { return userId == 0; }
+    public boolean isAdminUser(int userId) { return userId == 0; }
     public boolean isUserVisible(int userId) { return userId == 0; }
     public Object getUserInfo(int userId) { return userId == 0 ? owner() : null; }
     public Object getPrimaryUser() { return owner(); }

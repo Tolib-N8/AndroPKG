@@ -62,6 +62,8 @@ extern int register_android_os_SystemProperties(JNIEnv* env);
 extern int register_andropkg_binder_stubs(JNIEnv* env);
 extern int register_andropkg_process_stubs(JNIEnv* env);
 extern int register_andropkg_framework_stubs(JNIEnv* env);
+extern int register_andropkg_absent_devices(JNIEnv* env);
+extern int register_andropkg_local_sockets(JNIEnv* env);
 extern int register_andropkg_parcel(JNIEnv* env);
 extern int register_andropkg_window(JNIEnv* env);
 extern int register_andropkg_sensors(JNIEnv* env);
@@ -100,6 +102,10 @@ extern int register_android_text_Hyphenator(JNIEnv* env);
 extern int register_android_util_CharsetUtils(JNIEnv* env);
 extern int register_android_util_jar_StrictJarFile(JNIEnv* env);
 extern int register_android_content_res_Configuration(JNIEnv* env);
+extern int register_android_content_res_ObbScanner(JNIEnv* env);
+extern int register_android_os_SharedMemory(JNIEnv* env);
+extern int register_android_os_MemoryFile(JNIEnv* env);
+extern int register_android_util_MemoryIntArray(JNIEnv* env);
 }  // namespace android
 
 // hwui's android.graphics.* JNI (frameworks/base/libs/hwui/apex/jni_runtime.cpp).
@@ -127,6 +133,8 @@ static const RegJni kRegistrations[] = {
     {"Binder (andropkg stubs)", register_andropkg_binder_stubs},
     {"Process (andropkg)", register_andropkg_process_stubs},
     {"framework stubs (andropkg)", register_andropkg_framework_stubs},
+    {"absent devices (andropkg)", register_andropkg_absent_devices},
+    {"local sockets (andropkg)", register_andropkg_local_sockets},
     {"ApkAssets", register_android_content_res_ApkAssets},
     {"AssetManager", register_android_content_AssetManager},
     {"StringBlock", register_android_content_StringBlock},
@@ -148,6 +156,10 @@ static const RegJni kRegistrations[] = {
     {"android_util_CharsetUtils", register_android_util_CharsetUtils},
     {"android_util_jar_StrictJarFile", register_android_util_jar_StrictJarFile},
     {"android_content_res_Configuration", register_android_content_res_Configuration},
+    {"ObbScanner", register_android_content_res_ObbScanner},
+    {"SharedMemory", register_android_os_SharedMemory},
+    {"MemoryFile", register_android_os_MemoryFile},
+    {"MemoryIntArray", register_android_util_MemoryIntArray},
     {"Parcel (andropkg)", register_andropkg_parcel},
     {"android.graphics (hwui)", register_hwui_graphics},
     {"window system (andropkg)", register_andropkg_window},

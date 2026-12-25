@@ -58,9 +58,10 @@ else
   dex=${2:-test/$(echo "$main" | tr 'A-Z' 'a-z' | sed 's/test$//').dex}
   envs="\"ANDROPKG_MAIN\": \"$main\", \"ANDROPKG_DEX\": \"$dex\""
 fi
+[ "${1:-}" != --apk ] || envs="$envs, \"ANDROPKG_KEEP_FRAME\": \"1\""
 # Test hooks (ANDROPKG_TEST_TAP=x,y in window pixels, _TYPE, _SWIPE, _BACK, _BACKGROUND)
 # are passed through to the app.
-for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|ARGS|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_AOT|NO_GPU|NO_RENDER_THREAD|SOFTWARE_VIEWS|REDRAW_ALL|GL_READBACK|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
+for v in $(env | sed -En 's/^(ANDROPKG_((TEST|LOG)_[A-Z_]*|ARGS|RENDER_SCALE|DIRTY_RECTS|VERBOSE|NO_NTERP|NO_AOT|VM_OPTIONS|NO_GPU|NO_RENDER_THREAD|SOFTWARE_VIEWS|REDRAW_ALL|GL_READBACK|NO_VDEX_CACHE|VDEX_CACHE|VDEX_DELAY_MS))=.*/\1/p'); do
   envs="$envs, \"$v\": \"$(printenv "$v")\""
 done
 dev=${ANDROPKG_DEVICE:-$(xcrun devicectl list devices 2>/dev/null | LC_ALL=C awk '/physical/ && (/available/ || /connected/) {for(i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) {print $i; exit}}')}

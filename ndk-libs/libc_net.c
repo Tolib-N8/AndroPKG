@@ -23,13 +23,22 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/socket.h>
+#include <sys/ucred.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "andropkg_sockopt.h"
 #include "ndk_internal.h"
 
 #define RET(expr) do { __typeof__(expr) _r = (expr); if (_r == -1) ndk_fix_errno(); return _r; } while (0)
 static int fail(int linux_errno) { errno = ndk_errno_to_darwin(linux_errno); ndk_fix_errno(); return -1; }
+
+// Names of Unix sockets (runtime/compat/include/andropkg/unix_socket.h): Linux's abstract ones, and paths
+// longer than Darwin takes.
+extern int andropkg_unix_bind(int fd, const char *name, size_t len) __attribute__((weak));
+extern int andropkg_unix_connect(int fd, const char *name, size_t len) __attribute__((weak));
+extern int andropkg_unix_address(const char *name, size_t len, struct sockaddr_un *out) __attribute__((weak));
+extern size_t andropkg_unix_name(const struct sockaddr_un *address, char *out, size_t size) __attribute__((weak));
 
 // ---- address families and sockaddrs ----------------------------------------------------------
 enum { L_AF_UNSPEC = 0, L_AF_UNIX = 1, L_AF_INET = 2, L_AF_INET6 = 10, L_AF_NETLINK = 16, L_AF_PACKET = 17 };
@@ -51,6 +60,10 @@ static int family_to_linux(int f) {
     case AF_INET6: return L_AF_INET6;
     }
     return f;
+}
+
+static int is_unix_name(const void *addr, socklen_t len) {
+    return addr && len > 2 && *(const uint16_t *)addr == L_AF_UNIX && andropkg_unix_bind;
 }
 
 /// A Linux sockaddr into Darwin's. Returns the Darwin length, or -1 (errno set).
@@ -81,13 +94,8 @@ static int addr_to_darwin(const void *in, socklen_t len, struct sockaddr_storage
     }
     case L_AF_UNIX: {
         struct sockaddr_un *s = (struct sockaddr_un *)out;
-        size_t n = len > 2 ? len - 2 : 0;
-        const char *path = (const char *)in + 2;
-        if (n > 0 && path[0] == 0) return fail(97);  // abstract namespace: EAFNOSUPPORT
-        if (n >= sizeof s->sun_path) n = sizeof s->sun_path - 1;
-        s->sun_family = AF_UNIX;
-        memcpy(s->sun_path, path, n);
-        s->sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + strnlen(s->sun_path, sizeof s->sun_path));
+        if (!andropkg_unix_address) return fail(97);
+        if (andropkg_unix_address((const char *)in + 2, len - 2, s) != 0) return fail(ndk_errno_to_linux(errno));
         return s->sun_len;
     }
     case L_AF_UNSPEC: {  // (connect(AF_UNSPEC) dissolves a UDP association)
@@ -124,11 +132,9 @@ static void addr_to_linux(const struct sockaddr *in, void *out, socklen_t *len) 
         break;
     }
     case AF_UNIX: {
-        const struct sockaddr_un *s = (const struct sockaddr_un *)in;
         *(uint16_t *)buf = L_AF_UNIX;
-        size_t p = strnlen(s->sun_path, sizeof s->sun_path);
-        memcpy(buf + 2, s->sun_path, p);
-        n = (socklen_t)(2 + p + 1);
+        size_t p = andropkg_unix_name ? andropkg_unix_name((const struct sockaddr_un *)in, (char *)buf + 2, 108) : 0;
+        n = (socklen_t)(2 + p + (p > 0 && buf[2] ? 1 : 0));  // (a path is told with its 0)
         break;
     }
     default:
@@ -227,16 +233,43 @@ NDK_EXPORT int bionic_socketpair(int family, int type, int protocol, int sv[2]) 
 }
 
 NDK_EXPORT int bionic_bind(int fd, const void *addr, socklen_t len) {
+    if (is_unix_name(addr, len)) RET(andropkg_unix_bind(fd, (const char *)addr + 2, len - 2));
+    if (addr && len == 2 && *(const uint16_t *)addr == L_AF_UNIX && andropkg_unix_bind) {
+        // Without a name Linux finds a free one: 0 and five digits.
+        for (;;) {
+            char name[7] = {0};
+            snprintf(name + 1, sizeof name - 1, "%05x", arc4random_uniform(1 << 20));
+            int r = andropkg_unix_bind(fd, name, 6);
+            if (r == 0 || errno != EADDRINUSE) RET(r);
+        }
+    }
     struct sockaddr_storage ss;
     int n = addr_to_darwin(addr, len, &ss);
     if (n < 0) return -1;
     RET(bind(fd, (struct sockaddr *)&ss, (socklen_t)n));
 }
+// Linux "connects" a UDP socket to port 0, too: whether that works tells if there is a route to the
+// address (resolvers order their answers by it). Darwin wants a port: any will do, nothing is sent.
+static int connect_to_no_port(int fd, struct sockaddr_storage *ss, socklen_t len) {
+    int type = 0;
+    socklen_t tl = sizeof type;
+    in_port_t *port = ss->ss_family == AF_INET ? &((struct sockaddr_in *)ss)->sin_port
+                    : ss->ss_family == AF_INET6 ? &((struct sockaddr_in6 *)ss)->sin6_port : NULL;
+    if (port && *port == 0 && getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_DGRAM) {
+        *port = htons(9);
+        return connect(fd, (struct sockaddr *)ss, len);
+    }
+    errno = EADDRNOTAVAIL;
+    return -1;
+}
+
 NDK_EXPORT int bionic_connect(int fd, const void *addr, socklen_t len) {
+    if (is_unix_name(addr, len)) RET(andropkg_unix_connect(fd, (const char *)addr + 2, len - 2));
     struct sockaddr_storage ss;
     int n = addr_to_darwin(addr, len, &ss);
     if (n < 0) return -1;
-    int r = connect(fd, (struct sockaddr *)&ss, (socklen_t)n);
+    int r = ss.ss_family == AF_UNSPEC ? andropkg_disconnect(fd) : connect(fd, (struct sockaddr *)&ss, (socklen_t)n);
+    if (r != 0 && errno == EADDRNOTAVAIL) r = connect_to_no_port(fd, &ss, (socklen_t)n);
     if (net_trace()) {
         int e = errno;
         char b[96];
@@ -330,6 +363,9 @@ static int map_option(int level, int opt, int *dlevel) {
         case 34: return IP_MULTICAST_LOOP;
         case 35: return IP_ADD_MEMBERSHIP;
         case 36: return IP_DROP_MEMBERSHIP;
+        case 42: return MCAST_JOIN_GROUP;
+        case 45: return MCAST_LEAVE_GROUP;
+        case 49: return IP_MULTICAST_ALL;
         case 8: case 10: case 11: case 15: return OPT_IGNORE;  // PKTINFO, MTU_DISCOVER, RECVERR, FREEBIND
         }
         return OPT_UNSUPPORTED;
@@ -343,6 +379,9 @@ static int map_option(int level, int opt, int *dlevel) {
         case 20: return IPV6_JOIN_GROUP;
         case 21: return IPV6_LEAVE_GROUP;
         case 26: return IPV6_V6ONLY;
+        case 29: return OPT_IGNORE;  // MULTICAST_ALL
+        case 42: return MCAST_JOIN_GROUP;
+        case 45: return MCAST_LEAVE_GROUP;
         case 67: return IPV6_TCLASS;
         case 23: case 25: case 49: return OPT_IGNORE;  // MTU_DISCOVER, RECVERR, RECVPKTINFO
         }
@@ -359,7 +398,16 @@ NDK_EXPORT int bionic_setsockopt(int fd, int level, int opt, const void *val, so
         if (net_trace()) ndk_log(4, "net setsockopt fd %d level %d opt %d: unsupported", fd, level, opt);
         return fail(92);  // ENOPROTOOPT
     }
-    int r = setsockopt(fd, dlevel, dopt, val, len);
+    struct group_req group;
+    if ((level == IPPROTO_IP || level == IPPROTO_IPV6) && (opt == 42 || opt == 45) && len >= 8 + 16) {
+        // (its address is one of Linux's, after a number and four bytes of nothing)
+        memset(&group, 0, sizeof group);
+        memcpy(&group.gr_interface, val, 4);
+        addr_to_darwin((const char *)val + 8, len - 8, &group.gr_group);
+        val = &group;
+        len = sizeof group;
+    }
+    int r = andropkg_setsockopt(fd, dlevel, dopt, val, len);
     if (r < 0 && net_trace()) {
         int e = errno;
         ndk_log(4, "net setsockopt fd %d level %d opt %d -> %s", fd, level, opt, strerror(e));
@@ -386,6 +434,17 @@ NDK_EXPORT int bionic_getsockopt(int fd, int level, int opt, void *val, socklen_
         *len = 4;
         return 0;
     }
+    if (level == 1 && opt == 17 && val && len && *len >= 12) {  // SO_PEERCRED
+        struct xucred who;
+        pid_t pid = 0;
+        socklen_t l = sizeof who;
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &who, &l) < 0) RET(-1);
+        l = sizeof pid;
+        getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &l);
+        const uint32_t cred[3] = {(uint32_t)pid, who.cr_uid, who.cr_ngroups > 0 ? who.cr_groups[0] : 0};
+        memcpy(val, cred, *len = sizeof cred);
+        return 0;
+    }
     int dlevel;
     int dopt = map_option(level, opt, &dlevel);
     if (dopt == OPT_IGNORE) {
@@ -396,7 +455,7 @@ NDK_EXPORT int bionic_getsockopt(int fd, int level, int opt, void *val, socklen_
         return 0;
     }
     if (dopt == OPT_UNSUPPORTED) return fail(92);
-    int r = getsockopt(fd, dlevel, dopt, val, len);
+    int r = andropkg_getsockopt(fd, dlevel, dopt, val, len);
     if (r < 0) RET(r);
     if (level == 1 && opt == 4 && val) *(int *)val = ndk_errno_to_linux(*(int *)val);  // SO_ERROR
     return 0;
@@ -963,6 +1022,7 @@ NDK_EXPORT int bionic_android_untag_socket(int fd) { return 0; }
 struct dns_question {
     int fd;
     int type, class;
+    bool once;         // ANDROID_RESOLV_NO_RETRY
     size_t length;     // of a ready-made question
     uint8_t *question;
     char name[1025];
@@ -970,11 +1030,19 @@ struct dns_question {
 static void *ask_dns(void *arg) {
     struct dns_question *q = arg;
     struct { int32_t rcode; uint8_t answer[8192]; } *a = calloc(1, sizeof *a);
-    int n = q->question ? res_send(q->question, (int)q->length, a->answer, sizeof a->answer)
-                        : res_query(q->name, q->class, q->type, a->answer, sizeof a->answer);
-    if (n < 0 && !q->question && h_errno == HOST_NOT_FOUND) a->rcode = 3;  // NXDOMAIN
-    else a->rcode = n < 0 ? -110 /* ETIMEDOUT */ : a->answer[3] & 15;
-    if (n < 0) n = 0;
+    struct __res_state state = {0};  // (res_query() and the like share one: not for two threads)
+    int n = -1;
+    if (res_ninit(&state) == 0) {
+        uint8_t made[1280];
+        const uint8_t *question = q->question ? q->question : made;
+        int length = q->question ? (int)q->length
+                                 : res_nmkquery(&state, 0 /* QUERY */, q->name, q->class, q->type, NULL, 0, NULL, made, sizeof made);
+        if (q->once) state.retry = 1;
+        if (length > 0) n = res_nsend(&state, question, length, a->answer, sizeof a->answer);
+        res_ndestroy(&state);
+    }
+    a->rcode = n < 12 ? -110 /* ETIMEDOUT */ : a->answer[3] & 15;
+    if (n < 12) n = 0;
     size_t size = sizeof a->rcode + (size_t)(n > (int)sizeof a->answer ? (int)sizeof a->answer : n);
     for (size_t at = 0; at < size;) {
         ssize_t w = write(q->fd, (char *)a + at, size - at);
@@ -1013,6 +1081,7 @@ NDK_EXPORT int bionic_android_res_nquery(uint64_t network, const char *name, int
     struct dns_question *q = calloc(1, sizeof *q);
     q->class = class;
     q->type = type;
+    q->once = flags & 1;
     strcpy(q->name, name);
     return start_dns(q);
 }
@@ -1022,6 +1091,7 @@ NDK_EXPORT int bionic_android_res_nsend(uint64_t network, const uint8_t *msg, si
     q->question = malloc(length);
     memcpy(q->question, msg, length);
     q->length = length;
+    q->once = flags & 1;
     return start_dns(q);
 }
 NDK_EXPORT int bionic_android_res_nresult(int fd, int *rcode, uint8_t *answer, size_t size) {
@@ -1041,13 +1111,24 @@ NDK_EXPORT int bionic_android_res_nresult(int fd, int *rcode, uint8_t *answer, s
 }
 NDK_EXPORT void bionic_android_res_cancel(int fd) { close(fd); }
 
-// libc's own (resolv.h): the same BIND functions, under their Darwin names.
-NDK_EXPORT int bionic_res_init(void) { return res_init(); }
+// libc's own (resolv.h): the same BIND functions, under their Darwin names. bionic has a state for
+// each thread, Darwin one for all: each question gets its own here.
+NDK_EXPORT int bionic_res_init(void) { return 0; }
+typedef int ask_fn(res_state, const char *, int, int, uint8_t *, int);
+static int ask_now(ask_fn *ask, const char *name, int class, int type, uint8_t *answer, int size) {
+    struct __res_state state = {0};
+    if (res_ninit(&state) != 0) return -1;
+    int n = ask(&state, name, class, type, answer, size);
+    int why = state.res_h_errno;
+    res_ndestroy(&state);
+    if (n < 0) h_errno = why;
+    return n;
+}
 NDK_EXPORT int bionic_res_query(const char *name, int class, int type, uint8_t *answer, int size) {
-    return res_query(name, class, type, answer, size);
+    return ask_now(res_nquery, name, class, type, answer, size);
 }
 NDK_EXPORT int bionic_res_search(const char *name, int class, int type, uint8_t *answer, int size) {
-    return res_search(name, class, type, answer, size);
+    return ask_now(res_nsearch, name, class, type, answer, size);
 }
 NDK_EXPORT int bionic_res_mkquery(int op, const char *name, int class, int type, const uint8_t *data, int length,
                                   const uint8_t *rr, uint8_t *out, int size) {

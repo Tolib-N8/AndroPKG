@@ -215,6 +215,11 @@ final class LocalService {
                 Hidden.call(a, "complete", (Object) null);
                 continue;
             }
+            // (ContentResolver.getType of a provider that is not there waits for one, and unparcels its result.)
+            if (a != null && a.getClass().getName().equals("android.os.RemoteCallback")) {
+                Hidden.call(a, "sendResult", new android.os.Bundle());
+                continue;
+            }
             if (a != null && RESULT_RECEIVER != null && RESULT_RECEIVER.isInstance(a)) {
                 try {
                     Hidden.call(a, "send", 0, null);

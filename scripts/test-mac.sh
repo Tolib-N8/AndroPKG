@@ -29,7 +29,7 @@ run() {  # run <name> <expected-regex> <dalvikvm args...>
   unset ANDROPKG_TEST_TAP ANDROPKG_TEST_TYPE ANDROPKG_TEST_SWIPE ANDROPKG_TEST_BACK ANDROPKG_TEST_BACKGROUND \
         ANDROPKG_TEST_SCRIPT ANDROPKG_FRAME_PNG ANDROPKG_DEBUG_IME ANDROPKG_LOG_MEMORY ANDROPKG_VDEX_DELAY_MS ANDROPKG_VDEX_CACHE \
         ANDROPKG_TEST_CAMERA ANDROPKG_TEST_MIC ANDROPKG_TEST_CAPTURE ANDROPKG_TEST_HOST ANDROPKG_TEST_DEVICE ANDROPKG_TEST_KEYBOARD ANDROPKG_TEST_NSD ANDROPKG_TEST_BLUETOOTH ANDROPKG_TEST_SPEECH \
-        ANDROPKG_TEST_CONTACTS ANDROPKG_TEST_CALENDAR \
+        ANDROPKG_TEST_CONTACTS ANDROPKG_TEST_CALENDAR ANDROPKG_RAN \
         ANDROPKG_TEST_NOTIFICATIONS ANDROPKG_TEST_LAYERS ANDROPKG_LINK ANDROPKG_NO_GPU
   grep -qE "$want" "$log/$name.log" || fail "$name" "$name"
   echo "ok   $name"
@@ -46,7 +46,40 @@ if [ -z "${ANDROPKG_NO_AOT:-}" ]; then  # (scripts/aot-profile.sh runs all of th
   for f in interpreted compiled; do grep "^check " "$log/aot-$f.log" | sort -u >"$log/aot-$f.txt"; done
   cmp -s "$log/aot-interpreted.txt" "$log/aot-compiled.txt" || fail "aot: the results differ" aot-compiled
   echo "ok   aot results"
+  mkdir -p build/tests/gc-compiled
+  cp build/tests/gc/classes.dex build/tests/gc-compiled/classes.dex
+  ANDROPKG_BCP=full scripts/aot-compile.sh -o build/tests/gc-compiled/oat/arm64 "$root/build/tests/gc-compiled/classes.dex"
+  run gc-compiled "^gc ok" -Xhidden-api-policy:disabled -cp "$root/build/tests/gc-compiled/classes.dex" GcTest 5
+  # As on the iPhone: the compiler, then the app, in one process (runtime/aot/compiler.cc).
+  run compile-and-run "WidgetsTest.*onCreate done" --compile "$root/build/apps/widgets.apk" widgets.apk "$log/one.odex" 10000000 \
+    -Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 -cp build/services/services.dex \
+    dev.andropkg.system.AndroPkgSystem "$root/build/apps/widgets.apk" "$root/build/android-root/data/app/widgets"
+  [ -s "$log/one.odex" ] || fail "compile-and-run: no code" compile-and-run
+  # Of a large app (here: any), what its baseline profile names is compiled; without one, nothing.
+  cp build/apps/library.apk "$log/large.apk"
+  ANDROPKG_AOT_LIMIT=1 scripts/aot-app.sh "$log/large.apk" "$log" >"$log/profile.log"
+  grep -q "left to the interpreter: no baseline profile" "$log/profile.log" || fail "no baseline profile" profile
+  hot=$(python3 tests/aot/baseline_profile.py "$log/large.apk")
+  ANDROPKG_AOT_LIMIT=1 scripts/aot-app.sh "$log/large.apk" "$log" >"$log/profile.log"
+  grep -q "compiled in part: ${hot% hot methods} methods of its baseline profile" "$log/profile.log" || fail "baseline profile ($hot)" profile
+  [ -s "$log/oat/arm64/large.odex" ] || fail "baseline profile: no code" profile
+  echo "ok   baseline profile"
+  # And the methods that ran before, which the runtime records (runtime/art/method_profile.cc).
+  dir="$log/used"; ran="$dir/oat/arm64/large.ran"; mkdir -p "$dir/oat/arm64"; cp build/apps/storage.apk "$dir/large.apk"
+  large="-Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 -verbose:oat -cp build/services/services.dex
+    dev.andropkg.system.AndroPkgSystem $dir/large.apk $root/build/android-root/data/app/storage"
+  ANDROPKG_RAN=$ran run used-before "\[storage\] done" $large
+  n=$(($(wc -c <"$ran") / 8))
+  ANDROPKG_RAN=$ran ANDROPKG_AOT_LIMIT=1 scripts/aot-app.sh "$dir/large.apk" "$dir" >"$log/ran.log"
+  [ "$n" -gt 10 ] && grep -q "no baseline profile, $n that ran" "$log/ran.log" || fail "compiled by use ($n methods)" ran
+  ANDROPKG_RAN=$ran run used-after "\[storage\] done" $large
+  grep -q "large.odex is kOatUpToDate" "$log/used-after.log" || fail "used-after: the code was not used" used-after
+  later=$(($(wc -c <"$ran") / 8 - n))
+  [ "$later" -lt 5 ] || fail "used-after: $later more methods were interpreted" used-after
+  echo "ok   compiled by use ($n methods)"
 fi
+# Threads allocate while the app goes to the background and back, where the collector gives memory to iOS.
+run gc "^gc ok" -Xhidden-api-policy:disabled -cp build/tests/gc/classes.dex GcTest 3
 run looper "looper done" -cp build/tests/looper/classes.dex LooperTest
 run resources "resources ok" -cp build/tests/resources/classes.dex ResourcesTest
 apk() { echo -Xhidden-api-policy:disabled -Dandropkg.test.autofinish=1 -cp build/services/services.dex \
@@ -76,6 +109,24 @@ for want in "sqlite 1 rows: alpha;гамма;" "prefs name=andropkg" "http 200 b
   grep -q "$want" "$log/storage.log" || fail "storage: $want" storage
 done
 echo "ok   storage checks"
+# What ActivityManager tells of the process, the task and memory; what the app gives back when it is hidden.
+ANDROPKG_TEST_SCRIPT="wait 1000; bg; wait 2500; fg; wait 1000; lowmem; wait 6000; exit" \
+  run memory "\[memory\] first destroyed" $(apk memory)
+grep -q "FAILED\|false.*activities\|FATAL" "$log/memory.log" && fail "memory" memory
+for want in "class 256 large 512 low ram false" "phone total>1GB true available true threshold>0 true low false" \
+    "process dev.andropkg.test.memory mine true importance 100 packages \[dev.andropkg.test.memory\]" \
+    "pss>10MB true java>1MB true native>1MB true summary>0 true" "own pss>10MB true" \
+    "task top dev.andropkg.test.memory/.MainActivity base .MainActivity activities 1 id is mine true" \
+    "services 1" "service true started true foreground true mine true" "app trim 20" "activity trim 20, importance 400" \
+    "hidden, importance 400, gave back 50 MB true" "resumed 2, importance 100" "activity trim 15, importance 100" \
+    "app low memory" "second called by .MainActivity of dev.andropkg.test.memory" \
+    "second finished for 7 canceled true, to back true, root true" "second called by null of null" "app tasks 1" \
+    "app task: 2 activities, base .MainActivity, top .SecondActivity, intent android.intent.action.MAIN, id is mine true, running true" \
+    "second destroyed"; do
+  grep -q "\[memory\] $want" "$log/memory.log" || fail "memory: $want" memory
+done
+ANDROPKG_TEST_SCRIPT="wait 1000; lowmem; wait 6000; exit" run exit "\[memory\] first destroyed" $(apk memory)
+echo "ok   memory checks"
 # BACK (the iOS edge swipe) finishes the root activity when asked to (pre-Android-12 rule).
 ANDROPKG_TEST_BACK=1 run back "last activity gone" -Dandropkg.back.finishesRoot=1 $(apk widgets)
 # Windows: a centered dialog takes the tap on its button; a tap outside cancels the next one.
@@ -83,26 +134,71 @@ ANDROPKG_TEST_SCRIPT="wait 800; tap 540,1200; wait 1200; tap 30,2300" \
   run windows "\[windows\] second dialog cancelled by outside touch" $(apk windows)
 grep -q "\[windows\] dialog button clicked" "$log/windows.log" || fail "windows dialog tap" windows
 echo "ok   windows dialog tap"
+# The task: an activity without history, one moved to the front, results of finish(); the order of the windows
+# of activities and their dialogs. (The app is debuggable.)
+ANDROPKG_TEST_SCRIPT="until early dialog; wait 700; pixel 540,1200; pixel 540,300; back; until over; wait 2000; pixel 300,1201; pixel 800,1200; \
+pixel 800,300; back; wait 1500; pixel 300,1202" run stack "\[stack\] Main destroy" $(apk stack)
+was=$(sed -n 's/.*\[stack\] //p' "$log/stack.log" | tr '\n' ';')
+for want in "Splash create;Splash resume;Main stop;Splash pause;First create;First resume;Splash stop;Splash destroy;" \
+    "First stop;Second pause;First restart;First new intent 7;First resume;Second stop;First pause;Second restart;Second resume;First stop;First destroy;" \
+    "Second pause;Main restart;Main resume;Second stop;Second destroy;main in front, 2;" \
+    "Over create;Over resume;Over pause;Main resume;Over stop;Over destroy;"; do
+  case "$was" in *"$want"*) ;; *) fail "stack: not $want" stack ;; esac
+done
+for want in "540,1200 = ff0000" "540,300 = ff00ff" "300,1201 = 00ffff" "800,1200 = ffff00" "800,300 = 808080" "300,1202 = ffff00"; do
+  grep -q "test: pixel $want" "$log/stack.log" || fail "stack: pixel $want" stack
+done
+echo "ok   stack checks"
 # App components: services, broadcasts, pending intents, toasts, WebView.
 run components "\[components\] bound service destroyed" $(apk components)
 for want in "service started n=7 id=1" "service destroyed" "bound: pong" "dynamic receiver got dev.andropkg.test.PING" \
-    "manifest receiver got dev.andropkg.test.PING" "manifest receiver got PI" "webview page finished"; do
+    "manifest receiver got dev.andropkg.test.PING" "manifest receiver got PI" "webview page finished" \
+    "ordered, all: 44 from 7 3 manifest -5" "ordered, aborted: 41 from 3" \
+    "setting content://settings/system/screen_off_timeout is 45000"; do
   grep -q "\[components\] $want" "$log/components.log" || fail "components: $want" components
 done
 grep -q "toast: hello from components" "$log/components.log" || fail "components: toast" components
+# Components that are off, switched on and off by the app; again over the same data: that lasts.
+for want in "started from .MainActivity, set are 00000" "found \[\]\[\]false\[MainActivity\].MainActivity" \
+    "with those that are off \[OffReceiver\]\[OffService\]true\[MainActivity,OtherIcon\].MainActivity" "service null, type null" \
+    "now found \[OffReceiver\]\[OffService\]true\[OtherIcon\].OtherIcon" "now service true, type text/off" \
+    "not set: IllegalArgumentException" "not set: SecurityException" "the service got an intent" "the receiver got a broadcast" \
+    "changed package:dev.andropkg.test.components 1 OtherIcon true"; do
+  grep -q "\[components\] states: $want" "$log/components.log" || fail "components' states: $want" components
+done
+grep -q "got too early" "$log/components.log" && fail "components: one that is off was started" components
+run components-again "\[components\] states: at last \[\]\[\]false\[MainActivity\].MainActivity" $(apk components)
+grep -q "states: started from .OtherIcon, set are 11112" "$log/components-again.log" || fail "components' states are not kept" components-again
 echo "ok   components checks"
 # Platform services: connectivity, notification channels, asset fds, sensors, startActivities.
 ANDROPKG_TEST_SCRIPT="wait 300; accel 1,2,9.8" run platform "\[platform\] done" $(apk platform)
 for want in "network internet=true" "network callback available" "channel Channel one importance=2" \
-    "asset fd length=25" "accelerometer Accelerometer" "accel 1,2,10" "second created n=1" "second new intent n=2" "hardware bitmap pixel=ff00ff00" "parcel bitmap 4x4 pixel=ff00ff00" "software renderNode ffff0000,ff0000ff" "renderNode layer effect ff00ff00" "nsd manager=true" "nsd discover=true" "debug heap>0=true pss>0=true" "notification posted=true" "cache zip entries>0=true" "imagedecoder file=8x6 bytes=8x6" "proc status tracer=0 threads>0=true" "webview package=com.google.android.webview" "webview storage ok"; do
+    "asset fd length=25" "accelerometer Accelerometer" "accel 1,2,10" "second created n=1" "second new intent n=2" "hardware bitmap pixel=ff00ff00" "parcel bitmap 4x4 pixel=ff00ff00" "software renderNode ffff0000,ff0000ff" "renderNode layer effect ff00ff00" "nsd manager=true" "nsd discover=true" "debug heap>0=true pss>0=true" "notification posted=true" "cache zip entries>0=true" "imagedecoder file=8x6 bytes=8x6" "proc status tracer=0 threads>0=true" "webview package=com.google.android.webview" "webview storage ok" \
+    "shared memory cafebeef 10000 closed truetrue" "memory file 5000 read 4 2340 stream 4001 3 purged false" "faces in grey 0 null"; do
   grep -q "\[platform\] $want" "$log/platform.log" || fail "platform: $want" platform
 done
+# (The package manager: this app as far as it is asked, Android's own package, permissions, certificates, an APK in a file.)
+for want in "package asked for nothing: null null null null, times true" \
+    "package 2 activities, services null, 1 signature, features android.hardware.camera 0, defines dev.andropkg.test.platform.OWN 2" \
+    "package permissions [ACCESS_NETWORK_STATE=true, READ_PHONE_STATE=true, READ_MEDIA_IMAGES=true, WRITE_SECURE_SETTINGS=false, OWN=true, NOBODYS=false, READ_MEDIA_VISUAL_USER_SELECTED=true]" \
+    "signatures 0 -3 -4 -3, certificate true true false" 'archive dev.andropkg.test.platform 2 "Platform" signed true, assets of ' \
+    "android 14 34 uid 1000=1000 system true, 911 permissions, signed 1 c8a2e9, says OK, of 1000: [android]" \
+    'permission camera 1 "take pictures and videos" in "Camera", own 2 of dev.andropkg.test.platform, none, 16 groups' \
+    "permissions ACCESS_NETWORK_STATE+ READ_PHONE_STATE+ WRITE_SECURE_SETTINGS- VIBRATE- OWN+ NOBODYS- READ_MEDIA_VISUAL_USER_SELECTED+" "asked 77 [0, -1]"; do
+  grep -qF -- "[platform] $want" "$log/platform.log" || fail "platform: $want" platform
+done
+# (DnsResolver: an answer, or an error where there is no network; never for the question that was cancelled.)
+for want in "example.com \(answered, addresses code 0\|failed: \)" "no-such-name.invalid \(answered, nothing code 3\|failed: \)" \
+    "raw \(answered true code 0\|failed: \)"; do
+  grep -q "\[platform\] dns $want" "$log/platform.log" || fail "platform: dns $want" platform
+done
+grep -q "dns cancelled" "$log/platform.log" && fail "platform: a cancelled dns question was answered" platform
 echo "ok   platform checks"
 # Sound: MediaPlayer (raw resource, file + prepareAsync + seek, Ogg Opus), SoundPool (WAV + Ogg
 # Vorbis), streaming/static AudioTrack, MediaMetadataRetriever, audio focus, MediaSession.
 ANDROPKG_TEST_SCRIPT="wait 500; mediacmd pause" run media "\[media\] done" $(apk media)
 for want in "focus=1 max=15 rate=48000" "raw duration=600" "raw completed" "file prepared" "file seek done at 300" \
-    "retriever duration=600 mime=audio/wav audio=yes" \
+    "retriever duration=600 mime=audio/x-wav audio=yes" \
     "file completed" "track played true timestamp=true clock=true" "static marker reached" \
     "codec audio/vorbis 22050x2 ok=true signal=true async audio/vorbis 22050x2 ok=true signal=true" \
     "codec audio/opus 48000x1 ok=true signal=true" "codec audio/mp4a-latm 22050x1 ok=true signal=true" \
@@ -112,6 +208,25 @@ for want in "focus=1 max=15 rate=48000" "raw duration=600" "raw completed" "file
   grep -q "\[media\] $want" "$log/media.log" || fail "media: $want" media
 done
 echo "ok   media checks"
+# Audio effects: a tone measured before and after each of them, by a Visualizer; who controls an effect;
+# files that loop without a gap, faster ones; sound pools, films. (The app compares; WRONG is a difference.)
+run effects "\[fx\] done" $(apk effects)
+grep -q "\[fx\] WRONG" "$log/effects.log" && fail "effects" effects
+for want in "tone_aac loops: without a gap" "tone_opus loops: without a gap" "lower priority: no control"; do
+  grep -q "\[fx\] $want" "$log/effects.log" || fail "effects: $want" effects
+done
+echo "ok   effects checks"
+# The audio service: focus, calls and other apps' sound, headphones, volume, who plays and who records; the phone's
+# part is played by the app itself.
+ANDROPKG_TEST_MIC=1 run audio "\[audio\] done" $(apk audio)
+grep -q "\[audio\] WRONG" "$log/audio.log" && fail "audio" audio
+for want in "both pause for c: \[a -2, b -2\]" "a call: \[a -2\]" "but later: 2" "after the call: \[c 1\]" \
+    "headphones: \[HEADSET_PLUG 1 Blue ones 0, added 4, to 4\]" "pulled out: \[AUDIO_BECOMING_NOISY, " \
+    "the phone's button: \[VOLUME_CHANGED_ACTION 3 5>12, volume_music_speaker\]" "a game: \[plays 14\]" \
+    "starts: \[records 6 16000\]" "media keys: \[next, pause\]"; do
+  grep -q "\[audio\] $want" "$log/audio.log" || fail "audio: $want" audio
+done
+echo "ok   audio checks"
 # NDK: Android arm64 ELF libraries (C + C++ on libc++_shared) through the converter + NDK layer.
 scripts/prepare-native-libs.sh build/apps/ndk.apk build/android-root/data/app/ndk/lib macos >/dev/null
 run ndk "\[ndk\] done" $(apk ndk)
@@ -121,6 +236,7 @@ for want in "hello: n=42 d=2.50 hex=0x2a str=ok big=1099511627776" "callback: 36
     "stackargs: 1 2 3 4 5 6 7 8 9 10 -11 12 65 1.5 2.5" \
     "aaudio: open=0,0 start=0 callbacks>0=1 frames>0=1 state=STOPPED rate=48000 write=4800" \
     "opensl: results=00000 callbacks>0=1 played>0=1 volume=-300 recorder=2" \
+    "aaudio heard: -5[345] dB" "opensl heard: -\(59\|60\|61\) dB" \
     "mic: aaudio open=0,0 start=0 callback=1000 read=1000 counted=1 opensl=0 heard=1000" \
     "net: opt=0 bind=0 connect=0 accept>0=1 peer=2 idle=0 events=3 recv=ping/4 eventfd=5 so_error=0 gai=0 127.0.0.1:443 fam=2" \
     "platform: asset=asset read by native code(25) density>0=1 looper=1 bitmap=4x3 fmt=1 pixel=ffff0000" "cpp: static-init caught=\[too big: 5\] threads=15 seen=5 sum=15" \
@@ -143,17 +259,38 @@ for want in "java sensors 1 4 2 9 10 11 15 20 3 16 14 6 8w/1 19/1 18/3" "native 
     "fences extension=1 without context=1 waited here=10 elsewhere=10 red=1 gl=0 egl=0x3000" \
     "pictures compress=0 png=1 buffer=0 8x4 image/png fmt=1 srgb=1 animated=0 crop=0 stride=8 .* decode=0 pixel=ffff0000 | gif=0 animated=1 repeat=1 \[0 ff0000ff 50ms\] \[0 ffff0000 100ms\] end=ANDROID_IMAGE_DECODER_FINISHED junk=ANDROID_IMAGE_DECODER_UNSUPPORTED_FORMAT" \
     "fonts some=1 all readable=1 bold: Roboto-Regular.ttf weight=700" \
-    "phone thermal=1 told=1 listeners=0,22,0 headroom=nan | permissions 0,0 internet=0 contacts=0 | hints rate=-1 session=0 | obb state=21 mounted=0 info=0" \
+    "phone thermal=1 told=1 listeners=0,22,0 headroom=nan | permissions 0,0 internet=0 contacts=-1 | hints rate=-1 session=0 | obb state=21 mounted=0 info=0" \
     "networks handle=1 set=0 same=1 gai=0 family=2 socket=0 tag=0,0" \
     "timers posix=0,0 ticks ok=1 value=7 left ok=1 stopped=1 | timerfd none=-1,1 woken=1 after ok=1 read=8,1 several=1 | itimer=0 alarms=1 left=1 Alarm clock" \
     "threads count=4000 results=10 once=1 dtors=4 recursive=1 timed out=1" \
     "texts a b o=out.txt o=value flag long300=3 ? rest,file1,file2,-n verbose=1 | getopt a -1 at 2 | glob \[0 g/a1.txt g/a2.txt\] \[0 g/a2.txt g/b.txt\] \[0 g/sub/c.txt\] \[0 g/sub/\] \[-3\] | nftw 0 c.txt:0@1 sub:3@0 | statx 0 dir=1 time=1 | regex 0 6-8 fnmatch=0 | iconv 0 160431 c16 4,-3 d83dde00 back 0,4 1" \
+    "sockets bind=0 again=-1,1 listen=0 name=@andropkg.name connect=0 from=none to=@andropkg.name cred=0,1 fd=1,1! inside gone=-1,1 free=0 | box=0 any=0 of 8 hi same=1 | long bind=0 file=1 connect=0 name=1 closed=-1,1 unlinked=-1,1$" \
     "system ifaddrs=0 loopback=1 v6=1 any=1 host_r=0 127.0.0.1 small=1 mmsg=2,2 one four 4 | ram ok=1 free ok=1 up=1 rss ok=1 cpu ok=1 cpus=1 api=34 target=34 props>5=1 fdsan=sqlite,1234 | vm=4 4242 bad=-1,1 mremap=kept memfd=4 abcd | wait=-1,1 spawn=1 trace=0 tty=-1,1 setuid=0,-1 | logged=2 min=1 info=0 error=1 | tree=3 fenv=1,1 ns=a.bc,1 b64=YWJj long=-1.00 ntohs=3412 wide=Ж-9"; do
   grep -q "\[native\] $want" "$log/native.log" || fail "native: $want" native
 done
 grep -q "test: sensor 1 on 20000" "$log/native.log" && grep -q "test: sensor 1 off" "$log/native.log" || fail "native: sensors run as fast as asked, and stop" native
 grep -q "unimplemented NDK function" "$log/native.log" && fail "native: unimplemented function called" native
 echo "ok   native platform checks"
+# Linux signals and raw system calls: collectors that stop threads (Unity, Mono), Go's runtime, crash reporters;
+# thread-local variables of libraries built for Android 10 and later.
+scripts/prepare-native-libs.sh build/apps/signals.apk build/android-root/data/app/signals/lib macos >/dev/null
+ANDROPKG_TEST_SCRIPT="wait 6000; exit" run signals "reporter: signal 11 code 1 at 0x123450" -Dandropkg.test.crash=1 $(apk signals)
+for want in "actions set=62 same=62 refused=28 out of range=1,1 crash handler=1 flags=1 signal=1,1,1" \
+    "delivery right=59 wrong=0 queued=1,1,77 1,1,78 blocked=0,1,1,1 blocked=0,1,1,1 ignored=0 once=1 nobody=0,1" \
+    "world rounds=200 stood still=200 own stack=1200 let go=1200" \
+    "waiting timeout=-1,1,1 queue=0 wait=1 code=1 value=4321 inherited=11 sigwait=0,1 0,1 suspend=-1,1,1" \
+    "faults null=11,1,1 none=11,2,1 read only=11,2,1 not code=11,2,1 ill=4,1 trap=5,1 abort=6,1 again=1000" \
+    "context fault: x9=7 d1=1.0 result=49 2.5 | spin: 0x77 | mask left: 1 1" \
+    "stacks own=0,1 on it=1,1 own big=1,1 on it=1,1 own big=1,1 small=0,1,1 off=0,2" \
+    "locals threads=20 here=5,1.25 at the end=777" "timers create=0 set=0 to thread=1 value=99" \
+    "small stack pipe=0 write=5 read=5,hello clock=0 maps=1,1 bad=-9,-2 errno=5 stack used=1 below=0 kept=0" \
+    "calls getdents 30/465/31 in one again=0 30/465/31 in several small=-22 | fstatat=0,1 access=0,-2 chmod=0,400 cwd=1 cwd small=-34 | affinity=8,1 mincore=0,-22 priority=1 prlimit=0,1 uname=0,Linux,aarch64 ids=1,1 | futex=-110,-11 sleep=0,0 epoll=0,0,1,1 pselect=1,1 again=-11 | sigaction=0,1,0,1 | libc=-1,1 pid=1 random=16 unknown=-1,1" \
+    "memory dontneed=0,1,1,1 written=1 rights=0,1,1,1 unaligned=-1,1 hole=-1,1 malloc=0,1 shared=0,1"; do
+  grep -qF "[signals] $want" "$log/signals.log" || fail "signals: $want" signals
+done
+[ "$(grep -c "\[signals\] java null overflow" "$log/signals.log")" = 2 ] || fail "signals: Java's own faults" signals
+grep -q "Fatal signal 11 (SIGSEGV).*0x123450" "$log/signals.log" || fail "signals: the crash report after the app's" signals
+echo "ok   signals checks"
 # NativeActivity (android_native_app_glue): ANativeWindow software frames (RGB_565, scaled), AInputQueue.
 scripts/prepare-native-libs.sh build/apps/nativeact.apk build/android-root/data/app/nativeact/lib macos >/dev/null
 ANDROPKG_TEST_TAP=200,300 run nativeact "\[nat\] exit" $(apk nativeact)
@@ -595,19 +732,149 @@ done
 grep -q "host request print file=.*[.]pdf name=Report output=gray landscape=1" "$log/print.log" || fail "print: what the host was told" print
 echo "ok   print checks"
 # The media library: pending items, the trash, favorites, the questions before changes (each kind
-# answered yes, and a deletion refused first), many items at once, scans, thumbnails and covers.
+# answered yes, and a deletion refused first), many items at once, scans, thumbnails and covers, a music
+# app's lists and playlists, every column that MediaStore names, the system's sounds; and once more, for
+# the ids that must have stayed.
+rm -rf build/android-root/data/app/library
 ANDROPKG_TEST_HOST="media=yes|yes|yes|yes|yes||yes" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run library "\[library\] done" $(apk library)
 for want in "pending: \[\] 1 a.png; 1 \[a.png\] 0 64 48$" "observed: yes$" "many: \[a.png b.png c.png\] 2 a renamed$" \
     "renamed: 1 \[a.png b.png d.png\] truefalse$" "not an item: refused$" "write: -1 true$" \
     "trash: -1 true \[d.png\] \[a.png b.png\] \[a.png b.png d.png\] [.]trashed-N-a.png 1 image/png 64 30 days$" \
     "restored: -1 true \[a.png b.png d.png\] \[\] true 0 null$" "favorite: -1 true \[e.png\] 1 0; -1 true \[\]$" \
     "not deleted: 0 false \[a.png d.png e.png\]$" "deleted: -1 true \[d.png\] gone \[d.png\] true$" "scanned: f.png \[d.png f.png\]$" \
-    "picture: 32x24 true$" "video: 106x80 true true$" \
-    "cover: Library tone Library album Library artist 80x80 true 80x80 true 80x80 true$" "cleaned: 2 \[\] 0 true$"; do
+    "picture: 32x24 true$" "film: 2000 320 240 320[^ ]*240 0 Movies$" "video: 106x80 true true$" "lists: \[653\] \[1\] \[1\] \[1\]$" \
+    "playlists: 3\[1 Library tone.2 andropkg other.3 Library tone\] moved true\[1 andropkg other.2 Library tone.3 Library tone\]" \
+    "playlists: .* removed 1 2\[1 andropkg other\] renamed 1\[Andropkg other list\]\[1 Library tone.2 andropkg other\]" \
+    "playlists: .* file Andropkg other list.m3u #EXTM3U.andropkg-library-test.mp3.andropkg other.mp3 foreign Andropkg foreign \[1 andropkg other\]" \
+    "playlists: .* batch 111 left falsefalsefalse\[\]$" "columns: missing$" "ids: kept$" \
+    "system sounds: is_ringtone \[Chimes.*\] is_notification \[Ding.*\] is_alarm \[Beeps.*\] outside \[\]$" \
+    "cover: Library tone Library album Library artist 80x80 true 80x80 true 80x80 true$" "cleaned: 3 \[\] 0 true$"; do
   grep -q "\[library\] $want" "$log/library.log" || fail "library: $want" library
 done
 grep -q "host request media what=delete kind=image count=2 app=Library" "$log/library.log" || fail "library: what the user is asked" library
+ANDROPKG_TEST_HOST="media=yes|yes|yes|yes|yes||yes" ANDROPKG_TEST_SCRIPT="wait 60000; exit" run library-again "\[library\] done" $(apk library)
+grep -q "\[library\] ids: again true kept.png$" "$log/library-again.log" || fail "library: ids that stay" library-again
 echo "ok   library checks"
+# What smaller services say (no SIM card, one keyboard, the app's own screens, folders by their Android names),
+# jobs in namespaces, sockets with names that are no files, content protection that is not there, EGL 1.5's
+# fences, android.media.MediaParser, ringtones.
+rm -rf build/android-root/data/app/answers
+ANDROPKG_TEST_NOTIFICATIONS=1 ANDROPKG_TEST_SCRIPT="wait 60000; exit" run answers "\[answers\] done" $(apk answers)
+for want in "sim: state 1 default -1 data -1 carrier -1 country \[\]\[\] operator \[\] active 0$" "wifi: of 4: 4 3 2 1 0$" \
+    "launcher: dev.andropkg.test.answers/.MainActivity Answers true true other 0 enabled truetruefalse Other 34$" \
+    "me: bucket 10 admin true name true other null full screen true$" "display: hdr 0 false$" "focus: bf39b500 true$" \
+    "keyboard: com.android.inputmethod.latin/.LatinIME true Keyboard 1 \([0-9]*\)/\1 keyboard true voice 0$" \
+    "folders: /data /system true true true true /data true$" \
+    "namespaces: \[start b/7 job 2, start null/7 job 0\] pending null=job 0 a=job 1 b=job 2; a 1 reasons 9 -1 -2; stop b/7 reason 1 left 2 stop null/7 reason 1 0$" \
+    "bad jobs: No such service .*Other}; Scheduled service .*Plain} does not require android.permission.BIND_JOB_SERVICE permission; Requested job cannot be persisted without holding .*RECEIVE_BOOT_COMPLETED permission; .*RUN_USER_INITIATED_JOBS required to schedule user-initiated jobs.; 0$" \
+    "keychain: null null null true$" "traffic: true true true -1$" \
+    "sockets: second IOException Address already in use, hello truetrue world! end -1 true 5000, quiet IOException Resource temporarily unavailable IOException Connection refused, true closed IOException Connection refused, again$" \
+    "sockets in files: true ! after close IOException Connection refused, too long: bound$" \
+    "datagrams: /127.0.0.1 back six, connected free false, unreachable, timed out, 3 routed$" \
+    "socket options: true false 16 true, 8 true 3 true, true true true 5 16 true, 3 false true$" \
+    "datagram channels: one two, 2 false 8 true$" "descriptors: fg 1 the file's text 0$" \
+    "egl: 1 true waited 30f6 status true 30f2 destroyed true error 3000$" \
+    "drm: false \[\] UnsupportedSchemeException false MediaCryptoException old 0 false \[\]$" \
+    "parser: Mp3Parser tracks 1 audio/mpeg 22050 samples 25 to 626 ms; extractor 25 to 626 ms, presentations 0$" \
+    "sounds: 1: 3 true .*, 2: 3 true .*, 4: 2 true .*, played true ended true bytes true$" "shutter: played false$" \
+    "sound picker: com.android.soundpicker, 5 of Default ringtone/None/Ding checked 1 -> 0 -1 Ding, 5 of Default ringtone/None/Ding checked 2 -> 1 -1 silence, 4 of None/Ding/Drop checked 1 -> 2 0 nothing$"; do
+  grep -q "\[answers\] $want" "$log/answers.log" || fail "answers: $want" answers
+done
+echo "ok   answers checks"
+# RenderScript: its own kernels against a calculation in Java, and as groups; memory in all shapes, bitmaps
+# and a Surface; messages, errors, a script that can't be loaded.
+ANDROPKG_TEST_SCRIPT="wait 60000; exit" run renderscript "\[renderscript\] done" $(apk renderscript)
+for want in "create: true same true$" "blur: off by 0 0 0 0 0, in place \[0, 0, 90, 55, 0\]$" "speed: .* fast true$" \
+    "matrix: ff000080 00ff00ff 102030ff, grey 4c4c4c80 969696ff 1d1d1dff, negative 00ffff80 ff00ffff efdfcfff, floats 1.0 1.0019608 1.0 1.5$" \
+    "convolve: off by 0 0 0$" "blend: 00000000 00000000, 80000080 204060ff, 00ff00ff 40400080, 807f00ff 204060ff, 00ff00ff 506030ff, 80000080 10203080, 00800080 40400080, 00000000 1020307f, 007f007f 00000000, 807f00ff 10203080, 00800080 506030ff, 80ff007f 6000607f, 00000080 08100080, 00ff007f 40400000$" \
+    "tables: ef203007 00000001, cube 302010ff 0000ff01$" "histogram: 2 1 1 3 3, red 2 1$" "resize: ff145ac8 ff145ac8 0, slope 50.0 70.0$" \
+    "yuv: ffec4d2c ff9c6391 same truetrue$" "groups: true true true 1$" \
+    "memory: 28 3 color2 at 20, cells 6 0.25 -2, threes \[1.0, 2.0, 3.0, 4.0, 5.0, 6.0\] 7.0 9.0, box 123580, part \[2, 3, 5, 6\] RSIllegalArgumentException, levels true 46, sampler LINEAR 2 null$" \
+    "bitmap: ffff8000 ffff8000, 565 ff00ff00$" "surface: pixel 7,3 is 67$" "messages: 7:12:22, error 3 intrinsic 5: no input" \
+    "own script: android.renderscript.RSRuntimeException: Loading of ScriptC script failed.$" "objects: NullPointerException$" "end: true true again 0$"; do
+  grep -q "\[renderscript\] $want" "$log/renderscript.log" || fail "renderscript: $want" renderscript
+done
+echo "ok   renderscript checks"
+# Decoders: FLAC, AMR, G.711, Dolby, all kinds of AAC and six channels by the tones that come out, VP9 and AV1 by
+# their colors, in memory and on a Surface; tags and covers; surround sound on two speakers.
+ANDROPKG_TEST_SCRIPT="wait 60000; exit" run codecs "\[codecs\] done" $(apk codecs)
+for want in "list: c2.android.flac c2.android.amrnb c2.android.amrwb c2.android.g711.alaw c2.android.g711.mlaw c2.apple.ac3 c2.apple.eac3 c2.apple.alac c2.android.aac(6)" \
+    "flac: 11025 frames of 44100 Hz x2, the same; float 11025 frames of 44100 Hz x2, the same; its file 11025 frames of 44100 Hz x2, the same$" \
+    "adts: 1024 a frame, 44100 Hz 440/880 Hz$" "he-aac: 32000 Hz 440/880 Hz, 44100 Hz 440/880 Hz, 44100 Hz 440/880 Hz, v2 44100 Hz x2 440/880 Hz$" \
+    "six channels: aac 300/500/700/60/1100/1300 Hz, ac3 300/500/700/60/1100/1300 Hz, eac3 300/500/700/60/1100/1300 Hz, opus 300/500/700/60/1100/1300 Hz$" \
+    "amr: 3520 frames of 8000 Hz x1, 6400 frames of 16000 Hz x1$" \
+    "g711: alaw -5504 -32256 -8 -848 5504 32256 8 848, mulaw -32124 -5372 -716 0 32124 5372 716 0$" \
+    "raw: 3 same 2 same 21 same 22 same 4 same$" "held back: after some, all came true, on true$" \
+    "tags: .*|andropkg|.*|3|2026-12-25|2026|Test|null|audio/ogg|yes; Tone|andropkg|Codecs|7|2025|2025|Test|Various|audio/flac|yes|250 ms, cover true$" \
+    "center: peak -9 dB$" "played: sound pool 0 300+*/500+*/700+/60+*/1100/1300, player 300+*/500+*/700+/60+*/1100+*/1300+*$"; do
+  grep -q "\[codecs\] $want" "$log/codecs.log" || fail "codecs: $want" codecs
+done
+# (VP9 and AV1 only where the chip decodes them.)
+for film in "vp9: video/x-vnd.on2.vp9" "vp9 deep: video/x-vnd.on2.vp9" "av1: video/av01" "av1 deep: video/av01"; do
+  grep -q "\[codecs\] list: .*none of ${film#*: }" "$log/codecs.log" && continue
+  grep -q "\[codecs\] $film 256x192 25 frames, 81 145 41 126, from the middle 13 at 480, on a surface ok ok ok ok$" "$log/codecs.log" ||
+    fail "codecs: $film" codecs
+done
+echo "ok   codec checks"
+
+# MediaExtractor: films and sound files of all kinds, packet by packet (number/keys, bytes, checksum, last time);
+# their formats; the sound without what the encoder added; seeks; one track of two; every kind of source; the
+# network; a film of 3 GB; files cut off; mistakes.
+ANDROPKG_TEST_SCRIPT="wait 60000; exit" run extractor "\[extractor\] done" $(apk extractor)
+film="video/avc 50/2 11410 1732b327" sound="audio/mp4a-latm 95/95 15893 d9584b8a"
+web="video/webm 2; video/x-vnd.on2.vp9 50/2 19626 c9e6c739 1960000; audio/opus 101/101 16023 3eba03f7 2001000"
+for want in "film: video/mp4 2; $film 1960000; $sound 1984000" "film_frag: video/mp4 2; $film 2040000; $sound 2064000" \
+    "film_h264: video/x-matroska 2; $film 1960000; $sound 2005000" "film_vp9: $web" "film_live: $web" \
+    "hdr: video/mp4 1; video/hevc 5/1 1191 b4f16250 160000" "tone_mp3: audio/mpeg 1; audio/mpeg 40/40 6194 7caf778b 1018775" \
+    "tone_aac: audio/mp4 1; audio/mp4a-latm 45/45 7585 763e7d16 998458" "tone_vorbis: audio/ogg 1; audio/vorbis 45/45 6899 bc7d5874 998458" \
+    "tone_opus: audio/ogg 1; audio/opus 51/51 7623 8d171cef 993500" "pcm24_mov: audio/mp4 1; audio/raw 3/3 33075 2667864c 247664" \
+    "amr: audio/3gpp 8000 1 180000 -1; audio/amr-wb 16000 1 200000 -1" \
+    "film's format: video/avc 1 96 64 90 128 64 4 3 25 2000000 45640 8 1; audio/mp4a-latm 2 rus 48000 2 2026666 62735 2 1024 256" \
+    "hdr's format: video/hevc 6 6 2 2 34000 16000 13250 34500 7500 3000 15635 16450 1000 50 1000 400" \
+    "sound of tone_mp3: 44100 frames of 44100 Hz from 25056, tone at 4410" "sound of tone_aac: 44100 frames of 44100 Hz from 0, tone at 4410" \
+    "sound of tone_vorbis: 44100 frames of 44100 Hz from 0, tone at 4410" "sound of tone_opus: 48648 frames of 48000 Hz from 0, tone at 4800" \
+    "sound of film: 96000 frames of 48000 Hz from 0, tone at 4800" "sound of film_h264: 97280 frames of 48000 Hz from 0, tone at 5824" \
+    "sound of film_vp9: 96648 frames of 48000 Hz from 0, tone at 4800" \
+    "seeks: 0:0/0:0/0:0 0:0/1:405333/0:0 0:0/1:618666/1:597333 0:0/0:1000000/0:1000000 1:981333/0:1000000/0:1000000 1:981333/1:1002666/0:1000000 0:1000000/1:1706666/0:1000000 0:1000000/-1:-1/0:1000000 0:1000000/-1:-1/0:1000000 1:-21333/0:0/0:0" \
+    "one track: none -1 -1 -1; sound 1 42666; with pictures 0 0; pictures 50; end -1 -1 -1 -1 -1 false; back 1000000 100 true true" \
+    "sources: part of a file true, descriptor true, in the apk true, resource true, file uri true" \
+    "app's source: true true true true true true true true true true; wav audio/x-wav 1; audio/raw 3/3 20000 38f92ff1 1024000; Failed to instantiate extractor." \
+    "network: true header from the app; true header from the app; not found: IOException" \
+    "large: 3054 MB: 1000 at 59000000 #59, sound 16384 true to 3600000000 at 2999296000; at once, in little memory; from the network the same, little of it" \
+    "cut off: video/avc 25/1 5660 1040000; audio/mp4a-latm 45/45 7058 997333; video/avc 25/1 5660 960000; audio/mp4a-latm 45/45 7058 938000; video/x-vnd.on2.vp9 25/1 10043 960000; audio/opus 50/50 7470 981000; audio/mpeg 17/17 2968 417959; audio/vorbis 0/0 0 0" \
+    "errors: noise IOException, empty IOException, half a film IOException, missing IOException, track IllegalArgumentException, select IllegalArgumentException, small IllegalArgumentException, offset IllegalArgumentException, twice fine, released IllegalStateException"; do
+  grep -qF "[extractor] $want" "$log/extractor.log" || fail "extractor: $want" extractor
+done
+echo "ok   extractor checks"
+
+# MediaPlayer beyond a song from the resources: WebM, Matroska and a film that is turned, with what is seen of them; tracks,
+# every kind of seek, the next player, loops, speeds; an app's own source; a server that knows no parts of files, and one that
+# pauses; subtitles; calls at wrong times. MediaMetadataRetriever's frames of the same films, and a HEIC picture.
+ANDROPKG_TEST_SCRIPT="wait 120000; exit" run player "\[player\] done" $(apk player)
+all="ok YYYY ok MMMM ok YYYY ok MMMM ok YYYY ok" frames="320x240 RGBW YYYY MMMM 100x75 MMMM" turned="240x320 BRWG YYYY MMMM 75x100 MMMM"
+events="prepared, info 3, complete]" ise="IllegalStateException"
+for want in "webm: 320x240 3 s, 1 und 2 und; played RGBW YYYY MMMM; false at its end; again RGBW [size 320x240, $events" \
+    "mkv: 320x240 3 s, 1 und 2 eng 2 deu; played RGBW YYYY MMMM; false at its end; again RGBW [size 320x240, $events" \
+    "turned: 240x320 3 s, 1 und 2 und; played BRWG YYYY MMMM; false at its end; again BRWG [size 240x320, $events" \
+    "tracks: 0 1, then 2, then 1, plays on" "seeks: $all RGBW goes on; $all RGBW goes on; $all BRWG goes on;" \
+    "two seeks: at once, later MMMM 2" "next: changed, at once falsetrue, ended, silent, That player has already been released" \
+    "loop: rounds 2, then ended; film MMMM RGBW" "speed: true half as long false stands 0.0; true half as long false stands 0.0;" \
+    "app's source: 320x240 closed 01; 320x240 closed 01; 240x320 closed 01; 0x0 closed 01; 0x0 closed 01;" \
+    "app's broken source: Prepare failed.: status=0x1" "network: yes 320x240 3 s played; yes 320x240 3 s played; yes 240x320 3 s played;" \
+    "runs dry: ready waits there true, goes on to its end; ready waits there true, goes on to its end;" \
+    "not found: [error 1 -1004][error 1 -1004]" "words: 4 tracks, type 3, first, second" \
+    "wrong times: 0false0 $ise, 0, twice $ise, unprepared 0, twice $ise [error -38 0, error -38 0, error -38 0, error -38 0, complete], released $ise $ise $ise" \
+    "errors: IOException Prepare failed.: status=0x1 [error 1 -1010]; $ise; IOException Prepare failed.: status=0x1; FileNotFoundException" \
+    "frames: video/webm 320 240 0 yes null 3 s $frames; $frames; video/x-matroska 320 240 0 yes null 3 s $frames; $frames; video/mp4 320 240 90 yes 75 3 s $turned YYYY 10; $turned;" \
+    "image: image/heif yes null 1 256 96 256x96 RBRB"; do
+  grep -qF "[player] $want" "$log/player.log" || fail "player: $want" player
+done
+echo "ok   player checks"
+# Every getter of the SDK, on all services and what they give, on views and classes: nothing fails or is null
+# that isn't on a phone, too (tests/apps/sdk has the list).
+ANDROPKG_TEST_CAMERA=1 ANDROPKG_TEST_MIC=1 ANDROPKG_TEST_BLUETOOTH=1 ANDROPKG_TEST_SPEECH=1 ANDROPKG_TEST_CONTACTS="" \
+  ANDROPKG_TEST_CALENDAR="" ANDROPKG_TEST_NOTIFICATIONS=1 ANDROPKG_TEST_SCRIPT="wait 240000; exit" \
+  run sdk "\[sdk\] done: [0-9]* called, 0 null, 0 failed, 0 hung" $(apk sdk)
 # Bluetooth LE with pretend devices: scans (all, first match, batches, an intent), discovery, a bond,
 # a connection with everything a GATT client does, a device that hangs up; a later launch knows the
 # device and stays with it (autoConnect). The app as a device: it advertises a service of its own,
@@ -620,6 +887,7 @@ grep -qE "\[bluetooth\] (WRONG|FAILED)" "$log/bluetooth-again.log" && fail "blue
 for want in "device type=2 bond=10 address true" "discovering true" "broadcast FOUND Pulse 7 rssi=-50" "broadcast BOND_STATE_CHANGED Pulse 7 12" \
     "connected 1 state=2" "service 6e400001-b5a3-f393-e0a9-e50e24dcca9e #[0-9]+ type=0 includes=1" "2a37-0000-1000-8000-00805f9b34fb #[0-9]+ properties=16 2901 2902" \
     "quiet: gatt wrote descriptor 2902 status=0" "broadcast ACL_DISCONNECTED Pulse 7" "server true" \
+    "advertiser true multiple=true le audio=11" \
     "data advertising failed 5" "guest executes true a value that is too long for one packet of the guest" "told 3 status=0" \
     "guest state 0 status=0 now=false" "nobody comes"; do
   grep -qE -- "\[bluetooth\] +(characteristic 0000)?$want" "$log/bluetooth.log" || fail "bluetooth: $want" bluetooth
@@ -647,7 +915,7 @@ ANDROPKG_TEST_HOST="$host" ANDROPKG_TEST_SCRIPT="wait 200; bg; wait 400; fg; wai
   run intents "test: script done" $(apk intents)
 for want in "[intents] browser full=true signatures=1 label=Safari icon=true" \
             "[intents] resolves mail=true dial=true share=true document=true tg=true market=false whatsapp=false" \
-            "[intents] no store: ActivityNotFoundException" "request browse url=https://example.com/page?a=1" \
+            "[intents] no store: ActivityNotFoundException" "[intents] home=com.android.launcher3 settings=truetrue" "request browse url=https://example.com/page?a=1" \
             "request browse tab=1 url=https://example.com/page?a=1" "request auth scheme=dev.andropkg.test.intents url=" \
             "[intents] redirect android.intent.action.VIEW code=42" "[intents] signin result=0" \
             "request signin url=https://login.example.org/authorize?client_id=x&redirect_uri=https%3A%2F%2Fapp.example.com%2Fsignin%2Fdone&state=1" \

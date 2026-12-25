@@ -170,6 +170,145 @@ public class MainActivity extends Activity {
         return out.toByteArray();
     }
 
+    private String names(Uri from, String column, String selection, String order) {
+        StringBuilder s = new StringBuilder("[");
+        try (Cursor c = resolver.query(from, new String[] {"_id", column}, selection, null, order)) {
+            while (c.moveToNext()) s.append(s.length() > 1 ? "|" : "").append(c.getString(1));
+        }
+        return s.append("]").toString();
+    }
+
+    /** A music app's lists, in the order that MediaStore's constants name. */
+    private String lists() {
+        String tone = "title='Library tone'";
+        Uri genres = MediaStore.Audio.Genres.EXTERNAL_CONTENT_URI, playlists = MediaStore.Audio.Playlists.EXTERNAL_CONTENT_URI;
+        String s = names(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "duration", tone, MediaStore.Audio.Media.DEFAULT_SORT_ORDER)
+                + " " + names(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "is_music", tone, "artist_key, album_key, track, title_key")
+                + " " + names(MediaStore.Audio.Albums.EXTERNAL_CONTENT_URI, "numsongs", "album='Library album'", MediaStore.Audio.Albums.DEFAULT_SORT_ORDER)
+                + " " + names(MediaStore.Audio.Artists.EXTERNAL_CONTENT_URI, "number_of_albums", "artist='Library artist'", MediaStore.Audio.Artists.DEFAULT_SORT_ORDER);
+        names(genres, "name", null, MediaStore.Audio.Genres.DEFAULT_SORT_ORDER);
+        names(playlists, "name", null, MediaStore.Audio.Playlists.DEFAULT_SORT_ORDER);
+        names(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "title", null, MediaStore.Images.Media.DEFAULT_SORT_ORDER);
+        names(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "title", null, MediaStore.Video.Media.DEFAULT_SORT_ORDER);
+        return s;
+    }
+
+    /** A playlist's songs by their places and names. */
+    private String members(Uri members) {
+        StringBuilder s = new StringBuilder("[");
+        try (Cursor c = resolver.query(members, new String[] {"_id", "play_order", "title", "audio_id"}, null, null,
+                MediaStore.Audio.Playlists.Members.DEFAULT_SORT_ORDER)) {
+            while (c.moveToNext()) s.append(s.length() > 1 ? "|" : "").append(c.getInt(1)).append(" ").append(c.getString(2));
+        }
+        return s.append("]").toString();
+    }
+
+    private static ContentValues place(long audio, Integer order) {
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Audio.Playlists.Members.AUDIO_ID, audio);
+        if (order != null) v.put(MediaStore.Audio.Playlists.Members.PLAY_ORDER, order);
+        return v;
+    }
+
+    /** As music apps keep them: made, filled at once, sorted by hand, renamed; and what lies in the file. */
+    private String playlists(long tone) throws Exception {
+        Uri lists = MediaStore.Audio.Playlists.EXTERNAL_CONTENT_URI;
+        File music = new File(Environment.getExternalStorageDirectory(), "Music"), other = new File(music, "andropkg other.mp3");
+        resolver.delete(lists, "name LIKE 'Andropkg %'", null);
+        Files.write(other.toPath(), asset("tone.mp3.bin"));
+        BlockingQueue<Uri> scanned = new LinkedBlockingQueue<>();
+        MediaScannerConnection.scanFile(this, new String[] {other.getPath()}, null, (path, uri) -> scanned.add(uri));
+        long second = ContentUris.parseId(scanned.poll(5, TimeUnit.SECONDS));
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Audio.Playlists.NAME, "Andropkg list");
+        Uri list = resolver.insert(lists, v);
+        long id = ContentUris.parseId(list);
+        Uri in = MediaStore.Audio.Playlists.Members.getContentUri("external", id);
+        int n = resolver.bulkInsert(in, new ContentValues[] {place(tone, 0), place(second, 1), place(tone, 2)});
+        StringBuilder s = new StringBuilder().append(n).append(members(in));
+        s.append(" moved ").append(MediaStore.Audio.Playlists.Members.moveItem(resolver, id, 1, 0)).append(members(in));
+        Uri last = resolver.insert(in, place(second, null));
+        s.append(" ").append(members(in)).append(" removed ").append(resolver.delete(last, null, null)).append(" ")
+                .append(resolver.delete(in, "audio_id=?", new String[] {"" + tone})).append(members(in));
+        resolver.insert(in, place(tone, 0));
+        v.put(MediaStore.Audio.Playlists.NAME, "Andropkg other list");
+        s.append(" renamed ").append(resolver.update(list, v, null, null)).append(names(lists, "name", "_id=" + id, null)).append(members(in));
+        File file = new File(columns(list, "_data"));
+        s.append(" file ").append(file.getName()).append(" ").append(new String(Files.readAllBytes(file.toPath()), "UTF-8").trim().replace('\n', '|'));
+        // One that came from elsewhere.
+        File foreign = new File(music, "Andropkg foreign.m3u8");
+        Files.write(foreign.toPath(), "#EXTM3U\r\n#EXTINF:1,x\r\nandropkg other.mp3\r\n../Music/none.mp3\r\n".getBytes("UTF-8"));
+        MediaScannerConnection.scanFile(this, new String[] {foreign.getPath()}, null, (path, uri) -> scanned.add(uri));
+        Uri came = scanned.poll(5, TimeUnit.SECONDS);
+        s.append(" foreign ").append(columns(came, "title")).append(" ")
+                .append(members(MediaStore.Audio.Playlists.Members.getContentUri("external", ContentUris.parseId(came))));
+        java.util.ArrayList<android.content.ContentProviderOperation> all = new java.util.ArrayList<>();
+        all.add(android.content.ContentProviderOperation.newDelete(list).build());
+        all.add(android.content.ContentProviderOperation.newDelete(lists).withSelection("name=?", new String[] {"Andropkg foreign"}).build());
+        all.add(android.content.ContentProviderOperation.newDelete(ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, second)).build());
+        android.content.ContentProviderResult[] done = resolver.applyBatch(MediaStore.AUTHORITY, all);
+        return s.append(" batch ").append(done[0].count).append(done[1].count).append(done[2].count).append(" left ").append(file.exists())
+                .append(foreign.exists()).append(other.exists()).append(names(lists, "name", "name LIKE 'Andropkg %'", null)).toString();
+    }
+
+    /** (Android refuses these, or hides them.) */
+    private static final Collection<String> NO_COLUMNS = Arrays.asList("_count", "group_id", "redacted_uri_id", "_modifier",
+            "_transcode_status", "_user_id", "_video_codec_type");
+
+    /** Every column that MediaStore's classes name can be asked for. */
+    private String everyColumn() throws IllegalAccessException {
+        Object[][] tables = {
+            {MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Images.ImageColumns.class},
+            {MediaStore.Video.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.VideoColumns.class},
+            {MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, MediaStore.Audio.AudioColumns.class},
+            {MediaStore.Audio.Albums.EXTERNAL_CONTENT_URI, MediaStore.Audio.AlbumColumns.class},
+            {MediaStore.Audio.Artists.EXTERNAL_CONTENT_URI, MediaStore.Audio.ArtistColumns.class},
+            {MediaStore.Audio.Genres.EXTERNAL_CONTENT_URI, MediaStore.Audio.GenresColumns.class},
+            {MediaStore.Audio.Playlists.EXTERNAL_CONTENT_URI, MediaStore.Audio.PlaylistsColumns.class},
+            {MediaStore.Downloads.EXTERNAL_CONTENT_URI, MediaStore.DownloadColumns.class},
+            {MediaStore.Files.getContentUri("external"), MediaStore.Files.FileColumns.class},
+        };
+        int asked = 0;
+        StringBuilder missing = new StringBuilder();
+        for (Object[] t : tables) {
+            for (java.lang.reflect.Field f : ((Class<?>) t[1]).getFields()) {
+                if (f.getType() != String.class) continue;
+                String column = (String) f.get(null);
+                if (NO_COLUMNS.contains(column)) continue;
+                asked++;
+                try (Cursor c = resolver.query((Uri) t[0], new String[] {column}, null, null, null)) {
+                    if (c == null || c.getColumnIndex(column) != 0) missing.append(" ").append(f.getName());
+                } catch (RuntimeException e) {
+                    missing.append(" ").append(((Class<?>) t[1]).getSimpleName()).append(".").append(column);
+                }
+            }
+        }
+        return (asked > 150 ? "" : asked + " ") + "missing" + missing;
+    }
+
+    /** A picture has the same id when the app is started again (favorites, albums and widgets keep them). */
+    private String ids() throws IOException {
+        android.content.SharedPreferences kept = getPreferences(MODE_PRIVATE);
+        long id = kept.getLong("id", -1);
+        if (id < 0) {
+            Uri u = image("kept.png", Color.GRAY, true);
+            kept.edit().putLong("id", ContentUris.parseId(u)).commit();
+            Files.copy(new File(Environment.getExternalStorageDirectory(), DIR + "kept.png").toPath(), new File(getFilesDir(), "kept.png").toPath());
+            return "kept";
+        }
+        kept.edit().clear().commit();
+        File back = new File(Environment.getExternalStorageDirectory(), DIR + "kept.png");
+        Files.move(new File(getFilesDir(), "kept.png").toPath(), back.toPath());
+        BlockingQueue<Uri> scanned = new LinkedBlockingQueue<>();
+        MediaScannerConnection.scanFile(this, new String[] {back.getPath()}, null, (path, uri) -> scanned.add(uri));
+        try {
+            Uri u = scanned.poll(5, TimeUnit.SECONDS);
+            return "again " + (ContentUris.parseId(u) == id) + " " + columns(ContentUris.withAppendedId(IMAGES, id), "_display_name");
+        } catch (InterruptedException e) {
+            return e.toString();
+        }
+    }
+
     private void run() {
         File root = Environment.getExternalStorageDirectory(), dir = new File(root, DIR);
         File song = new File(root, "Music/andropkg-library-test.mp3");
@@ -261,6 +400,7 @@ public class MainActivity extends Activity {
             Uri video = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
             try (OutputStream out = resolver.openOutputStream(video)) { out.write(asset("magenta.mp4.bin")); }
             try {
+                Log.i(TAG, "[library] film: " + columns(video, "duration", "width", "height", "resolution", "orientation", "bucket_display_name"));
                 Bitmap b = resolver.loadThumbnail(video, new Size(96, 96), null);
                 Bitmap old = MediaStore.Video.Thumbnails.getThumbnail(resolver, ContentUris.parseId(video), MediaStore.Video.Thumbnails.MINI_KIND, null);
                 return near(b, Color.MAGENTA) + " " + near(old, Color.MAGENTA).endsWith("true");
@@ -275,6 +415,8 @@ public class MainActivity extends Activity {
                 BlockingQueue<Uri> scanned = new LinkedBlockingQueue<>();
                 MediaScannerConnection.scanFile(this, new String[] {song.getPath()}, null, (path, uri) -> scanned.add(uri));
                 Uri item = scanned.poll(5, TimeUnit.SECONDS);
+                step("lists", () -> lists());
+                step("playlists", () -> playlists(ContentUris.parseId(item)));
                 long album = Long.parseLong(columns(item, "album_id"));
                 Bitmap b = resolver.loadThumbnail(ContentUris.withAppendedId(MediaStore.Audio.Albums.EXTERNAL_CONTENT_URI, album), new Size(64, 64), null);
                 Bitmap art;
@@ -288,6 +430,16 @@ public class MainActivity extends Activity {
                 MediaScannerConnection.scanFile(this, new String[] {song.getPath()}, null, null);
             }
         });
+        step("columns", this::everyColumn);
+        step("system sounds", () -> {
+            StringBuilder s = new StringBuilder();
+            for (String kind : new String[] {"is_ringtone", "is_notification", "is_alarm"}) {
+                s.append(kind).append(" ").append(names(MediaStore.Audio.Media.INTERNAL_CONTENT_URI, "title", kind + "=1",
+                        MediaStore.Audio.Media.DEFAULT_SORT_ORDER)).append(" ");
+            }
+            return s + "outside " + names(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "title", "is_ringtone=1", null);
+        });
+        step("ids", this::ids);
         step("cleaned", () -> {
             int n = resolver.delete(IMAGES, MediaStore.MediaColumns.RELATIVE_PATH + "=?", new String[] {DIR});
             return n + " " + list() + " " + dir.list().length + " " + dir.delete();

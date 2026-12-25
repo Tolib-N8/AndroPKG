@@ -25,6 +25,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,7 @@
 #include <sys/timerfd.h>
 #include <sys/epoll.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <threads.h>
 #include <termios.h>
@@ -235,6 +237,103 @@ static void my_logger(const struct __android_log_message* m) { if (m->tag && str
 static int int_compare(const void* a, const void* b) { return *(const int*)a - *(const int*)b; }
 static int g_props;
 static void on_prop(const prop_info* p, void* cookie) { g_props++; }
+// Unix sockets with names: Linux's abstract ones (a 0, then the name), a path as long as Linux allows.
+static socklen_t un(struct sockaddr_un* a, const char* name, size_t n) {
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    memcpy(a->sun_path, name, n);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n);
+}
+static const char* told(int r, const struct sockaddr_un* a, socklen_t n) {
+    static char s[160];
+    size_t len = n - offsetof(struct sockaddr_un, sun_path);
+    if (r != 0 || a->sun_family != AF_UNIX) return "?";
+    if (len == 0) return "none";
+    snprintf(s, sizeof s, "%s%.*s", a->sun_path[0] ? "" : "@", (int)len - 1, a->sun_path + (a->sun_path[0] ? 0 : 1));
+    return s;
+}
+NATIVE(sockets, jstring jdir) {
+    BEGIN;
+    struct sockaddr_un a, b;
+    int server = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), other = socket(AF_UNIX, SOCK_STREAM, 0), client = socket(AF_UNIX, SOCK_STREAM, 0);
+    socklen_t n = un(&a, "\0andropkg.name", 14), m = sizeof b;
+    SAY(" bind=%d", bind(server, (void*)&a, n));
+    SAY(" again=%d,%d", bind(other, (void*)&a, n), errno == EADDRINUSE);
+    SAY(" listen=%d name=%s", listen(server, 4), told(getsockname(server, (void*)&b, &m), &b, m));
+    SAY(" connect=%d", connect(client, (void*)&a, n));
+    m = sizeof b;
+    int peer = accept(server, (void*)&b, &m);
+    SAY(" from=%s", told(peer < 0, &b, m));
+    m = sizeof b;
+    SAY(" to=%s", told(getpeername(client, (void*)&b, &m), &b, m));
+    struct ucred cred = {0};
+    m = sizeof cred;
+    SAY(" cred=%d,%d", getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &m), cred.pid == getpid() && cred.uid == getuid());
+
+    // A file handed over.
+    int fd = memfd_create("m", 0);
+    write(fd, "inside", 6);
+    char one = '!', control[CMSG_SPACE(sizeof(int))] = {0};
+    struct iovec io = {&one, 1};
+    struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof control};
+    struct cmsghdr* note = CMSG_FIRSTHDR(&msg);
+    note->cmsg_level = SOL_SOCKET, note->cmsg_type = SCM_RIGHTS, note->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(note), &fd, sizeof fd);
+    int sent = (int)sendmsg(client, &msg, 0);
+    close(fd);
+    memset(control, 0, sizeof control);
+    one = 0, msg.msg_controllen = sizeof control;
+    int got = (int)recvmsg(peer, &msg, MSG_CMSG_CLOEXEC), passed = -1;
+    note = CMSG_FIRSTHDR(&msg);
+    if (note && note->cmsg_type == SCM_RIGHTS) memcpy(&passed, CMSG_DATA(note), sizeof passed);
+    char text[8] = {0};
+    pread(passed, text, 6, 0);
+    SAY(" fd=%d,%d%c %s", sent, got, one, text);
+    close(passed); close(peer); close(client); close(server);
+    client = socket(AF_UNIX, SOCK_STREAM, 0);
+    SAY(" gone=%d,%d", connect(client, (void*)&a, n), errno == ECONNREFUSED);
+    SAY(" free=%d", bind(other, (void*)&a, n));
+    close(other); close(client);
+
+    // Datagrams: who sent one, and a name of Linux's own choice.
+    int x = socket(AF_UNIX, SOCK_DGRAM, 0), y = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct sockaddr_un any = {.sun_family = AF_UNIX}, box;
+    socklen_t boxlen = un(&box, "\0andropkg.box", 13);
+    SAY(" | box=%d any=%d", bind(x, (void*)&box, boxlen), bind(y, (void*)&any, sizeof(sa_family_t)));
+    m = sizeof a;
+    getsockname(y, (void*)&a, &m);
+    SAY(" of %u", m);
+    sendto(y, "hi", 2, 0, (void*)&box, boxlen);
+    struct sockaddr_un who;
+    socklen_t wholen = sizeof who;
+    memset(text, 0, sizeof text);
+    recvfrom(x, text, sizeof text, 0, (void*)&who, &wholen);
+    SAY(" %s same=%d", text, wholen == m && memcmp(who.sun_path, a.sun_path, 6) == 0);
+    close(x); close(y);
+
+    const char* dir = (*env)->GetStringUTFChars(env, jdir, NULL);
+    char path[109] = {0};
+    snprintf(path, sizeof path, "%s/", dir);
+    (*env)->ReleaseStringUTFChars(env, jdir, dir);
+    memset(path + strlen(path), 'p', 107 - strlen(path));
+    unlink(path);
+    server = socket(AF_UNIX, SOCK_STREAM, 0), client = socket(AF_UNIX, SOCK_STREAM, 0);
+    n = un(&a, path, 108);
+    SAY(" | long bind=%d", bind(server, (void*)&a, n));
+    listen(server, 1);
+    struct stat st;
+    SAY(" file=%d connect=%d", stat(path, &st) == 0 && S_ISSOCK(st.st_mode), connect(client, (void*)&a, n));
+    m = sizeof b;
+    SAY(" name=%d", strcmp(told(getsockname(server, (void*)&b, &m), &b, m), path) == 0);
+    close(client); close(server);
+    client = socket(AF_UNIX, SOCK_STREAM, 0);
+    SAY(" closed=%d,%d", connect(client, (void*)&a, n), errno == ECONNREFUSED);
+    unlink(path);
+    SAY(" unlinked=%d,%d", connect(client, (void*)&a, n), errno == ENOENT);
+    close(client);
+    END;
+}
+
 NATIVE(system) {
     BEGIN;
     struct ifaddrs *all, *i;

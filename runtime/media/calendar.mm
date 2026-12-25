@@ -24,6 +24,8 @@
 #include <atomic>
 #include <vector>
 
+#include "objc_log.h"
+
 namespace {
 
 JavaVM* gVm;
@@ -516,14 +518,14 @@ jstring c_save(JNIEnv* env, jclass, jstring jjson) {
       : o[@"occurrence"] ? Occurrence(o[@"id"], [o[@"occurrence"] longLongValue]) : EventOf(o[@"id"]);
   NSError* error = nil;
   if (!e || !Fill(e, o, Store())) {
-    NSLog(@"andropkg: calendar: nothing like that event");
+    ALog(@"calendar: nothing like that event");
     [e reset];
     return nullptr;
   }
   if (!e.calendar) e.calendar = Store().defaultCalendarForNewEvents;
   const bool one = o[@"occurrence"] && !o[@"following"];
   if (![Store() saveEvent:e span:one || e.isDetached ? EKSpanThisEvent : EKSpanFutureEvents commit:YES error:&error]) {
-    NSLog(@"andropkg: calendar: not saved: %@", error);
+    ALog(@"calendar: not saved: %@", error);
     [e reset];
     return nullptr;
   }
@@ -550,7 +552,7 @@ jboolean c_remove(JNIEnv* env, jclass, jstring jid, jlong begin) {
   EKEvent* e = begin >= 0 ? Occurrence(ident, begin) : EventOf(ident);
   NSError* error = nil;
   if (e && [Store() removeEvent:e span:begin >= 0 || e.isDetached ? EKSpanThisEvent : EKSpanFutureEvents commit:YES error:&error]) return JNI_TRUE;
-  NSLog(@"andropkg: calendar: not removed: %@", error);
+  ALog(@"calendar: not removed: %@", error);
   return JNI_FALSE;
 }
 
@@ -595,7 +597,7 @@ jstring c_saveCalendar(JNIEnv* env, jclass, jstring jjson) {
     if (!o[@"id"]) c.source = s;
     if ([Store() saveCalendar:c commit:YES error:&error]) return JavaString(env, c.calendarIdentifier);
   }
-  NSLog(@"andropkg: calendar: no new calendar: %@", error);
+  ALog(@"calendar: no new calendar: %@", error);
   return nullptr;
 }
 

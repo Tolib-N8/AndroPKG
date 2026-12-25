@@ -32,6 +32,7 @@
 
 #include "../graphics/surface_consumer.h"
 #include "frame_convert.h"
+#include "objc_log.h"
 
 namespace {
 
@@ -248,7 +249,7 @@ typedef void (^PhotoDone)(CVPixelBufferRef pb, NSDictionary* metadata);  // null
 - (void)captureOutput:(AVCapturePhotoOutput*)output
     didFinishProcessingPhoto:(AVCapturePhoto*)photo
                        error:(NSError*)error {
-  if (error) NSLog(@"andropkg: camera: photo failed: %@", error);
+  if (error) ALog(@"camera: photo failed: %@", error);
   PhotoDone done = self.done;
   self.done = nil;
   if (done) done(error ? nullptr : photo.pixelBuffer, photo.metadata);
@@ -312,7 +313,7 @@ typedef void (^PhotoDone)(CVPixelBufferRef pb, NSDictionary* metadata);  // null
     [self.session beginConfiguration];
     self.session.sessionPreset = AVCaptureSessionPresetInputPriority;
     if (input && [self.session canAddInput:input]) [self.session addInput:input];
-    else NSLog(@"andropkg: camera: no input: %@", error);
+    else ALog(@"camera: no input: %@", error);
     if ([self.session canAddOutput:self.video]) [self.session addOutput:self.video];
     if ([self.session canAddOutput:self.photo]) [self.session addOutput:self.photo];
     [self.session commitConfiguration];
@@ -321,7 +322,7 @@ typedef void (^PhotoDone)(CVPixelBufferRef pb, NSDictionary* metadata);  // null
                                                     object:self.session
                                                      queue:nil
                                                 usingBlock:^(NSNotification* n) {
-      NSLog(@"andropkg: camera: %@", n.userInfo[AVCaptureSessionErrorKey]);
+      ALog(@"camera: %@", n.userInfo[AVCaptureSessionErrorKey]);
       AndropkgCapture* c = weak;
       if (c) dispatch_async(c.queue, ^{
         if (c.wanted && !c.closed && !c.session.running) [c.session startRunning];
@@ -332,7 +333,7 @@ typedef void (^PhotoDone)(CVPixelBufferRef pb, NSDictionary* metadata);  // null
   AVCaptureDeviceFormat* format = [self formatForWidth:w height:h];
   NSError* error = nil;
   if (!format || ![self.device lockForConfiguration:&error]) {
-    NSLog(@"andropkg: camera: no format for %dx%d (%@)", w, h, error);
+    ALog(@"camera: no format for %dx%d (%@)", w, h, error);
     return;
   }
   [self.session beginConfiguration];
@@ -355,7 +356,7 @@ typedef void (^PhotoDone)(CVPixelBufferRef pb, NSDictionary* metadata);  // null
   // (The first photo would otherwise wait for its buffers and processing to be set up.)
   [self.photo setPreparedPhotoSettingsArray:@[ [self photoSettingsWidth:1920 height:1440 flash:kFlashOff] ] completionHandler:nil];
   CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
-  NSLog(@"andropkg: camera: %dx%d for a stream of %dx%d, photos up to %dx%d", d.width, d.height, w, h, photo.width, photo.height);
+  ALog(@"camera: %dx%d for a stream of %dx%d, photos up to %dx%d", d.width, d.height, w, h, photo.width, photo.height);
 }
 
 - (void)startWidth:(int)w height:(int)h {
@@ -439,7 +440,7 @@ typedef void (^PhotoDone)(CVPixelBufferRef pb, NSDictionary* metadata);  // null
     AndropkgPhoto* p = [AndropkgPhoto new];
     CFTimeInterval asked = CACurrentMediaTime();
     p.done = ^(CVPixelBufferRef pb, NSDictionary* metadata) {
-      NSLog(@"andropkg: camera: a photo of %zux%zu took %.0f ms", pb ? CVPixelBufferGetWidth(pb) : 0,
+      ALog(@"camera: a photo of %zux%zu took %.0f ms", pb ? CVPixelBufferGetWidth(pb) : 0,
             pb ? CVPixelBufferGetHeight(pb) : 0, (CACurrentMediaTime() - asked) * 1000);
       done(pb, metadata);
     };
@@ -793,7 +794,7 @@ void andropkg_bind_camera(JNIEnv* env, jclass c) {
   };
 #undef M
   if (env->RegisterNatives(c, kMethods, sizeof kMethods / sizeof *kMethods) != JNI_OK) {
-    NSLog(@"andropkg: camera natives not registered");
+    ALog(@"camera natives not registered");
     env->ExceptionClear();
     return;
   }

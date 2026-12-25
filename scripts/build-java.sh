@@ -30,6 +30,11 @@ for app in "$root"/tests/apps/*/; do
       --min-sdk-version 24 --target-sdk-version 34
     assets="-A $w/assets"
   fi
+  if [ -f "$app/assets.py" ]; then  # assets made from the SDK
+    mkdir -p "$w/assets"
+    python3 "$app/assets.py" "$SDK" "$w/assets"
+    assets="-A $w/assets"
+  fi
   "$BT/aapt2" link -I "$SDK" --manifest "$app/AndroidManifest.xml" -o "$w/base.apk" "$w/res.zip" \
     --java "$w/gen" --min-sdk-version 24 --target-sdk-version 34 $assets
   cp "$w/base.apk" "$root/build/apps/$name.apk"
@@ -59,6 +64,13 @@ for app in "$root"/tests/apps/*/; do
       [ -n "$cxx" ] && cp "$NDK_SYSROOT/usr/lib/aarch64-linux-android/libc++_shared.so" "$w/lib/arm64-v8a/"
     done
     (cd "$w" && zip -q -r "$root/build/apps/$name.apk" lib)
+  fi
+  if [ -f "$app/SIGNED" ]; then  # SIGNED marker: with a key made here (the others have no certificate)
+    key="$root/build/test-key.jks"
+    [ -f "$key" ] || "$J/bin/keytool" -genkeypair -keystore "$key" -storepass android -keypass android -alias test \
+      -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=andropkg test" 2>/dev/null
+    JAVA_HOME=$J PATH="$J/bin:$PATH" "$BT/apksigner" sign --ks "$key" --ks-pass pass:android --v4-signing-enabled false \
+      "$root/build/apps/$name.apk"
   fi
 done
 ls -la "$out/services.dex" "$root"/build/apps/*.apk

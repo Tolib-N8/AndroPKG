@@ -1,11 +1,13 @@
 package dev.andropkg.system;
 
+import android.app.ActivityManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.os.Binder;
 import android.os.IBinder;
+import android.os.Process;
 import android.util.Log;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -42,6 +44,8 @@ final class ActiveServices {
         final Map<Intent.FilterComparison, Binding> bindings = new HashMap<>();
         boolean created, started;
         int lastStartId;
+        int foreground = -1;  // the type it is in the foreground with (ServiceInfo.FOREGROUND_SERVICE_TYPE_*), or -1
+        long since, lastUsed;  // SystemClock.elapsedRealtime
 
         Record(ServiceInfo info) {
             this.info = info;
@@ -105,15 +109,16 @@ final class ActiveServices {
     private void ensureCreated(Record r) {
         if (r.created) return;
         r.created = true;
+        r.since = r.lastUsed = android.os.SystemClock.elapsedRealtime();
         Log.i(TAG, "service create " + r.name.getClassName());
-        Hidden.call(AndroPkgSystem.appThread, "scheduleCreateService", r.token, r.info, compat(), 2 /* TOP */);
+        Hidden.call(AndroPkgSystem.appThread, "scheduleCreateService", r.token, r.info, compat(), AppProcess.state());
         for (Binding b : r.bindings.values()) requestBind(r, b);
     }
 
     private void requestBind(Record r, Binding b) {
         if (!r.created || b.requested || b.connections.isEmpty()) return;
         b.requested = true;
-        Hidden.call(AndroPkgSystem.appThread, "scheduleBindService", r.token, b.intent, false, 2, 0L);
+        Hidden.call(AndroPkgSystem.appThread, "scheduleBindService", r.token, b.intent, false, AppProcess.state(), 0L);
     }
 
     private void maybeDestroy(Record r) {
@@ -129,6 +134,49 @@ final class ActiveServices {
             Log.i(TAG, "service destroy " + r.name.getClassName());
             Hidden.call(AndroPkgSystem.appThread, "scheduleStopService", r.token);
         }
+        if (r.foreground != -1) AppProcess.stateChanged();
+    }
+
+    /** Service.startForeground, stopForeground (type -1). */
+    synchronized void setForeground(IBinder token, int type) {
+        Record r = byToken(token);
+        if (r == null || r.foreground == type) return;
+        r.foreground = type;
+        AppProcess.stateChanged();
+    }
+
+    synchronized int foregroundType(IBinder token) {
+        Record r = byToken(token);
+        return r == null || r.foreground == -1 ? 0 : r.foreground;
+    }
+
+    synchronized boolean inForeground() {
+        for (Record r : services.values()) {
+            if (r.foreground != -1) return true;
+        }
+        return false;
+    }
+
+    /** ActivityManager.getRunningServices: apps get to see only their own. */
+    synchronized List<ActivityManager.RunningServiceInfo> running(int max) {
+        List<ActivityManager.RunningServiceInfo> all = new ArrayList<>();
+        for (Record r : services.values()) {
+            if (!r.created || all.size() >= max) continue;
+            ActivityManager.RunningServiceInfo s = new ActivityManager.RunningServiceInfo();
+            s.service = r.name;
+            s.pid = Process.myPid();
+            s.uid = Process.myUid();
+            s.process = r.info.processName;
+            s.started = r.started;
+            s.foreground = r.foreground != -1;
+            s.flags = (s.started ? ActivityManager.RunningServiceInfo.FLAG_STARTED : 0)
+                    | (s.foreground ? ActivityManager.RunningServiceInfo.FLAG_FOREGROUND : 0);
+            s.activeSince = r.since;
+            s.lastActivityTime = r.lastUsed;
+            for (Binding b : r.bindings.values()) s.clientCount += b.connections.size();
+            all.add(s);
+        }
+        return all;
     }
 
     synchronized ComponentName start(Intent intent) {
@@ -139,6 +187,7 @@ final class ActiveServices {
         }
         ensureCreated(r);
         r.started = true;
+        r.lastUsed = android.os.SystemClock.elapsedRealtime();
         Object args = Hidden.newInstance(Hidden.cls("android.app.ServiceStartArgs"), false, ++r.lastStartId, 0, intent);
         List<Object> list = new ArrayList<>();
         list.add(args);
@@ -164,6 +213,11 @@ final class ActiveServices {
     }
 
     int bind(Intent intent, Object connection, long flags) {
+        ServiceInfo keys = MinorServices.KeyChain.service(intent);
+        if (keys != null) {
+            Hidden.call(connection, "connected", new ComponentName(keys.packageName, keys.name), MinorServices.KeyChain.binder(), false);
+            return 1;
+        }
         ServiceInfo speech = AndroPkgSystem.appInfo.packageName.equals(intent.getPackage()) ? null : Speech.service(intent);
         if (speech == null) return bindOwn(intent, connection, flags);
         ComponentName name = new ComponentName(speech.packageName, speech.name);

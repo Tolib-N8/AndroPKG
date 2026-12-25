@@ -3,6 +3,12 @@
 #include <dlfcn.h>
 #include <string.h>
 
+#include <string>
+
+// Tells ART, by its environment, where Android's files are: in the app's bundle and its data. Returns the
+// boot class path. (main.mm)
+std::string AndropkgSetUpAndroid();
+
 // Null until ART has loaded their library. A library can be found by name a little earlier than it
 // is ready: while dyld is still at its static constructors, on ART's thread. The libraries say when
 // they are done with it.

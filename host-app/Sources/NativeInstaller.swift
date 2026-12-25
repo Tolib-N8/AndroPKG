@@ -77,6 +77,9 @@ public final class NativeInstaller: NSObject {
         return signer == currentSignerID()
     }
 
+    /// Names the current certificate; nil without one.
+    @objc public static var signerID: String? { currentSignerID() }
+
     private static func currentSignerID() -> String? {
         guard let data = try? Data(contentsOf: p12URL) else { return nil }
         // Changes with the certificate, and with the signing format (signed again then).
@@ -108,6 +111,23 @@ public final class NativeInstaller: NSObject {
                   report.converted.count, report.unchanged.count, report.failed.count)
             try currentSignerID()?.write(to: URL(fileURLWithPath: out).appendingPathComponent(".signer"),
                                          atomically: true, encoding: .utf8)
+            return nil
+        } catch {
+            return "\(error)"
+        }
+    }
+
+    /// Machine code from ART's compiler (an ELF file; Compiler.mm), wrapped into a library and signed;
+    /// nil on success, else the error. `unsigned`: a test without a certificate; iOS refuses the result.
+    @objc public static func signCode(_ elf: String, to library: String, unsigned: Bool) -> String? {
+        do {
+            let bytes = Array(try Data(contentsOf: URL(fileURLWithPath: elf), options: .alwaysMapped))
+            let name = URL(fileURLWithPath: library).lastPathComponent
+            let wrapped = try ElfWrapper.wrap(ElfFile(bytes: bytes), options: .init(platform: .iOS, installName: "@rpath/" + name,
+                                                                                    patchSyscalls: false))
+            let signed = try MachOSigner.sign(wrapped.machO, identifier: Bundle.main.bundleIdentifier ?? name,
+                                              identity: unsigned ? nil : try identity())
+            try Data(signed).write(to: URL(fileURLWithPath: library), options: .atomic)
             return nil
         } catch {
             return "\(error)"

@@ -16,6 +16,7 @@
 #import <AppKit/AppKit.h>
 #endif
 #include <jni.h>
+#include <math.h>
 #include <time.h>
 
 #include <algorithm>
@@ -24,9 +25,12 @@
 #include <mutex>
 #include <vector>
 
-#include "audio_input.h"
+#include "audio_effects.h"
+#include "audio_session.h"
+#include "channels.h"
 #include "host_permissions.h"
 #include "jni_defaults.h"
+#include "volume_shaper.h"
 
 void andropkg_register_audio_record(JNIEnv* env);  // audio_input.mm
 void andropkg_bind_notifications(JNIEnv* env, jclass c);  // notifications.mm
@@ -50,7 +54,7 @@ jmethodID gPostEvent;    // static AudioTrack.postEventFromNative(Object, int, i
 jclass gAudioTrackClass;
 
 constexpr int kSuccess = 0, kError = -1, kBadValue = -2, kInvalidOperation = -3;
-constexpr int kEventMarker = 3, kEventNewPos = 4;  // AudioSystem.NATIVE_EVENT_*
+constexpr int kEventMarker = 3, kEventNewPos = 4, kEventRouting = 1000;  // AudioTrack.NATIVE_EVENT_*
 constexpr int kModeStatic = 0;
 constexpr int kBuffers = 3;
 
@@ -108,10 +112,18 @@ class ScopedEnv {
   bool attached_ = false;
 };
 
+/// Where a track goes that iOS does not let sound: it takes what the app writes at the pace of playing, so that
+/// an app that waits in write() goes on.
+dispatch_queue_t NullSink() {
+  static dispatch_queue_t queue = dispatch_queue_create("andropkg.nullsink", DISPATCH_QUEUE_SERIAL);
+  return queue;
+}
+
 class Track {
  public:
-  Track(JNIEnv* env, jobject weak, int rate, int src_channels, int format, int capacity_frames, int mode)
-      : rate_(rate), src_channels_(src_channels), out_channels_(std::min(src_channels, 2)), format_(format),
+  Track(JNIEnv* env, jobject weak, int rate, int src_channels, uint32_t mask, int format, int capacity_frames, int mode,
+        int session)
+      : rate_(rate), src_channels_(src_channels), out_channels_(std::min(src_channels, 2)), mix_(src_channels, mask), format_(format),
         mode_(mode), capacity_(std::max(capacity_frames, 256)) {
     weak_ = env->NewGlobalRef(weak);
     if (mode_ == kModeStatic) {
@@ -119,23 +131,19 @@ class Track {
     } else {
       ring_.resize(size_t(capacity_) * out_channels_);
     }
-    AudioStreamBasicDescription f = {};
-    f.mSampleRate = rate_;
-    f.mFormatID = kAudioFormatLinearPCM;
-    f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-    f.mChannelsPerFrame = out_channels_;
-    f.mBitsPerChannel = 32;
-    f.mBytesPerFrame = f.mBytesPerPacket = 4 * out_channels_;
-    f.mFramesPerPacket = 1;
-    ok_ = AudioQueueNewOutput(&f, &Track::Callback, this, nullptr, nullptr, 0, &queue_) == noErr;
     buffer_frames_ = std::max(256, rate_ / 100 * 2);  // ~20 ms
-    for (int i = 0; ok_ && i < kBuffers; i++) {
-      ok_ = AudioQueueAllocateBuffer(queue_, buffer_frames_ * f.mBytesPerFrame, &buffers_[i]) == noErr;
-    }
+    ok_ = Open();
+    effects_ = andropkg_effects_source(session, latency_ms());
+    member_ = andropkg_audio_join(0, [](void* self, int event) { static_cast<Track*>(self)->OnSession(event); }, this);
   }
 
   ~Track() {
+    shapers.Stop();
+    andropkg_audio_leave(member_);
+    Sink(false);
+    dispatch_sync(NullSink(), ^{});
     if (queue_) AudioQueueDispose(queue_, true);
+    andropkg_effects_source_free(effects_);
   }
 
   bool ok() const { return ok_; }
@@ -150,23 +158,28 @@ class Track {
   // ---- control -----------------------------------------------------------------------------
   // Core Audio control calls are made without lock_ held: they may run buffer callbacks.
   void Start() {
-    andropkg_audio_session_play();
+    bool sounds = andropkg_audio_start(member_);
     {
-    std::lock_guard<std::recursive_mutex> l(lock_);
-    if (state_ == kPlaying) return;
-    if (state_ == kStopped || state_ == kFlushed) {
-      position_ = 0;
-      next_period_ = period_;
-      marker_reached_ = false;
+      std::lock_guard<std::recursive_mutex> l(lock_);
+      if (state_ == kPlaying) return;
+      if (state_ == kStopped || state_ == kFlushed) {
+        position_ = 0;
+        next_period_ = period_;
+        marker_reached_ = false;
+      }
+      bool resume = state_ == kPaused && !reopened_;
+      reopened_ = false;
+      state_ = kPlaying;
+      stopping_ = false;
+      for (AudioQueueBufferRef b : buffers_) {
+        if (resume && std::find(idle_.begin(), idle_.end(), b) == idle_.end()) continue;  // (still in the queue)
+        if (resume) position_ += FramesIn(b);
+        FillLocked(b);
+      }
+      idle_.clear();
     }
-    bool resume = state_ == kPaused;
-    state_ = kPlaying;
-    stopping_ = false;
-    if (!resume) {
-      for (int i = 0; i < kBuffers; i++) FillLocked(buffers_[i]);
-    }
-    }
-    AudioQueueStart(queue_, nullptr);
+    shapers.Playing(true);
+    if (!sounds || !StartQueue()) Sink(true);
   }
 
   void Pause() {
@@ -176,7 +189,10 @@ class Track {
       state_ = kPaused;
       space_.notify_all();
     }
+    shapers.Playing(false);
     AudioQueuePause(queue_);
+    Sink(false);
+    andropkg_audio_stop(member_);
   }
 
   void Stop() {
@@ -190,6 +206,7 @@ class Track {
       MarkStoppedLocked();
     }
     AudioQueueStop(queue_, true);
+    Sink(false);
   }
 
   void Flush() {
@@ -203,7 +220,39 @@ class Track {
     AudioQueueReset(queue_);  // drops buffers still queued from before a pause
   }
 
-  void SetVolume(float l, float r) { AudioQueueSetParameter(queue_, kAudioQueueParam_Volume, std::max(l, r)); }
+  void SetVolume(float l, float r) {
+    volume_ = std::max(l, r);
+    ApplyVolume();
+  }
+  andropkg_media::VolumeShapers shapers{[this](float v) {
+    shaped_ = v;
+    ApplyVolume();
+  }};
+
+  bool SetSend(int effect, float level) {
+    if (!andropkg_effects_source_send(effects_, effect, level)) return false;
+    send_to_ = effect;
+    send_level_ = level;
+    return true;
+  }
+  int send_to() const { return send_to_; }
+  float send_level() const { return send_level_; }
+
+  /// setPlaybackRate: as on a tape, the pitch goes with it.
+  void SetRate(int hz) {
+    playback_hz_ = hz;
+    SetTempo();
+  }
+  int rate() const { return playback_hz_ > 0 ? playback_hz_ : rate_; }
+  void SetSpeed(float speed, float pitch) {
+    speed_ = speed;
+    pitch_ = pitch;
+    SetTempo();
+  }
+  float speed() const { return speed_; }
+  float pitch() const { return pitch_; }
+
+  void WatchRoute(bool on) { watches_route_ = on; }
 
   int Position() {
     std::lock_guard<std::recursive_mutex> l(lock_);
@@ -270,8 +319,9 @@ class Track {
       int room = capacity_ - StaticFrames();
       int n = std::min(frames, room);
       for (int i = 0; i < n; i++) {
-        const uint8_t* f = data + size_t(i) * src_channels_ * bps;
-        for (int c = 0; c < out_channels_; c++) static_.push_back(SampleAt(f + c * bps, format));
+        float frame[2];
+        ReadFrame(data + size_t(i) * src_channels_ * bps, format, bps, frame);
+        static_.insert(static_.end(), frame, frame + out_channels_);
       }
       return n * src_channels_;
     }
@@ -285,9 +335,7 @@ class Track {
       }
       int n = std::min(frames - done, room);
       for (int i = 0; i < n; i++) {
-        const uint8_t* f = data + size_t(done + i) * src_channels_ * bps;
-        float* dst = &ring_[size_t(write_ % capacity_) * out_channels_];
-        for (int c = 0; c < out_channels_; c++) dst[c] = SampleAt(f + c * bps, format);
+        ReadFrame(data + size_t(done + i) * src_channels_ * bps, format, bps, &ring_[size_t(write_ % capacity_) * out_channels_]);
         write_++;
       }
       done += n;
@@ -298,68 +346,204 @@ class Track {
  private:
   enum State { kStopped, kPlaying, kPaused, kFlushed };
 
+  /// A frame of the app's; one with many channels as two.
+  void ReadFrame(const uint8_t* f, int format, int bps, float* to) const {
+    if (src_channels_ <= 2) {
+      for (int c = 0; c < out_channels_; c++) to[c] = SampleAt(f + c * bps, format);
+      return;
+    }
+    float all[32];
+    for (int c = 0; c < src_channels_; c++) all[c] = SampleAt(f + c * bps, format);
+    mix_.Frame(all, to);
+  }
+
   int Available() const { return int(write_ - read_); }
   int StaticFrames() const { return int(static_.size() / out_channels_); }
+
+  bool Open() {
+    AudioStreamBasicDescription f = {};
+    f.mSampleRate = rate_;
+    f.mFormatID = kAudioFormatLinearPCM;
+    f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    f.mChannelsPerFrame = out_channels_;
+    f.mBitsPerChannel = 32;
+    f.mBytesPerFrame = f.mBytesPerPacket = 4 * out_channels_;
+    f.mFramesPerPacket = 1;
+    AudioQueueRef queue = nullptr;
+    if (AudioQueueNewOutput(&f, &Track::Callback, this, nullptr, nullptr, 0, &queue) != noErr) return false;
+    if (stretch_ != 1) {
+      UInt32 on = 1;
+      AudioQueueSetProperty(queue, kAudioQueueProperty_EnableTimePitch, &on, sizeof on);
+      AudioQueueSetParameter(queue, kAudioQueueParam_PlayRate, stretch_);
+    }
+    for (AudioQueueBufferRef& b : buffers_) {
+      if (AudioQueueAllocateBuffer(queue, buffer_frames_ * f.mBytesPerFrame, &b) == noErr) continue;
+      AudioQueueDispose(queue, true);
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> l(volume_lock_);
+      queue_ = queue;
+    }
+    ApplyVolume();
+    return true;
+  }
+
+  void ApplyVolume() {
+    std::lock_guard<std::mutex> l(volume_lock_);
+    if (queue_) AudioQueueSetParameter(queue_, kAudioQueueParam_Volume, andropkg_audio::Heard(volume_ * shaped_));
+  }
+
+  bool StartQueue() {
+    OSStatus e = AudioQueueStart(queue_, nullptr);
+    if (e != noErr) fprintf(stderr, "andropkg-audio W AudioTrack: its queue does not start: %d\n", int(e));
+    return e == noErr;
+  }
+
+  /// What a change of speed is made of: the track's frames are resampled (which changes the pitch, too), and Core
+  /// Audio stretches the result where the pitch is to be another one.
+  void SetTempo() {
+    float stretch = speed_ / pitch_;
+    if (fabsf(stretch - 1) < 0.001f) stretch = 1;
+    bool playing, reopen;
+    {
+      std::lock_guard<std::recursive_mutex> l(lock_);
+      step_ = double(rate()) / rate_ * double(pitch_);
+      reopen = (stretch != 1) != (stretch_ != 1);
+      stretch_ = stretch;
+      playing = state_ == kPlaying;
+    }
+    if (!reopen) {
+      if (stretch != 1) AudioQueueSetParameter(queue_, kAudioQueueParam_PlayRate, stretch);
+      return;
+    }
+    // (Only a queue that has not started can be told to stretch. What it still had to play is lost.)
+    AudioQueueRef old = queue_;
+    reopening_ = true;  // (it hands its buffers back)
+    AudioQueueStop(old, true);
+    if (Open()) AudioQueueDispose(old, true);
+    reopening_ = false;
+    if (!playing) {
+      std::lock_guard<std::recursive_mutex> l(lock_);
+      idle_.clear();
+      reopened_ = true;
+      return;
+    }
+    {
+      std::lock_guard<std::recursive_mutex> l(lock_);
+      for (AudioQueueBufferRef b : buffers_) FillLocked(b);
+      if (sink_) return;
+    }
+    StartQueue();
+  }
 
   void MarkStoppedLocked() {
     state_ = kStopped;
     stopping_ = false;
     read_ = write_ = 0;
+    shapers.Playing(false);
+    andropkg_audio_stop(member_);
   }
 
-  /// Fills `b` from the app's data (silence for the rest), remembers how many app frames it
-  /// carries (counted once it has been played) and enqueues it.
-  void FillLocked(AudioQueueBufferRef b) {
-    float* out = static_cast<float*>(b->mAudioData);
+  /// Up to `frames` of the app's, as they are.
+  int TakeLocked(float* out, int frames) {
     int got = 0;
-    if (state_ == kPlaying) {
-      if (mode_ == kModeStatic) {
-        int end = StaticFrames();
-        while (got < buffer_frames_) {
-          int stop = (loop_count_ != 0 && loop_end_ > loop_start_) ? std::min(loop_end_, end) : end;
-          if (static_pos_ >= stop) {
-            if (loop_count_ != 0 && loop_end_ > loop_start_) {
-              static_pos_ = loop_start_;
-              if (loop_count_ > 0) loop_count_--;
-              continue;
-            }
+    if (mode_ == kModeStatic) {
+      int end = StaticFrames();
+      while (got < frames) {
+        int stop = (loop_count_ != 0 && loop_end_ > loop_start_) ? std::min(loop_end_, end) : end;
+        if (static_pos_ >= stop) {
+          if (loop_count_ != 0 && loop_end_ > loop_start_) {
+            static_pos_ = loop_start_;
+            if (loop_count_ > 0) loop_count_--;
+            continue;
+          }
+          break;
+        }
+        int n = std::min<int64_t>(frames - got, stop - static_pos_);
+        memcpy(out + size_t(got) * out_channels_, &static_[size_t(static_pos_) * out_channels_],
+               size_t(n) * out_channels_ * sizeof(float));
+        static_pos_ += n;
+        got += n;
+      }
+    } else {
+      got = std::min(frames, Available());
+      for (int i = 0; i < got; i++) {
+        const float* src = &ring_[size_t((read_ + i) % capacity_) * out_channels_];
+        for (int c = 0; c < out_channels_; c++) out[size_t(i) * out_channels_ + c] = src[c];
+      }
+      read_ += got;
+      space_.notify_all();
+    }
+    return got;
+  }
+
+  /// The next buffer: of the app's data (silence for the rest). Returns how many of its frames are in it.
+  int RenderLocked(float* out) {
+    int got = 0, made = 0;
+    if (state_ == kPlaying && step_ == 1) {
+      got = made = TakeLocked(out, buffer_frames_);
+    } else if (state_ == kPlaying) {
+      // Between four frames each, by a cubic (Hermite) curve.
+      while (made < buffer_frames_) {
+        bool end = false;
+        while (phase_ >= 1) {
+          float next[2] = {};
+          if (TakeLocked(next, 1) == 0) {
+            end = true;
             break;
           }
-          int n = std::min<int64_t>(buffer_frames_ - got, stop - static_pos_);
-          memcpy(out + size_t(got) * out_channels_, &static_[size_t(static_pos_) * out_channels_],
-                 size_t(n) * out_channels_ * sizeof(float));
-          static_pos_ += n;
-          got += n;
+          for (int c = 0; c < out_channels_; c++) {
+            for (int i = 0; i < 3; i++) around_[c][i] = around_[c][i + 1];
+            around_[c][3] = next[c];
+          }
+          phase_ -= 1;
+          got++;
         }
-      } else {
-        int n = std::min(buffer_frames_, Available());
-        for (int i = 0; i < n; i++) {
-          const float* src = &ring_[size_t((read_ + i) % capacity_) * out_channels_];
-          for (int c = 0; c < out_channels_; c++) out[size_t(i) * out_channels_ + c] = src[c];
+        if (end) break;
+        float t = float(phase_);
+        for (int c = 0; c < out_channels_; c++) {
+          const float* y = around_[c];
+          float a = 0.5f * (y[3] - y[0]) + 1.5f * (y[1] - y[2]), b = y[0] - 2.5f * y[1] + 2 * y[2] - 0.5f * y[3];
+          out[made * out_channels_ + c] = ((a * t + b) * t + 0.5f * (y[2] - y[0])) * t + y[1];
         }
-        read_ += n;
-        got = n;
-        if (n < buffer_frames_ && !stopping_ && n == 0) underruns_++;
-        space_.notify_all();
+        made++;
+        phase_ += step_;
       }
     }
-    std::fill(out + size_t(got) * out_channels_, out + size_t(buffer_frames_) * out_channels_, 0.f);
+    if (state_ == kPlaying && mode_ != kModeStatic && made == 0 && !stopping_) underruns_++;
+    std::fill(out + size_t(made) * out_channels_, out + size_t(buffer_frames_) * out_channels_, 0.f);
+    return got;
+  }
+
+  /// Fills `b`, remembers how many app frames it carries (counted once it has been played) and enqueues it.
+  void FillLocked(AudioQueueBufferRef b) {
+    float* out = static_cast<float*>(b->mAudioData);
+    int got = RenderLocked(out);
+    float* channels[] = {out, out + 1};
+    if (state_ == kPlaying) andropkg_effects_process(effects_, channels, out_channels_, out_channels_, buffer_frames_, rate_);
     b->mAudioDataByteSize = buffer_frames_ * out_channels_ * sizeof(float);
     b->mUserData = reinterpret_cast<void*>(intptr_t(got));
     AudioQueueEnqueueBuffer(queue_, b, 0, nullptr);
   }
 
+  static int FramesIn(AudioQueueBufferRef b) { return int(intptr_t(b->mUserData)); }
+
   static void Callback(void* self, AudioQueueRef, AudioQueueBufferRef b) {
-    static_cast<Track*>(self)->OnBufferPlayed(b);
+    static_cast<Track*>(self)->OnPlayed(FramesIn(b), b);
   }
 
-  void OnBufferPlayed(AudioQueueBufferRef b) {
-    int events[4];
+  /// `frames` of the app's have been played; `b`: the buffer to fill again (nullptr: the sink's).
+  void OnPlayed(int frames, AudioQueueBufferRef b) {
+    int events[2];
     int nevents = 0, marker = 0, newpos = 0;
+    bool stop = false;
     {
       std::lock_guard<std::recursive_mutex> l(lock_);
+      if (b && reopening_) return;
+      if (state_ == kPaused && b) idle_.push_back(b);  // (it had been played when the queue stopped)
       if (state_ != kPlaying) return;
-      position_ += intptr_t(b->mUserData);
+      position_ += frames;
       stamp_frames_ = position_;
       stamp_ns_ = NowNs();
       if (marker_ > 0 && !marker_reached_ && position_ >= marker_) {
@@ -372,34 +556,88 @@ class Track {
         events[nevents++] = kEventNewPos;
         newpos = int(position_);
       }
-      if (stopping_ && Available() == 0 && intptr_t(b->mUserData) == 0) {
+      if (stopping_ && Available() == 0 && frames == 0) {
         MarkStoppedLocked();
-        AudioQueueStop(queue_, false);  // asynchronous: allowed inside the callback
-      } else {
+        stop = true;
+      } else if (b) {
         FillLocked(b);
       }
     }
-    if (nevents && weak_) {
-      ScopedEnv env;
-      for (int i = 0; i < nevents; i++) {
-        env->CallStaticVoidMethod(gAudioTrackClass, gPostEvent, weak_, events[i],
-                                  events[i] == kEventMarker ? marker : newpos, 0, nullptr);
-        if (env->ExceptionCheck()) env->ExceptionClear();
-      }
+    if (stop) {
+      AudioQueueStop(queue_, b == nullptr);  // (inside its callback only an asynchronous one is allowed)
+      Sink(false);
+    }
+    for (int i = 0; i < nevents; i++) Post(events[i], events[i] == kEventMarker ? marker : newpos);
+  }
+
+  void Post(int event, int arg) {
+    if (!weak_) return;
+    ScopedEnv env;
+    env->CallStaticVoidMethod(gAudioTrackClass, gPostEvent, weak_, event, arg, 0, nullptr);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+
+  void OnSession(int event) {
+    if (event == ANDROPKG_AUDIO_ROUTE) {
+      if (watches_route_) Post(kEventRouting, 0);
+      return;
+    }
+    {
+      std::lock_guard<std::recursive_mutex> l(lock_);
+      if (state_ != kPlaying) return;
+    }
+    if (event == ANDROPKG_AUDIO_LOST) {
+      AudioQueuePause(queue_);
+      Sink(true, 1);  // (it may only be for a moment, in which nothing is to get lost)
+    } else if (StartQueue()) {
+      Sink(false);
     }
   }
 
+  void Sink(bool on, int64_t after = 0) {
+    std::lock_guard<std::recursive_mutex> l(lock_);
+    if (on == (sink_ != nil)) return;
+    if (!on) {
+      dispatch_source_cancel(sink_);
+      sink_ = nil;
+      return;
+    }
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, NullSink());
+    uint64_t every = uint64_t(buffer_frames_) * NSEC_PER_SEC / uint64_t(rate_);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, after * int64_t(NSEC_PER_SEC)), every, every / 4);
+    dispatch_source_set_event_handler(timer, ^{
+      int got;
+      {
+        std::lock_guard<std::recursive_mutex> g(lock_);
+        if (sink_ != timer) return;
+        nowhere_.resize(size_t(buffer_frames_) * out_channels_);
+        got = RenderLocked(nowhere_.data());
+      }
+      OnPlayed(got, nullptr);
+    });
+    sink_ = timer;
+    dispatch_resume(timer);
+  }
+
   jobject weak_ = nullptr;
-  const int rate_, src_channels_, out_channels_, format_, mode_, capacity_;
+  const int rate_, src_channels_, out_channels_;
+  const andropkg_media::StereoMix mix_;
+  const int format_, mode_, capacity_;
   bool ok_ = false;
   AudioQueueRef queue_ = nullptr;
   AudioQueueBufferRef buffers_[kBuffers] = {};
+  std::vector<AudioQueueBufferRef> idle_;  // that are not in the queue, while paused
   int buffer_frames_ = 0;
+  void* member_ = nullptr;  // of the audio session
+  std::atomic<bool> watches_route_{false};
 
   std::recursive_mutex lock_;
   std::condition_variable_any space_;
   State state_ = kStopped;
-  bool stopping_ = false;
+  bool stopping_ = false, reopened_ = false;
+  std::atomic<bool> reopening_{false};
+  dispatch_source_t sink_ = nil;
+  std::vector<float> nowhere_;
   std::vector<float> ring_;
   int64_t read_ = 0, write_ = 0;
   std::vector<float> static_;
@@ -412,6 +650,16 @@ class Track {
   int period_ = 0;
   int64_t next_period_ = 0;
   std::atomic<int> underruns_{0};
+  void* effects_ = nullptr;
+  int send_to_ = 0;
+  float send_level_ = 0;
+  std::mutex volume_lock_;  // queue_, where another thread sets its volume
+  std::atomic<float> volume_{1}, shaped_{1};
+
+  int playback_hz_ = 0;
+  float speed_ = 1, pitch_ = 1, stretch_ = 1;
+  double step_ = 1, phase_ = 1;  // of the app's frames, for each of the queue's
+  float around_[2][4] = {};
 };
 
 
@@ -496,6 +744,7 @@ void np_update(JNIEnv* env, jclass, jstring title, jstring artist, jstring album
                                                                          requestHandler:^(CGSize) { return img; }];
     }
   }
+  andropkg_audio_now_playing(playing);
   dispatch_async(dispatch_get_main_queue(), ^{
     MPNowPlayingInfoCenter* center = [MPNowPlayingInfoCenter defaultCenter];
     center.nowPlayingInfo = info;
@@ -509,6 +758,7 @@ void np_update(JNIEnv* env, jclass, jstring title, jstring artist, jstring album
 }
 
 void np_clear(JNIEnv*, jclass) {
+  andropkg_audio_now_playing(false);
   dispatch_async(dispatch_get_main_queue(), ^{
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
     [MPNowPlayingInfoCenter defaultCenter].playbackState = MPNowPlayingPlaybackStateStopped;
@@ -560,11 +810,10 @@ jint at_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attributes*/, j
   jint session = 0;
   env->GetIntArrayRegion(jsession, 0, 1, &session);
   if (session == 0) {
-    static std::atomic<int> next{1};
-    session = next++;
+    session = andropkg_new_audio_session();
     env->SetIntArrayRegion(jsession, 0, 1, &session);
   }
-  auto* t = new Track(env, weak, rate, channels, format, buffer_bytes / (channels * bps), mode);
+  auto* t = new Track(env, weak, rate, channels, uint32_t(position_mask), format, buffer_bytes / (channels * bps), mode, session);
   if (!t->ok()) {
     t->ReleaseRef(env);
     delete t;
@@ -588,6 +837,15 @@ void at_stop(JNIEnv* env, jobject thiz) { if (Track* t = Get(env, thiz)) t->Stop
 void at_pause(JNIEnv* env, jobject thiz) { if (Track* t = Get(env, thiz)) t->Pause(); }
 void at_flush(JNIEnv* env, jobject thiz) { if (Track* t = Get(env, thiz)) t->Flush(); }
 void at_setVolume(JNIEnv* env, jobject thiz, jfloat l, jfloat r) { if (Track* t = Get(env, thiz)) t->SetVolume(l, r); }
+
+jint at_attachAuxEffect(JNIEnv* env, jobject thiz, jint effect) {
+  Track* t = Get(env, thiz);
+  return !t ? kInvalidOperation : t->SetSend(effect, t->send_level()) ? kSuccess : kBadValue;
+}
+jint at_setAuxEffectSendLevel(JNIEnv* env, jobject thiz, jfloat level) {
+  Track* t = Get(env, thiz);
+  return !t ? kInvalidOperation : t->SetSend(t->send_to(), level) ? kSuccess : kBadValue;
+}
 
 template <typename Array, typename Elem>
 jint WriteArray(JNIEnv* env, jobject thiz, Array data, jint offset, jint count, jint format, jboolean blocking, int elem_bytes) {
@@ -657,17 +915,55 @@ jint at_minBufferSize(JNIEnv*, jclass, jint rate, jint channels, jint format) {
 }
 jboolean at_directSupported(JNIEnv*, jclass, jint, jint, jint, jint, jint, jint, jint) { return JNI_FALSE; }
 
-jobject DefaultPlaybackParams(JNIEnv* env) {
+jobject at_getPlaybackParams(JNIEnv* env, jobject thiz) {
+  Track* t = Get(env, thiz);
   jclass c = env->FindClass("android/media/PlaybackParams");
   jobject p = env->NewObject(c, env->GetMethodID(c, "<init>", "()V"));
   jmethodID setSpeed = env->GetMethodID(c, "setSpeed", "(F)Landroid/media/PlaybackParams;");
   jmethodID setPitch = env->GetMethodID(c, "setPitch", "(F)Landroid/media/PlaybackParams;");
-  env->DeleteLocalRef(env->CallObjectMethod(p, setSpeed, 1.f));
-  env->DeleteLocalRef(env->CallObjectMethod(p, setPitch, 1.f));
+  env->DeleteLocalRef(env->CallObjectMethod(p, setSpeed, t ? t->speed() : 1.f));
+  env->DeleteLocalRef(env->CallObjectMethod(p, setPitch, t ? t->pitch() : 1.f));
   env->DeleteLocalRef(c);
   return p;
 }
-jobject at_getPlaybackParams(JNIEnv* env, jobject) { return DefaultPlaybackParams(env); }
+void at_setPlaybackParams(JNIEnv* env, jobject thiz, jobject params) {
+  Track* t = Get(env, thiz);
+  jclass c = env->GetObjectClass(params);
+  jint set = env->GetIntField(params, env->GetFieldID(c, "mSet", "I"));
+  float speed = set & 1 /* SET_SPEED */ ? env->GetFloatField(params, env->GetFieldID(c, "mSpeed", "F")) : t ? t->speed() : 1;
+  float pitch = set & 2 /* SET_PITCH */ ? env->GetFloatField(params, env->GetFieldID(c, "mPitch", "F")) : t ? t->pitch() : 1;
+  env->DeleteLocalRef(c);
+  // (AudioTrack's limits, and those of Core Audio's stretching.)
+  if (!(speed >= 0.01f && speed <= 20 && pitch >= 0.25f && pitch <= 4 && speed / pitch >= 1 / 32.f && speed / pitch <= 32)) {
+    jclass e = env->FindClass("java/lang/IllegalArgumentException");
+    env->ThrowNew(e, "arguments out of range");
+    env->DeleteLocalRef(e);
+    return;
+  }
+  if (t) t->SetSpeed(speed, pitch);
+}
+jint at_setRate(JNIEnv* env, jobject thiz, jint hz) {
+  Track* t = Get(env, thiz);
+  if (!t) return kInvalidOperation;
+  if (hz <= 0) return kBadValue;
+  t->SetRate(hz);
+  return kSuccess;
+}
+jint at_getRate(JNIEnv* env, jobject thiz) { Track* t = Get(env, thiz); return t ? t->rate() : 0; }
+
+jint at_applyShaper(JNIEnv* env, jobject thiz, jobject configuration, jobject operation) {
+  Track* t = Get(env, thiz);
+  return t ? t->shapers.Apply(env, configuration, operation) : -38;
+}
+jobject at_shaperState(JNIEnv* env, jobject thiz, jint id) {
+  Track* t = Get(env, thiz);
+  return t ? t->shapers.State(env, id) : nullptr;
+}
+
+jint at_routedDevice(JNIEnv*, jobject) { return andropkg_audio_output(); }
+jboolean at_setOutputDevice(JNIEnv*, jobject, jint) { return JNI_TRUE; }  // (iOS has one for all of an app)
+void at_watchRoute(JNIEnv* env, jobject thiz) { if (Track* t = Get(env, thiz)) t->WatchRoute(true); }
+void at_leaveRoute(JNIEnv* env, jobject thiz) { if (Track* t = Get(env, thiz)) t->WatchRoute(false); }
 
 #define M(name, sig, fn) {const_cast<char*>(name), const_cast<char*>(sig), reinterpret_cast<void*>(fn)}
 const JNINativeMethod kAudioTrack[] = {
@@ -681,6 +977,8 @@ const JNINativeMethod kAudioTrack[] = {
     M("native_pause", "()V", at_pause),
     M("native_flush", "()V", at_flush),
     M("native_setVolume", "(FF)V", at_setVolume),
+    M("native_attachAuxEffect", "(I)I", at_attachAuxEffect),
+    M("native_setAuxEffectSendLevel", "(F)I", at_setAuxEffectSendLevel),
     M("native_write_byte", "([BIIIZ)I", at_writeByte),
     M("native_write_short", "([SIIIZ)I", at_writeShort),
     M("native_write_float", "([FIIIZ)I", at_writeFloat),
@@ -703,21 +1001,58 @@ const JNINativeMethod kAudioTrack[] = {
     M("native_get_min_buff_size", "(III)I", at_minBufferSize),
     M("native_is_direct_output_supported", "(IIIIIII)Z", at_directSupported),
     M("native_get_playback_params", "()Landroid/media/PlaybackParams;", at_getPlaybackParams),
+    M("native_set_playback_params", "(Landroid/media/PlaybackParams;)V", at_setPlaybackParams),
+    M("native_set_playback_rate", "(I)I", at_setRate),
+    M("native_get_playback_rate", "()I", at_getRate),
+    M("native_applyVolumeShaper", "(Landroid/media/VolumeShaper$Configuration;Landroid/media/VolumeShaper$Operation;)I", at_applyShaper),
+    M("native_getVolumeShaperState", "(I)Landroid/media/VolumeShaper$State;", at_shaperState),
+    M("native_getRoutedDeviceId", "()I", at_routedDevice),
+    M("native_setOutputDevice", "(I)Z", at_setOutputDevice),
+    M("native_enableDeviceCallback", "()V", at_watchRoute),
+    M("native_disableDeviceCallback", "()V", at_leaveRoute),
 };
 
 // ---- AudioSystem: a device with one speaker output ------------------------------------------
 jint as_sampleRate(JNIEnv*, jclass) { return 48000; }
+/// (What a vendor's audio driver would say of itself: none here, which apps read as an empty string.)
+jstring as_parameters(JNIEnv* env, jclass, jstring) { return env->NewStringUTF(""); }
 jint as_frameCount(JNIEnv*, jclass) { return 960; }
 jint as_outputLatency(JNIEnv*, jclass, jint) { return 40; }
 jint as_maxSampleRate(JNIEnv*, jclass) { return 192000; }
 jint as_minSampleRate(JNIEnv*, jclass) { return 4000; }
 jint as_maxChannels(JNIEnv*, jclass) { return 8; }
 jfloat as_masterVolume(JNIEnv*, jclass) { return 1.f; }
-std::atomic<int> gNextId{100};
-jint as_newId(JNIEnv*, jclass) { return gNextId++; }
+jint as_newId(JNIEnv*, jclass) { return andropkg_new_audio_session(); }
+/// dev.andropkg.system.AudioDevices has the answers.
+jint AskDevices(JNIEnv* env, const char* method, const char* signature, ...) {
+  static jclass devices = [env] {
+    jclass c = LoadServicesClass(env, "dev.andropkg.system.AudioDevices");
+    return c ? static_cast<jclass>(env->NewGlobalRef(c)) : nullptr;
+  }();
+  if (!devices) return 0;
+  va_list args;
+  va_start(args, signature);
+  jint r = env->CallStaticIntMethodV(devices, env->GetStaticMethodID(devices, method, signature), args);
+  va_end(args);
+  return r;
+}
+jint as_listPorts(JNIEnv* env, jclass, jobject out, jintArray generation) {
+  return AskDevices(env, "listPorts", "(Ljava/util/ArrayList;[I)I", out, generation);
+}
+jint as_listPatches(JNIEnv* env, jclass, jobject out, jintArray generation) {
+  return AskDevices(env, "listPatches", "(Ljava/util/ArrayList;[I)I", out, generation);
+}
+jint as_connectionState(JNIEnv* env, jclass, jint type, jstring) { return AskDevices(env, "connectionState", "(I)I", type); }
+jint as_devicesFor(JNIEnv* env, jclass, jobject attributes, jobjectArray out, jboolean) {
+  return AskDevices(env, "forAttributes", "(Ljava/lang/Object;[Ljava/lang/Object;)I", attributes, out);
+}
+void ap_setup(JNIEnv* env, jobject, jobject weak) {
+  AskDevices(env, "setEventHandler", "(Ljava/lang/Object;)I", weak);
+}
 jint as_maxIndex(JNIEnv*, jclass, jobject) { return 15; }
 jint as_volumeIndex(JNIEnv*, jclass, jobject, jint) { return 11; }
 const JNINativeMethod kAudioSystem[] = {
+    M("getParameters", "(Ljava/lang/String;)Ljava/lang/String;", as_parameters),
     M("getPrimaryOutputSamplingRate", "()I", as_sampleRate),
     M("getPrimaryOutputFrameCount", "()I", as_frameCount),
     M("getOutputLatency", "(I)I", as_outputLatency),
@@ -729,9 +1064,14 @@ const JNINativeMethod kAudioSystem[] = {
     M("newAudioSessionId", "()I", as_newId),
     M("newAudioPlayerId", "()I", as_newId),
     M("newAudioRecorderId", "()I", as_newId),
+    M("listAudioPorts", "(Ljava/util/ArrayList;[I)I", as_listPorts),
+    M("listAudioPatches", "(Ljava/util/ArrayList;[I)I", as_listPatches),
+    M("getDeviceConnectionState", "(ILjava/lang/String;)I", as_connectionState),
+    M("getDevicesForAttributes", "(Landroid/media/AudioAttributes;[Landroid/media/AudioDeviceAttributes;Z)I", as_devicesFor),
     M("getMaxVolumeIndexForAttributes", "(Landroid/media/AudioAttributes;)I", as_maxIndex),
     M("getVolumeIndexForAttributes", "(Landroid/media/AudioAttributes;I)I", as_volumeIndex),
 };
+const JNINativeMethod kAudioPortEvents[] = {M("native_setup", "(Ljava/lang/Object;)V", ap_setup)};
 #undef M
 
 }  // namespace
@@ -772,6 +1112,10 @@ extern "C" __attribute__((visibility("default"))) void andropkg_media_bind_servi
   if (jclass p = LoadServicesClass(env, "dev.andropkg.system.HostPermissions")) {
     andropkg_bind_permissions(env, p);  // (host_permissions.mm)
     env->DeleteLocalRef(p);
+  }
+  if (jclass a = LoadServicesClass(env, "dev.andropkg.system.AudioServiceImpl")) {
+    andropkg_bind_audio(env, a);  // (audio_session.mm)
+    env->DeleteLocalRef(a);
   }
   if (jclass d = LoadServicesClass(env, "dev.andropkg.system.Device")) {
     andropkg_bind_device(env, d);  // (device.mm)
@@ -828,13 +1172,14 @@ int register_andropkg_audio(JNIEnv* env) {
   andropkg_media::RegisterNativeDefaults(env, "android/media/AudioSystem");
   RegisterDeclared(env, "android/media/AudioSystem", kAudioSystem, sizeof kAudioSystem / sizeof kAudioSystem[0]);
   // The rest of libandroid_runtime's media natives: a device whose audio policy has no
-  // strategies, groups or ports to report, no tone/JET synthesis yet.
+  // strategies or groups to report, no tone/JET synthesis yet.
   for (const char* c : {"android/media/audiopolicy/AudioProductStrategy", "android/media/audiopolicy/AudioVolumeGroup",
                         "android/media/audiopolicy/AudioVolumeGroupChangeHandler", "android/media/AudioPortEventHandler",
                         "android/media/audio/common/AidlConversion", "android/media/MediaMetrics",
                         "android/media/ToneGenerator", "android/media/JetPlayer"}) {
     andropkg_media::RegisterNativeDefaults(env, c);
   }
+  RegisterDeclared(env, "android/media/AudioPortEventHandler", kAudioPortEvents, 1);
   andropkg_register_audio_record(env);
   return 0;
 }

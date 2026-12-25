@@ -252,6 +252,11 @@ TARGETS = [
                "frameworks/base/core/jni/android_util_CharsetUtils.cpp",
                "frameworks/base/core/jni/android_util_jar_StrictJarFile.cpp",
                "frameworks/base/core/jni/android_content_res_Configuration.cpp",
+               "frameworks/base/core/jni/android_content_res_ObbScanner.cpp",
+               # Memory with a descriptor (libcutils' ashmem-host.cpp: a file without a name)
+               "frameworks/base/core/jni/android_os_SharedMemory.cpp",
+               "frameworks/base/core/jni/android_os_MemoryFile.cpp",
+               "frameworks/base/core/jni/android_util_MemoryIntArray.cpp",
                # NDK libandroid pieces that only need androidfw (ndk-libs resolves them by name)
                "frameworks/base/native/android/asset_manager.cpp",
                "frameworks/base/native/android/configuration.cpp",
@@ -261,6 +266,7 @@ TARGETS = [
                "frameworks/base/native/android/input.cpp"],
          andropkg_srcs=[f"{ANDROPKG}/runtime/android_runtime/android_runtime_onload.cc",
                         f"{ANDROPKG}/runtime/android_runtime/binder_stubs.cc",
+                        f"{ANDROPKG}/runtime/android_runtime/builtin_libraries.cc",
                         f"{ANDROPKG}/runtime/android_runtime/sensor_jni.cc",
                         f"{ANDROPKG}/runtime/android_runtime/camera_metadata.cc",
                         f"{ANDROPKG}/runtime/android_runtime/ndk_android.cc",
@@ -271,6 +277,10 @@ TARGETS = [
                         f"{ANDROPKG}/runtime/android_runtime/system_properties.cc",
                         f"{ANDROPKG}/runtime/android_runtime/process_stubs.cc",
                         f"{ANDROPKG}/runtime/android_runtime/framework_stubs.cc",
+                        f"{ANDROPKG}/runtime/android_runtime/absent_devices.cc",
+                        f"{ANDROPKG}/runtime/android_runtime/local_socket.cc",
+                        f"{ANDROPKG}/runtime/renderscript/renderscript_jni.cc",
+                        f"{ANDROPKG}/runtime/renderscript/kernels.cc",
                         f"{ANDROPKG}/runtime/android_runtime/parcel_jni.cc"],
          skip_generated=["deviceproductinfoconstants_aidl"],
          extra_includes=["frameworks/base/core/jni", "frameworks/base/core/jni/include",
@@ -281,8 +291,9 @@ TARGETS = [
                          "frameworks/native/include"]),
 ]
 
-# ---- ART's ahead-of-time compiler, a tool for the Mac (scripts/fetch-aosp.sh external/vixl) ---
-if PLATFORM == "macos" and os.path.isdir(os.path.join(AOSP, "external/vixl/src")):
+# ---- ART's ahead-of-time compiler (scripts/fetch-aosp.sh external/vixl): tools for the Mac, and a
+# library that compiles apps where they are installed (runtime/aot/compiler.cc) ---
+if os.path.isdir(os.path.join(AOSP, "external/vixl/src")):
     TARGETS += [
         dict(name="libvixl", bp="libvixl", codegen=("arm64",)),
         dict(name="libart-dexlayout", bp="libart-dexlayout", art=True),
@@ -295,6 +306,7 @@ if PLATFORM == "macos" and os.path.isdir(os.path.join(AOSP, "external/vixl/src")
         dict(name="libart-dex2oat", bp="libart-dex2oat", art=True, codegen=("arm64",),
              extra_srcs=["art/dex2oat/linker/arm/relative_patcher_arm_base.cc"]),
         dict(name="dex2oat_main", bp="dex2oat", art=True, codegen=("arm64",)),
-        # Lists of methods (text) -> the profiles dex2oat reads (scripts/aot-boot.sh).
-        dict(name="profman_main", bp="profman", art=True),
     ]
+    if PLATFORM == "macos":
+        # Lists of methods (text) -> the profiles dex2oat reads (scripts/aot-boot.sh).
+        TARGETS.append(dict(name="profman_main", bp="profman", art=True))
