@@ -24,6 +24,7 @@
 #include <mutex>
 #include <vector>
 
+#include "audio_effects.h"
 #include "audio_input.h"
 #include "host_permissions.h"
 #include "jni_defaults.h"
@@ -110,7 +111,7 @@ class ScopedEnv {
 
 class Track {
  public:
-  Track(JNIEnv* env, jobject weak, int rate, int src_channels, int format, int capacity_frames, int mode)
+  Track(JNIEnv* env, jobject weak, int rate, int src_channels, int format, int capacity_frames, int mode, int session)
       : rate_(rate), src_channels_(src_channels), out_channels_(std::min(src_channels, 2)), format_(format),
         mode_(mode), capacity_(std::max(capacity_frames, 256)) {
     weak_ = env->NewGlobalRef(weak);
@@ -132,10 +133,12 @@ class Track {
     for (int i = 0; ok_ && i < kBuffers; i++) {
       ok_ = AudioQueueAllocateBuffer(queue_, buffer_frames_ * f.mBytesPerFrame, &buffers_[i]) == noErr;
     }
+    effects_ = andropkg_effects_source(session, latency_ms());
   }
 
   ~Track() {
     if (queue_) AudioQueueDispose(queue_, true);
+    andropkg_effects_source_free(effects_);
   }
 
   bool ok() const { return ok_; }
@@ -204,6 +207,15 @@ class Track {
   }
 
   void SetVolume(float l, float r) { AudioQueueSetParameter(queue_, kAudioQueueParam_Volume, std::max(l, r)); }
+
+  bool SetSend(int effect, float level) {
+    if (!andropkg_effects_source_send(effects_, effect, level)) return false;
+    send_to_ = effect;
+    send_level_ = level;
+    return true;
+  }
+  int send_to() const { return send_to_; }
+  float send_level() const { return send_level_; }
 
   int Position() {
     std::lock_guard<std::recursive_mutex> l(lock_);
@@ -344,6 +356,8 @@ class Track {
       }
     }
     std::fill(out + size_t(got) * out_channels_, out + size_t(buffer_frames_) * out_channels_, 0.f);
+    float* channels[] = {out, out + 1};
+    if (state_ == kPlaying) andropkg_effects_process(effects_, channels, out_channels_, out_channels_, buffer_frames_, rate_);
     b->mAudioDataByteSize = buffer_frames_ * out_channels_ * sizeof(float);
     b->mUserData = reinterpret_cast<void*>(intptr_t(got));
     AudioQueueEnqueueBuffer(queue_, b, 0, nullptr);
@@ -412,6 +426,9 @@ class Track {
   int period_ = 0;
   int64_t next_period_ = 0;
   std::atomic<int> underruns_{0};
+  void* effects_ = nullptr;
+  int send_to_ = 0;
+  float send_level_ = 0;
 };
 
 
@@ -560,11 +577,10 @@ jint at_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attributes*/, j
   jint session = 0;
   env->GetIntArrayRegion(jsession, 0, 1, &session);
   if (session == 0) {
-    static std::atomic<int> next{1};
-    session = next++;
+    session = andropkg_new_audio_session();
     env->SetIntArrayRegion(jsession, 0, 1, &session);
   }
-  auto* t = new Track(env, weak, rate, channels, format, buffer_bytes / (channels * bps), mode);
+  auto* t = new Track(env, weak, rate, channels, format, buffer_bytes / (channels * bps), mode, session);
   if (!t->ok()) {
     t->ReleaseRef(env);
     delete t;
@@ -588,6 +604,15 @@ void at_stop(JNIEnv* env, jobject thiz) { if (Track* t = Get(env, thiz)) t->Stop
 void at_pause(JNIEnv* env, jobject thiz) { if (Track* t = Get(env, thiz)) t->Pause(); }
 void at_flush(JNIEnv* env, jobject thiz) { if (Track* t = Get(env, thiz)) t->Flush(); }
 void at_setVolume(JNIEnv* env, jobject thiz, jfloat l, jfloat r) { if (Track* t = Get(env, thiz)) t->SetVolume(l, r); }
+
+jint at_attachAuxEffect(JNIEnv* env, jobject thiz, jint effect) {
+  Track* t = Get(env, thiz);
+  return !t ? kInvalidOperation : t->SetSend(effect, t->send_level()) ? kSuccess : kBadValue;
+}
+jint at_setAuxEffectSendLevel(JNIEnv* env, jobject thiz, jfloat level) {
+  Track* t = Get(env, thiz);
+  return !t ? kInvalidOperation : t->SetSend(t->send_to(), level) ? kSuccess : kBadValue;
+}
 
 template <typename Array, typename Elem>
 jint WriteArray(JNIEnv* env, jobject thiz, Array data, jint offset, jint count, jint format, jboolean blocking, int elem_bytes) {
@@ -681,6 +706,8 @@ const JNINativeMethod kAudioTrack[] = {
     M("native_pause", "()V", at_pause),
     M("native_flush", "()V", at_flush),
     M("native_setVolume", "(FF)V", at_setVolume),
+    M("native_attachAuxEffect", "(I)I", at_attachAuxEffect),
+    M("native_setAuxEffectSendLevel", "(F)I", at_setAuxEffectSendLevel),
     M("native_write_byte", "([BIIIZ)I", at_writeByte),
     M("native_write_short", "([SIIIZ)I", at_writeShort),
     M("native_write_float", "([FIIIZ)I", at_writeFloat),
@@ -713,8 +740,7 @@ jint as_maxSampleRate(JNIEnv*, jclass) { return 192000; }
 jint as_minSampleRate(JNIEnv*, jclass) { return 4000; }
 jint as_maxChannels(JNIEnv*, jclass) { return 8; }
 jfloat as_masterVolume(JNIEnv*, jclass) { return 1.f; }
-std::atomic<int> gNextId{100};
-jint as_newId(JNIEnv*, jclass) { return gNextId++; }
+jint as_newId(JNIEnv*, jclass) { return andropkg_new_audio_session(); }
 jint as_maxIndex(JNIEnv*, jclass, jobject) { return 15; }
 jint as_volumeIndex(JNIEnv*, jclass, jobject, jint) { return 11; }
 const JNINativeMethod kAudioSystem[] = {

@@ -21,6 +21,7 @@
 #include <mutex>
 #include <vector>
 
+#include "audio_effects.h"
 #include "decoder.h"
 #include "jni_defaults.h"
 
@@ -77,6 +78,8 @@ class Pool {
  public:
   Pool(JNIEnv* env, jobject thiz, int max_streams) : max_(std::max(1, max_streams)) {
     weak_ = env->NewWeakGlobalRef(thiz);
+    const auto& effects = andropkg_effects::api();
+    effects_ = effects.source(effects.new_session(), kBuffers * kBufferFrames * 1000 / kOutRate + 10);
     loader_ = dispatch_queue_create("andropkg.soundpool.load", DISPATCH_QUEUE_SERIAL);
     AudioStreamBasicDescription f = {};
     f.mSampleRate = kOutRate;
@@ -90,6 +93,8 @@ class Pool {
       for (auto& b : buffers_) AudioQueueAllocateBuffer(queue_, kBufferFrames * 8, &b);
     }
   }
+
+  ~Pool() { andropkg_effects::api().source_free(effects_); }
 
   void Release(JNIEnv* env) {
     {
@@ -265,11 +270,14 @@ class Pool {
       it = done ? streams_.erase(it) : it + 1;
     }
     for (int i = 0; i < kBufferFrames * 2; i++) out[i] = muted_ ? 0.f : std::clamp(out[i], -1.f, 1.f);
+    float* channels[] = {out, out + 1};
+    andropkg_effects::api().process(effects_, channels, 2, 2, kBufferFrames, kOutRate);
     b->mAudioDataByteSize = kBufferFrames * 8;
     AudioQueueEnqueueBuffer(queue_, b, 0, nullptr);
   }
 
   const int max_;
+  void* effects_;
   jobject weak_ = nullptr;
   dispatch_queue_t loader_;
   AudioQueueRef queue_ = nullptr;

@@ -165,11 +165,11 @@ static jstring stackargs(JNIEnv* env, jclass cls, jlong a, jlong b, jint c, jint
     return (*env)->NewStringUTF(env, out);
 }
 
-// AAudio (libaaudio, looked up at run time: the test builds for API 24): a callback stream and a
-// blocking write stream, both silent.
+// AAudio (libaaudio, looked up at run time: the test builds for API 24): a callback stream (at -54
+// dB, for a Visualizer) and a blocking write stream, silent.
 static _Atomic int g_aa_callbacks;
 static int32_t aa_cb(void* stream, void* user, void* audio, int32_t frames) {
-    memset(audio, 0, (size_t)frames * 2 * sizeof(float));
+    for (int i = 0; i < frames * 2; i++) ((float*)audio)[i] = i & 32 ? 0.002f : -0.002f;
     g_aa_callbacks++;
     return 0;  // CONTINUE
 }
@@ -219,7 +219,7 @@ static jstring aaudio(JNIEnv* env, jclass cls) {
     return (*env)->NewStringUTF(env, out);
 }
 
-// OpenSL ES: engine, output mix, a buffer-queue PCM player (silent) whose callback re-enqueues.
+// OpenSL ES: engine, output mix, a buffer-queue PCM player (at -60 dB) whose callback re-enqueues.
 static _Atomic int g_sl_callbacks;
 static int16_t g_sl_buf[2][1024 * 2];
 static void sl_cb(SLAndroidSimpleBufferQueueItf bq, void* ctx) {
@@ -255,6 +255,7 @@ static jstring opensl(JNIEnv* env, jclass cls) {
     (*vol)->SetVolumeLevel(vol, -300);
     SLmillibel level = 0;
     (*vol)->GetVolumeLevel(vol, &level);
+    for (int i = 0; i < 2048; i++) g_sl_buf[0][i] = g_sl_buf[1][i] = i & 32 ? 33 : -33;
     (*bq)->Enqueue(bq, g_sl_buf[0], sizeof g_sl_buf[0]);
     SLresult r5 = (*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING);
     usleep(300 * 1000);

@@ -163,6 +163,14 @@ for want in "focus=1 max=15 rate=48000" "raw duration=600" "raw completed" "file
   grep -q "\[media\] $want" "$log/media.log" || fail "media: $want" media
 done
 echo "ok   media checks"
+# Audio effects: a tone measured before and after each of them, by a Visualizer; who controls an effect;
+# files that loop without a gap, faster ones; sound pools, films. (The app compares; WRONG is a difference.)
+run effects "\[fx\] done" $(apk effects)
+grep -q "\[fx\] WRONG" "$log/effects.log" && fail "effects" effects
+for want in "tone_aac loops: without a gap" "tone_opus loops: without a gap" "lower priority: no control"; do
+  grep -q "\[fx\] $want" "$log/effects.log" || fail "effects: $want" effects
+done
+echo "ok   effects checks"
 # NDK: Android arm64 ELF libraries (C + C++ on libc++_shared) through the converter + NDK layer.
 scripts/prepare-native-libs.sh build/apps/ndk.apk build/android-root/data/app/ndk/lib macos >/dev/null
 run ndk "\[ndk\] done" $(apk ndk)
@@ -172,6 +180,7 @@ for want in "hello: n=42 d=2.50 hex=0x2a str=ok big=1099511627776" "callback: 36
     "stackargs: 1 2 3 4 5 6 7 8 9 10 -11 12 65 1.5 2.5" \
     "aaudio: open=0,0 start=0 callbacks>0=1 frames>0=1 state=STOPPED rate=48000 write=4800" \
     "opensl: results=00000 callbacks>0=1 played>0=1 volume=-300 recorder=2" \
+    "aaudio heard: -5[345] dB" "opensl heard: -\(59\|60\|61\) dB" \
     "mic: aaudio open=0,0 start=0 callback=1000 read=1000 counted=1 opensl=0 heard=1000" \
     "net: opt=0 bind=0 connect=0 accept>0=1 peer=2 idle=0 events=3 recv=ping/4 eventfd=5 so_error=0 gai=0 127.0.0.1:443 fam=2" \
     "platform: asset=asset read by native code(25) density>0=1 looper=1 bitmap=4x3 fmt=1 pixel=ffff0000" "cpp: static-init caught=\[too big: 5\] threads=15 seen=5 sum=15" \

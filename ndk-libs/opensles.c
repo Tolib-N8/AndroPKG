@@ -78,6 +78,7 @@ typedef void (*SlotCallback)(void *caller, void *context);
 
 typedef struct {  // a PCM buffer queue player or recorder
     AudioQueueRef queue;       // (player)
+    void *effects;             // (player)
     void *_Atomic mic;         // (recorder) while it records
     uint32_t channels, bits;
     bool isFloat;
@@ -216,6 +217,8 @@ static void player_fill(Object *o, AudioQueueBufferRef buf) {
     void *ctx = p->bqContext;
     pthread_mutex_unlock(&p->lock);
     if (got < want) memset(dst + got, 0, want - got);
+    if (p->isFloat || p->bits == 16)
+        ndk_effects_run(p->effects, dst, p->isFloat, (int)p->channels, (int)(want / p->frameBytes), (int)p->rate);
     buf->mAudioDataByteSize = want;
     for (int i = 0; i < ncb; i++) cbs[i](self, ctx);  // outside the lock: it enqueues
 }
@@ -523,6 +526,7 @@ static void obj_Destroy(const void *self) {
         o->state = SL_OBJECT_STATE_UNREALIZED;
         AudioQueueStop(o->player.queue, true);
         AudioQueueDispose(o->player.queue, true);
+        ndk_effects_free(o->player.effects);
         pthread_mutex_destroy(&o->player.lock);
     }
     if (o->kind == KIND_RECORDER) {
@@ -610,6 +614,10 @@ static SLresult engine_CreateAudioPlayer(const void *self, const void **out, con
         return SL_RESULT_RESOURCE_ERROR;
     }
     for (int i = 0; i < 3; i++) AudioQueueAllocateBuffer(p->queue, p->bufBytes, &p->bufs[i]);
+    p->bits = bits;
+    p->isFloat = isFloat;
+    int session = 0;
+    p->effects = ndk_effects_new(&session, (int)(3 * 1024 * 1000 / rate) + 10);
     ndk_log(NDK_LOG_INFO, "OpenSL ES: player %u Hz x%u, %u-bit%s, %u buffers", rate, channels, bits,
             isFloat ? " float" : "", p->maxBuffers);
     *out = &o->objectItf;

@@ -224,7 +224,7 @@ add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.
             ${CMAKE_CURRENT_SOURCE_DIR}/media/legacy_camera.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/service_discovery.cc
             ${CMAKE_CURRENT_SOURCE_DIR}/media/bluetooth.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/bluetooth_peripheral.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/speech.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/contacts.mm
-            ${CMAKE_CURRENT_SOURCE_DIR}/media/calendar.mm)
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/calendar.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_effects.cc)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/codec_encoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/encoders.mm
@@ -247,7 +247,7 @@ endforeach()
 andropkg_jni_dylib(libmedia_jni andropkg_media_player libvorbisidec libopus)
 target_link_libraries(libmedia_jni_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework CoreMedia"
                       "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreVideo" "-framework QuartzCore"
-                      "-framework Accelerate" "-framework CoreGraphics")
+                      "-framework Accelerate" "-framework CoreGraphics" "-framework MediaToolbox")
 andropkg_jni_dylib(libsoundpool andropkg_soundpool libvorbisidec libopus)
 target_link_libraries(libsoundpool_dylib PRIVATE "-framework Foundation" "-framework AVFoundation" "-framework AudioToolbox"
                       "-framework CoreMedia" "-framework VideoToolbox" "-framework CoreVideo")

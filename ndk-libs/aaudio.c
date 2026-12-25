@@ -61,6 +61,7 @@ typedef struct {
 struct Stream {
     Builder cfg;
     AudioQueueRef queue;  // (output)
+    void *effects;        // (output)
     AudioQueueBufferRef bufs[NBUFFERS];
     dispatch_group_t stopping;  // stop_async's
     void *_Atomic mic;    // (input) while it records
@@ -138,6 +139,25 @@ NDK_EXPORT void bionic_AAudioStreamBuilder_setErrorCallback(Builder *b, ErrorCal
 // Channel masks (AAUDIO_CHANNEL_*): the channel count is the number of bits.
 static int32_t mask_channels(uint32_t mask) { return __builtin_popcount(mask & 0x00ffffff); }
 
+// ---- audio effects -------------------------------------------------------------------------
+void *ndk_effects_new(int *session, int delay_ms) {
+    int (*new_session)(void) = dlsym(RTLD_DEFAULT, "andropkg_new_audio_session");
+    void *(*new_source)(int, int) = dlsym(RTLD_DEFAULT, "andropkg_effects_source");
+    if (!new_session || !new_source) return NULL;
+    if (*session == 0) *session = new_session();
+    return new_source(*session, delay_ms);
+}
+void ndk_effects_free(void *source) {
+    void (*release)(void *) = dlsym(RTLD_DEFAULT, "andropkg_effects_source_free");
+    if (source && release) release(source);
+}
+void ndk_effects_run(void *source, void *pcm, bool is_float, int channels, int frames, int rate) {
+    static void (*_Atomic run)(void *, void *, int, int, int, int);
+    if (!source) return;
+    if (!run) run = dlsym(RTLD_DEFAULT, "andropkg_effects_process_pcm");
+    if (run) run(source, pcm, is_float, channels, frames, rate);
+}
+
 // ---- the queue -----------------------------------------------------------------------------
 static void stop_async(Stream *s) {
     dispatch_group_async(s->stopping, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
@@ -180,6 +200,8 @@ static void fill(Stream *s, AudioQueueBufferRef buf) {
     } else {
         memset(buf->mAudioData, 0, bytes);
     }
+    ndk_effects_run(s->effects, buf->mAudioData, s->cfg.format == AAUDIO_FORMAT_PCM_FLOAT, s->cfg.channels, frames,
+                    s->cfg.rate);
     buf->mAudioDataByteSize = (UInt32)bytes;
     atomic_fetch_add(&s->read, frames);
 }
@@ -308,6 +330,7 @@ NDK_EXPORT int32_t bionic_AAudioStreamBuilder_openStream(Builder *b, Stream **ou
     }
     for (int i = 0; i < NBUFFERS; i++)
         AudioQueueAllocateBuffer(s->queue, (UInt32)(s->burst * s->frameBytes), &s->bufs[i]);
+    s->effects = ndk_effects_new(&s->cfg.sessionId, NBUFFERS * s->burst * 1000 / s->cfg.rate + 10);
 common:
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init(&s->cond, NULL);
@@ -414,6 +437,7 @@ NDK_EXPORT int32_t bionic_AAudioStream_close(Stream *s) {
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->lock);
     dispatch_release(s->stopping);
+    ndk_effects_free(s->effects);
     free(s->converted);
     free(s->ring);
     free(s);

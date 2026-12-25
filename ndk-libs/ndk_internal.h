@@ -66,6 +66,10 @@ void *ndk_trap_stub(const char *name);
 
 // ---- logging -------------------------------------------------------------------------------
 void ndk_log(int prio, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+// The app's audio effects on what AAudio and OpenSL ES play (aaudio.c; runtime/media/audio_effects.h).
+void *ndk_effects_new(int *session, int delay_ms);  // *session 0: a new one; below 0: none
+void ndk_effects_free(void *source);
+void ndk_effects_run(void *source, void *pcm, bool is_float, int channels, int frames, int rate);
 enum { NDK_LOG_DEBUG = 3, NDK_LOG_INFO = 4, NDK_LOG_WARN = 5, NDK_LOG_ERROR = 6 };
 
 // ---- errno (libc_errno.c) ------------------------------------------------------------------

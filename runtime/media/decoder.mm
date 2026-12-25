@@ -194,6 +194,7 @@ class OpusFileDecoder : public PcmDecoder {
     p = std::min(p, pages_.size() - 1);
     int64_t base = p > audio_start_page_ ? pages_[p - 1].granule : 0;
     page_ = p;
+    loaded_ = SIZE_MAX;  // (also when it is the page that was read last)
     seg_ = 0;
     lacing_.clear();
     partial_.clear();

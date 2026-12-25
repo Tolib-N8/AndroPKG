@@ -11,6 +11,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreVideo/CoreVideo.h>
+#import <MediaToolbox/MediaToolbox.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Foundation/Foundation.h>
 #include <TargetConditionals.h>
@@ -30,6 +31,7 @@
 #include <set>
 #include <vector>
 
+#include "audio_effects.h"
 #include "decoder.h"
 #include "jni_defaults.h"
 
@@ -106,10 +108,17 @@ NSString* SniffMime(const uint8_t* b, size_t n, bool* unsupported) {
 }  // namespace
 
 
-/// Playback of what AVPlayer can't play (Ogg Vorbis/Opus): a decoder feeding an AudioQueue.
+/// The player's sound on its way through the audio effects. (Of the player and of the tap below.)
+using Effects = std::shared_ptr<void>;
+
+/// Playback of sound files: a decoder feeding an AudioQueue. (AVPlayer can't play Ogg, and has a gap
+/// of 0.3 s wherever a file starts over.)
 class PcmBackend {
  public:
   using Ended = std::function<void()>;
+  explicit PcmBackend(Effects effects) : effects_(std::move(effects)) {
+    andropkg_effects::api().source_delay(effects_.get(), 300);  // (its three buffers)
+  }
   ~PcmBackend() {
     if (queue_) AudioQueueDispose(queue_, true);
   }
@@ -120,7 +129,8 @@ class PcmBackend {
     dec_ = andropkg_media::OpenDecoder(fd, 0, -1);
     close(fd);
     if (!dec_) return false;
-    channels_ = std::min(dec_->channels(), 2);
+    if (dec_->channels() > 2) return false;
+    channels_ = dec_->channels();
     AudioStreamBasicDescription f = {};
     f.mSampleRate = dec_->rate();
     f.mFormatID = kAudioFormatLinearPCM;
@@ -144,11 +154,38 @@ class PcmBackend {
   int64_t DurationMs() const { return dec_->frames() > 0 ? dec_->frames() * 1000 / dec_->rate() : -1; }
   int64_t PositionMs() {
     std::lock_guard<std::recursive_mutex> l(lock_);
-    return (base_ + played_) * 1000 / dec_->rate();
+    return NowLocked() * 1000 / dec_->rate();
   }
   void SetVolume(float v) { AudioQueueSetParameter(queue_, kAudioQueueParam_Volume, v); }
   void SetLooping(bool on) { looping_ = on; }
   void OnEnded(Ended e) { ended_ = std::move(e); }
+
+  void SetSpeed(float speed, float pitch) {
+    speed = std::clamp(speed, 0.5f, 2.f);  // (AudioQueue's range)
+    bool was_playing = playing_;
+    if (!stretch_ && (speed != 1 || pitch != 1)) {  // what does it goes only into a queue that is stopped
+      int64_t at;
+      {
+        std::lock_guard<std::recursive_mutex> l(lock_);
+        at = NowLocked();
+        playing_ = false;
+      }
+      Flush();
+      UInt32 on = 1, how = kAudioQueueTimePitchAlgorithm_Spectral;
+      stretch_ = AudioQueueSetProperty(queue_, kAudioQueueProperty_EnableTimePitch, &on, sizeof on) == noErr;
+      AudioQueueSetProperty(queue_, kAudioQueueProperty_TimePitchAlgorithm, &how, sizeof how);
+      GoTo(at);
+    }
+    {
+      std::lock_guard<std::recursive_mutex> l(lock_);
+      since_ = NowLocked() - heard_;
+      since_ns_ = playing_ ? Clock() : 0;
+      speed_ = speed;
+    }
+    AudioQueueSetParameter(queue_, kAudioQueueParam_PlayRate, speed);
+    AudioQueueSetParameter(queue_, kAudioQueueParam_Pitch, std::clamp(1200 * log2f(std::max(pitch, 0.1f)), -2400.f, 2400.f));
+    if (was_playing) Start();
+  }
 
   void Start() {
     {
@@ -156,6 +193,7 @@ class PcmBackend {
       if (playing_) return;
       if (finished_) RewindLocked();
       playing_ = true;
+      since_ns_ = Clock();
       PrimeLocked();
     }
     AudioQueueStart(queue_, nullptr);
@@ -165,6 +203,8 @@ class PcmBackend {
     {
       std::lock_guard<std::recursive_mutex> l(lock_);
       if (!playing_) return;
+      since_ = NowLocked() - heard_;
+      since_ns_ = 0;
       playing_ = false;
     }
     AudioQueuePause(queue_);
@@ -188,21 +228,34 @@ class PcmBackend {
       playing_ = false;
     }
     Flush();
-    {
-      std::lock_guard<std::recursive_mutex> l(lock_);
-      int64_t frame = std::max<int64_t>(0, ms * dec_->rate() / 1000);
-      if (dec_->frames() > 0) frame = std::min(frame, dec_->frames());
-      dec_->Seek(frame);
-      base_ = frame;
-      played_ = 0;
-      eos_ = finished_ = false;
-    }
+    GoTo(ms * dec_->rate() / 1000);
     if (was_playing) Start();
   }
 
   bool playing() const { return playing_; }
 
  private:
+  static int64_t Clock() { return int64_t(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); }
+
+  /// What is heard now, in frames: the end of the last buffer that was, and from there by the clock.
+  int64_t NowLocked() const {
+    int64_t since = since_;
+    if (since_ns_) since += int64_t(double(Clock() - since_ns_) * 1e-9 * dec_->rate() * double(speed_));
+    int64_t at = heard_ + std::min<int64_t>(since, buffer_frames_);
+    if (dec_->frames() <= 0 || at < dec_->frames()) return at;
+    return looping_ ? at - dec_->frames() : dec_->frames();
+  }
+
+  void GoTo(int64_t frame) {  // (flushed)
+    std::lock_guard<std::recursive_mutex> l(lock_);
+    frame = std::max<int64_t>(0, frame);
+    if (dec_->frames() > 0) frame = std::min(frame, dec_->frames());
+    dec_->Seek(frame);
+    at_ = heard_ = frame;
+    since_ = since_ns_ = 0;
+    eos_ = finished_ = false;
+  }
+
   /// Stops the queue at once; every buffer is ours again and stale callbacks are ignored.
   void Flush() {
     AudioQueueStop(queue_, true);
@@ -213,9 +266,7 @@ class PcmBackend {
   }
 
   void RewindLocked() {
-    dec_->Seek(0);
-    base_ = played_ = 0;
-    eos_ = finished_ = false;
+    GoTo(0);
   }
 
   void PrimeLocked() {
@@ -225,19 +276,29 @@ class PcmBackend {
 
   /// Decodes into `b` and enqueues it; false (buffer stays free) at the end of the stream.
   bool FillLocked(AudioQueueBufferRef b) {
-    if (eos_) return false;
-    int n = dec_->Read(scratch_.data(), buffer_frames_);
-    if (n <= 0) {
-      eos_ = true;
-      return false;
-    }
     float* out = static_cast<float*>(b->mAudioData);
-    int src = dec_->channels();
-    for (int i = 0; i < n; i++) {
-      for (int c = 0; c < channels_; c++) out[i * channels_ + c] = scratch_[size_t(i) * src + c];
+    const int src = dec_->channels();
+    int n = 0;
+    while (!eos_ && n < buffer_frames_) {
+      int got = dec_->Read(scratch_.data(), buffer_frames_ - n);
+      for (int i = 0; i < got; i++) {
+        for (int c = 0; c < channels_; c++) out[(n + i) * channels_ + c] = scratch_[size_t(i) * size_t(src) + size_t(c)];
+      }
+      if (got > 0) {
+        n += got;
+        at_ += got;
+      } else if (looping_ && at_ > 0) {  // on from the start, without a gap
+        dec_->Seek(0);
+        at_ = 0;
+      } else {
+        eos_ = true;
+      }
     }
+    if (n == 0) return false;
+    float* channels[] = {out, out + 1};
+    andropkg_effects::api().process(effects_.get(), channels, channels_, channels_, n, dec_->rate());
     b->mAudioDataByteSize = UInt32(n * 4 * channels_);
-    meta_[b] = {gen_, n};
+    meta_[b] = {gen_, at_};
     free_.erase(b);
     AudioQueueEnqueueBuffer(queue_, b, 0, nullptr);
     return true;
@@ -253,7 +314,9 @@ class PcmBackend {
       std::lock_guard<std::recursive_mutex> l(lock_);
       auto it = meta_.find(b);
       if (it == meta_.end() || it->second.first != gen_) return;  // flushed
-      played_ += it->second.second;
+      heard_ = it->second.second;
+      since_ = 0;
+      since_ns_ = playing_ ? Clock() : 0;
       meta_.erase(it);
       free_.insert(b);
       if (!playing_) return;
@@ -275,19 +338,68 @@ class PcmBackend {
     }
   }
 
+  const Effects effects_;
   std::unique_ptr<andropkg_media::PcmDecoder> dec_;
   AudioQueueRef queue_ = nullptr;
   std::vector<AudioQueueBufferRef> all_;
   std::set<AudioQueueBufferRef> free_;
-  std::map<AudioQueueBufferRef, std::pair<int, int>> meta_;  // generation, frames
+  std::map<AudioQueueBufferRef, std::pair<int, int64_t>> meta_;  // generation, the stream's position at its end
   std::vector<float> scratch_;
   std::recursive_mutex lock_;
   int channels_ = 0, buffer_frames_ = 0, gen_ = 0;
-  int64_t base_ = 0, played_ = 0;
+  int64_t at_ = 0, heard_ = 0;  // positions in frames: of the decoder, of what has been played
+  int64_t since_ = 0, since_ns_ = 0;  // how much of the next buffer had been, and when; 0: it is not played
+  float speed_ = 1;
+  bool stretch_ = false;
   std::atomic<bool> playing_{false}, looping_{false};
   bool eos_ = false, finished_ = false;
   Ended ended_;
 };
+
+// ---- the audio effects of what AVPlayer plays: a tap in its item's audio mix ---------------------
+namespace {
+struct TapContext {
+  Effects effects;
+  CMTimebaseRef timebase;  // the item's: what is heard now
+  int rate = 48000;
+  bool interleaved = false, floats = true;
+};
+
+void TapInit(MTAudioProcessingTapRef, void* context, void** storage) { *storage = context; }
+
+void TapFinalize(MTAudioProcessingTapRef tap) {
+  auto* t = static_cast<TapContext*>(MTAudioProcessingTapGetStorage(tap));
+  if (t->timebase) CFRelease(t->timebase);
+  delete t;
+}
+
+void TapPrepare(MTAudioProcessingTapRef tap, CMItemCount, const AudioStreamBasicDescription* f) {
+  auto* t = static_cast<TapContext*>(MTAudioProcessingTapGetStorage(tap));
+  t->rate = int(f->mSampleRate);
+  t->interleaved = !(f->mFormatFlags & kAudioFormatFlagIsNonInterleaved);
+  t->floats = (f->mFormatFlags & kAudioFormatFlagIsFloat) && f->mBitsPerChannel == 32;
+}
+
+void TapProcess(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudioProcessingTapFlags, AudioBufferList* data,
+                CMItemCount* frames_out, MTAudioProcessingTapFlags* flags_out) {
+  CMTimeRange range = kCMTimeRangeInvalid;
+  if (MTAudioProcessingTapGetSourceAudio(tap, frames, data, flags_out, &range, frames_out) != noErr) return;
+  auto* t = static_cast<TapContext*>(MTAudioProcessingTapGetStorage(tap));
+  if (!t->floats || data->mNumberBuffers < 1 || !data->mBuffers[0].mData) return;
+  if (t->timebase && CMTIME_IS_NUMERIC(range.start)) {
+    double ahead = CMTimeGetSeconds(CMTimeSubtract(range.start, CMTimebaseGetTime(t->timebase)));
+    andropkg_effects::api().source_delay(t->effects.get(), int(ahead * 1000));
+  }
+  float* channels[8];
+  int count = t->interleaved ? int(data->mBuffers[0].mNumberChannels) : int(data->mNumberBuffers);
+  count = std::min(count, 8);
+  for (int c = 0; c < count; c++) {
+    channels[c] = static_cast<float*>(data->mBuffers[t->interleaved ? 0 : c].mData) + (t->interleaved ? c : 0);
+  }
+  int stride = t->interleaved ? int(data->mBuffers[0].mNumberChannels) : 1;
+  andropkg_effects::api().process(t->effects.get(), channels, count, stride, int(*frames_out), t->rate);
+}
+}  // namespace
 
 // window_jni.cc (libandroid_runtime): shows a decoded frame on a Surface (its mNativeObject).
 static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
@@ -302,6 +414,11 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
   jobject weak_;  // global ref to the WeakReference<MediaPlayer>
   std::atomic<int64_t> surface_;  // Surface.mNativeObject frames go to (0: none)
   dispatch_source_t videoTimer_;
+  Effects effects_;
+  int session_;
+  int sendTo_;  // an auxiliary effect
+  float sendLevel_;
+  void* watch_;  // of the effects that the app makes
 }
 @property(nonatomic, strong) AVPlayerItemVideoOutput* videoOutput;
 @property(nonatomic) int videoWidth;
@@ -318,7 +435,7 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
 @property(nonatomic) BOOL playing;
 @property(nonatomic) BOOL unsupported;
 @property(nonatomic) float volume;
-@property(nonatomic) float speed;
+@property(nonatomic) float speed, pitch;
 @property(nonatomic) int64_t durationMs;
 @end
 
@@ -326,7 +443,7 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
 - (instancetype)init {
   if ((self = [super init])) {
     _volume = 1.f;
-    _speed = 1.f;
+    _speed = _pitch = 1.f;
     _durationMs = -1;
   }
   return self;
@@ -368,10 +485,15 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
 - (int)prepare {
   if (_unsupported) return kErrorUnsupported;
   if (!_url) return kErrorIo;
-  if ([_mime isEqualToString:@"audio/ogg"]) {
-    auto pcm = std::make_shared<PcmBackend>();
-    if (!pcm->Open(_url.fileSystemRepresentation)) return kErrorUnsupported;
+  const bool ogg = [_mime isEqualToString:@"audio/ogg"];
+  auto pcm = ogg || (_url.isFileURL && [_mime hasPrefix:@"audio/"]) ? std::make_shared<PcmBackend>(effects_) : nullptr;
+  if (pcm && !pcm->Open(_url.fileSystemRepresentation)) {
+    if (ogg) return kErrorUnsupported;
+    pcm = nullptr;  // (AVPlayer knows more: more than two channels, for one)
+  }
+  if (pcm) {
     pcm->SetVolume(_volume);
+    if (_speed != 1 || _pitch != 1) pcm->SetSpeed(_speed, _pitch);
     pcm->SetLooping(_looping);
     __weak AndropkgPlayer* weakSelf = self;
     pcm->OnEnded([weakSelf] {
@@ -423,6 +545,41 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
     if (CMTimeGetSeconds(t) * 1000 >= me.durationMs - 1) [me itemEnded];
   }];
   return 0;
+}
+
+// The player's sound goes through the effects as soon as there are any for its session. (Not
+// earlier: a tap costs time, and a stream has none.)
+- (void)tapEffects {
+  if (!_item || _item.audioMix || !andropkg_effects::api().wanted(effects_.get())) return;
+  AVAssetTrack* track = [_item.asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+  if (!track) return;
+  auto* t = new TapContext{effects_, _item.timebase ? (CMTimebaseRef)CFRetain(_item.timebase) : nullptr};
+  MTAudioProcessingTapCallbacks callbacks = {};
+  callbacks.version = kMTAudioProcessingTapCallbacksVersion_0;
+  callbacks.clientInfo = t;
+  callbacks.init = TapInit;
+  callbacks.finalize = TapFinalize;
+  callbacks.prepare = TapPrepare;
+  callbacks.process = TapProcess;
+  MTAudioProcessingTapRef tap = nullptr;
+  if (MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap) != noErr) {
+    delete t;
+    return;
+  }
+  AVMutableAudioMixInputParameters* input = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+  input.audioTapProcessor = tap;
+  CFRelease(tap);
+  AVMutableAudioMix* mix = [AVMutableAudioMix audioMix];
+  mix.inputParameters = @[ input ];
+  _item.audioMix = mix;
+}
+
+- (BOOL)sendTo:(int)effect level:(float)level {
+  if (!andropkg_effects::api().source_send(effects_.get(), effect, level)) return NO;
+  sendTo_ = effect;
+  sendLevel_ = level;
+  [self tapEffects];
+  return YES;
 }
 
 // Video tracks: size (as displayed, after the track's transform) and a pixel buffer output
@@ -482,6 +639,7 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
     [self post:MEDIA_STARTED arg1:0 arg2:0];
     return;
   }
+  [self tapEffects];
   if (_ended) [_player seekToTime:kCMTimeZero];  // start() after completion replays
   _ended = NO;
   _playing = YES;
@@ -518,10 +676,24 @@ void EnsurePlayerIds(JNIEnv* env) {
   gPostEvent = env->GetStaticMethodID(gMediaPlayerClass, "postEventFromNative", "(Ljava/lang/Object;IIILjava/lang/Object;)V");
 }
 
-void mp_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attribution*/, jint /*session*/) {
+// A new effect, maybe for a player that plays already.
+struct Watch {
+  __weak AndropkgPlayer* player;
+  static void Made(void* self) {
+    AndropkgPlayer* p = static_cast<Watch*>(self)->player;
+    if (p) dispatch_async([AndropkgPlayer queue], ^{ [p tapEffects]; });
+  }
+};
+
+void mp_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attribution*/, jint session) {
   EnsurePlayerIds(env);
+  const auto& effects = andropkg_effects::api();
   AndropkgPlayer* p = [[AndropkgPlayer alloc] init];
   p->weak_ = env->NewGlobalRef(weak);
+  p->session_ = session > 0 ? session : effects.new_session();
+  p->effects_ = Effects(effects.source(p->session_, 0), effects.source_free);
+  p->watch_ = new Watch{p};
+  effects.watch(Watch::Made, p->watch_);
   env->SetLongField(thiz, gNativeContext, reinterpret_cast<jlong>((__bridge_retained void*)p));
 }
 
@@ -530,6 +702,10 @@ void mp_release(JNIEnv* env, jobject thiz) {
   if (!ctx) return;
   env->SetLongField(thiz, gNativeContext, 0);
   AndropkgPlayer* p = (__bridge_transfer AndropkgPlayer*)reinterpret_cast<void*>(ctx);
+  andropkg_effects::api().unwatch(p->watch_);
+  // (One that is being told right now.)
+  auto* watch = static_cast<Watch*>(p->watch_);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ delete watch; });
   [p teardown];
   if (p->weak_) env->DeleteGlobalRef(p->weak_);
   p->weak_ = nullptr;
@@ -744,14 +920,21 @@ jboolean mp_isLooping(JNIEnv* env, jobject thiz) {
   return p && p.looping;
 }
 
+/// Of a player that is prepared, speed 0 is a pause, and any other starts it.
 void mp_setPlaybackParams(JNIEnv* env, jobject thiz, jobject params) {
   AndropkgPlayer* p = GetOrThrow(env, thiz);
   if (!p || !params) return;
   jclass c = env->GetObjectClass(params);
   jint set = env->GetIntField(params, env->GetFieldID(c, "mSet", "I"));
-  if (set & 1 /* SET_SPEED */) p.speed = env->GetFloatField(params, env->GetFieldID(c, "mSpeed", "F"));
+  float speed = set & 1 /* SET_SPEED */ ? env->GetFloatField(params, env->GetFieldID(c, "mSpeed", "F")) : p.speed;
+  if (set & 2 /* SET_PITCH */) p.pitch = env->GetFloatField(params, env->GetFieldID(c, "mPitch", "F"));
   env->DeleteLocalRef(c);
-  if (p.playing) p.player.rate = p.speed;
+  if (speed < 0) return Throw(env, "java/lang/IllegalArgumentException", nullptr);
+  if (speed > 0) p.speed = speed;
+  if (p->pcm_) p->pcm_->SetSpeed(p.speed, p.pitch);
+  if (speed == 0) mp_pause(env, thiz);
+  else if (p.playing && p.player) p.player.rate = p.speed;
+  else if (!p.playing) mp_start(env, thiz);
 }
 
 jobject mp_getPlaybackParams(JNIEnv* env, jobject thiz) {
@@ -761,7 +944,7 @@ jobject mp_getPlaybackParams(JNIEnv* env, jobject thiz) {
   jmethodID setSpeed = env->GetMethodID(c, "setSpeed", "(F)Landroid/media/PlaybackParams;");
   jmethodID setPitch = env->GetMethodID(c, "setPitch", "(F)Landroid/media/PlaybackParams;");
   env->DeleteLocalRef(env->CallObjectMethod(o, setSpeed, p ? p.speed : 1.f));
-  env->DeleteLocalRef(env->CallObjectMethod(o, setPitch, 1.f));
+  env->DeleteLocalRef(env->CallObjectMethod(o, setPitch, p ? p.pitch : 1.f));
   env->DeleteLocalRef(c);
   return o;
 }
@@ -795,7 +978,24 @@ jint mp_getVideoHeight(JNIEnv* env, jobject thiz) {
   AndropkgPlayer* p = Get(env, thiz);
   return p ? p.videoHeight : 0;
 }
-jint mp_getAudioSessionId(JNIEnv*, jobject) { return 1; }
+jint mp_getAudioSessionId(JNIEnv* env, jobject thiz) {
+  AndropkgPlayer* p = Get(env, thiz);
+  return p ? p->session_ : 0;
+}
+void mp_setAudioSessionId(JNIEnv* env, jobject thiz, jint session) {
+  AndropkgPlayer* p = GetOrThrow(env, thiz);
+  if (!p) return;
+  if (session < 0) return Throw(env, "java/lang/IllegalArgumentException", nullptr);
+  p->session_ = session ? session : andropkg_effects::api().new_session();
+  andropkg_effects::api().source_session(p->effects_.get(), p->session_);
+}
+void mp_attachAuxEffect(JNIEnv* env, jobject thiz, jint effect) {
+  AndropkgPlayer* p = GetOrThrow(env, thiz);
+  if (p && ![p sendTo:effect level:p->sendLevel_]) Throw(env, "java/lang/IllegalArgumentException", nullptr);
+}
+void mp_setAuxEffectSendLevel(JNIEnv* env, jobject thiz, jfloat level) {
+  if (AndropkgPlayer* p = GetOrThrow(env, thiz)) [p sendTo:p->sendTo_ level:level];
+}
 
 #define M(name, sig, fn) {const_cast<char*>(name), const_cast<char*>(sig), reinterpret_cast<void*>(fn)}
 const JNINativeMethod kMediaPlayer[] = {
@@ -824,6 +1024,9 @@ const JNINativeMethod kMediaPlayer[] = {
     M("native_invoke", "(Landroid/os/Parcel;Landroid/os/Parcel;)I", mp_invoke),
     M("_getAudioStreamType", "()I", mp_getAudioStreamType),
     M("getAudioSessionId", "()I", mp_getAudioSessionId),
+    M("native_setAudioSessionId", "(I)V", mp_setAudioSessionId),
+    M("attachAuxEffect", "(I)V", mp_attachAuxEffect),
+    M("_setAuxEffectSendLevel", "(F)V", mp_setAuxEffectSendLevel),
     M("_setVideoSurface", "(Landroid/view/Surface;)V", mp_setVideoSurface),
     M("getVideoWidth", "()I", mp_getVideoWidth),
     M("getVideoHeight", "()I", mp_getVideoHeight),

@@ -261,6 +261,7 @@ TARGETS = [
                "frameworks/base/native/android/input.cpp"],
          andropkg_srcs=[f"{ANDROPKG}/runtime/android_runtime/android_runtime_onload.cc",
                         f"{ANDROPKG}/runtime/android_runtime/binder_stubs.cc",
+                        f"{ANDROPKG}/runtime/android_runtime/builtin_libraries.cc",
                         f"{ANDROPKG}/runtime/android_runtime/sensor_jni.cc",
                         f"{ANDROPKG}/runtime/android_runtime/camera_metadata.cc",
                         f"{ANDROPKG}/runtime/android_runtime/ndk_android.cc",

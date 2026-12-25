@@ -8,6 +8,8 @@
 // the full scale. ANDROPKG_TEST_MIC=ask: once the app was asked for the permission.
 #include "audio_input.h"
 
+#include "audio_effects.h"
+
 #import <AudioToolbox/AudioToolbox.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
@@ -431,8 +433,7 @@ jint ar_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attributes*/, j
   jint session = 0;
   env->GetIntArrayRegion(jsession, 0, 1, &session);
   if (session == 0) {
-    static std::atomic<int> next{100001};  // (AudioTrack's count from 1)
-    session = next++;
+    session = andropkg_new_audio_session();
     env->SetIntArrayRegion(jsession, 0, 1, &session);
   }
   auto* r = new Record(env, weak, rate, channels, format, buffer_bytes / (channels * bps));

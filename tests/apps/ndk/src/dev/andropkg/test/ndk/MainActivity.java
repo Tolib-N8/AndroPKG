@@ -55,8 +55,12 @@ public class MainActivity extends Activity {
             for (byte x : got) sum += x;
             bb.clear();
             bb.asIntBuffer().put(new int[] {0x11223344});  // big-endian view: bytes 11 22 33 44
-            Log.i(TAG, "[ndk] aaudio: " + aaudio());
-            Log.i(TAG, "[ndk] opensl: " + opensl());
+            try (Listener l = new Listener("aaudio")) {
+                Log.i(TAG, "[ndk] aaudio: " + aaudio());
+            }
+            try (Listener l = new Listener("opensl")) {
+                Log.i(TAG, "[ndk] opensl: " + opensl());
+            }
             Log.i(TAG, "[ndk] mic: " + mic());
             Log.i(TAG, "[ndk] net: " + net());
             Log.i(TAG, "[ndk] stackargs: " + stackargs(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, (byte) -11, (short) 12, 'A',
@@ -89,5 +93,38 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         Log.i(TAG, "[ndk] done");
         super.onDestroy();
+    }
+
+    /** How loud it gets, as a Visualizer of the output mix sees it. */
+    static class Listener extends Thread implements AutoCloseable {
+        private final String name;
+        private final android.media.audiofx.Visualizer all = new android.media.audiofx.Visualizer(0);
+        private volatile boolean closed;
+        private int peak = -9600;
+
+        Listener(String name) {
+            this.name = name;
+            all.setMeasurementMode(android.media.audiofx.Visualizer.MEASUREMENT_MODE_PEAK_RMS);
+            all.setEnabled(true);
+            start();
+        }
+
+        @Override
+        public void run() {
+            android.media.audiofx.Visualizer.MeasurementPeakRms m = new android.media.audiofx.Visualizer.MeasurementPeakRms();
+            while (!closed) {
+                all.getMeasurementPeakRms(m);
+                peak = Math.max(peak, m.mPeak);
+                android.os.SystemClock.sleep(20);
+            }
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            closed = true;
+            join();
+            all.release();
+            Log.i(TAG, "[ndk] " + name + " heard: " + Math.round(peak / 100f) + " dB");
+        }
     }
 }

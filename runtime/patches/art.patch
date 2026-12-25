@@ -1373,10 +1373,10 @@ index f311f09..63524fc 100644
  #endif
  
 diff --git a/libnativeloader/native_loader.cpp b/libnativeloader/native_loader.cpp
-index 2deb5ef..d6b3407 100644
+index 2deb5ef..e07eb31 100644
 --- a/libnativeloader/native_loader.cpp
 +++ b/libnativeloader/native_loader.cpp
-@@ -311,6 +311,27 @@ void* OpenNativeLibrary(JNIEnv* env, int32_t target_sdk_version, const char* pat
+@@ -311,6 +311,32 @@ void* OpenNativeLibrary(JNIEnv* env, int32_t target_sdk_version, const char* pat
      if (handle != nullptr) {
        return handle;
      }
@@ -1393,6 +1393,11 @@ index 2deb5ef..d6b3407 100644
 +        base = name.substr(0, name.size() - 6);  // System.mapLibraryName() on Darwin
 +      }
 +      if (!base.empty()) {
++        // (libandroid_runtime has some of them in itself: builtin_libraries.cc. The handle is of
++        // a library that is there anyway, and has no JNI_OnLoad.)
++        using LoadBuiltin = int (*)(JNIEnv*, const char*);
++        auto load = reinterpret_cast<LoadBuiltin>(dlsym(RTLD_DEFAULT, "andropkg_load_builtin_library"));
++        if (load != nullptr && load(env, base.c_str())) return dlopen("@rpath/libart.dylib", RTLD_NOW);
 +        std::string dylib = "@rpath/" + base + ".dylib";
 +        handle = dlopen(dylib.c_str(), RTLD_NOW);
 +        if (handle != nullptr) {
