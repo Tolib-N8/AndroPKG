@@ -70,10 +70,17 @@ These questions decided whether the approach could work at all.
 - ✅ Layers of an app's own: `SurfaceControl` with transactions that show at once, and
   `ASurfaceControl`: buffers, places, crops, order, colors, callbacks, buffers that come back, times
   to come. Closed windows give their GPU memory back.
-- ✅ `MediaCodec` audio decoders (AAC, MP3, Opus, Vorbis), `MediaExtractor` and `MediaPlayer`.
-  ExoPlayer/Media3 play.
-- ✅ **Video:** H.264 and HEVC through VideoToolbox, shown on `SurfaceView`, `TextureView`
-  (`SurfaceTexture`) and `VideoView`, zero-copy as Metal textures.
+- ✅ `MediaCodec` audio decoders (AAC in all its kinds, also when radio stations don't say that it is
+  HE-AAC; MP3, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, AMR, G.711), `MediaExtractor` and `MediaPlayer`.
+  ExoPlayer/Media3 play. Films' surround sound comes out of two speakers with all of its channels.
+- ✅ **`MediaExtractor` on readers of our own** (`runtime/media/demuxer_*.cc`): MP4 (also in fragments),
+  WebM/Matroska (also live streams), Ogg, MP3, ADTS, AMR; FLAC, WAV and AIFF as PCM. They read piece
+  by piece, so a film of many gigabytes opens at once, from a file, the app's `MediaDataSource` or
+  the network. Packets, times and key frames agree with ffprobe's; tens of thousands of broken files
+  do no harm. ⏳ `MediaPlayer` still plays only what AVFoundation knows (no WebM/Matroska).
+- ✅ **Video:** H.264 and HEVC through VideoToolbox, VP9 and AV1 (8 and 10 bits) where the chip decodes
+  them, shown on `SurfaceView`, `TextureView` (`SurfaceTexture`) and `VideoView`, zero-copy as Metal
+  textures. ⏳ VP8, and VP9 on older chips, need a decoder of our own.
 - ✅ `WebView` on WKWebView, with a JavaScript bridge and cookies.
 - ✅ An iOS host app that runs an APK; the runner bundles the APK, the runtime and the
   framework into it (`scripts/runner-ios.sh`).

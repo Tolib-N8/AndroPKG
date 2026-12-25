@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "decoder.h"
+#include "channels.h"
 #include "ivorbisfile.h"
 #include "opus.h"
 #include "opus_multistream.h"
@@ -74,7 +75,9 @@ class VorbisDecoder : public PcmDecoder {
       if (bytes == OV_HOLE) continue;
       if (bytes <= 0) break;
       int n = int(bytes / 2);  // 16-bit samples
-      for (int i = 0; i < n; i++) out[size_t(done) * channels_ + i] = pcm_[i] / 32768.f;
+      float* to = out + size_t(done) * channels_;
+      for (int i = 0; i < n; i++) to[i] = pcm_[i] / 32768.f;
+      FromVorbisOrder(to, n / channels_, channels_);
       done += n / channels_;
     }
     return done;
@@ -133,6 +136,7 @@ class OpusFileDecoder : public PcmDecoder {
     channels_ = head[9];
     preskip_ = head[10] | head[11] << 8;
     int family = head.size() > 18 ? head[18] : 0;
+    surround_ = family == 1;
     int streams = 1, coupled = channels_ > 1 ? 1 : 0;
     uint8_t mapping[255] = {0, 1};
     if (family != 0 && head.size() >= size_t(21 + channels_)) {
@@ -175,6 +179,7 @@ class OpusFileDecoder : public PcmDecoder {
       if (!NextPacket(&pkt)) break;
       int n = opus_multistream_decode_float(dec_, pkt.data(), int(pkt.size()), pcm_, 5760, 0);
       if (n < 0) continue;
+      if (surround_) FromVorbisOrder(pcm_, n, channels_);
       int drop = int(std::min<int64_t>(skip_, n));
       skip_ -= drop;
       pcm_pos_ = drop;
@@ -254,6 +259,7 @@ class OpusFileDecoder : public PcmDecoder {
   size_t body_pos_ = 0;
   OpusMSDecoder* dec_ = nullptr;
   int channels_ = 0, preskip_ = 0;
+  bool surround_ = false;
   int64_t frames_ = -1, skip_ = 0;
   float pcm_[5760 * 8];
   int pcm_pos_ = 0, pcm_len_ = 0;
@@ -296,6 +302,11 @@ class ExtDecoder : public PcmDecoder {
     rate_ = int(in.mSampleRate);
     channels_ = int(in.mChannelsPerFrame);
     if (rate_ <= 0 || channels_ <= 0) return false;
+    if (in.mFormatID == kAudioFormatLinearPCM) bits_ = int(in.mBitsPerChannel);
+    if (in.mFormatID == kAudioFormatFLAC || in.mFormatID == kAudioFormatAppleLossless) {  // its flags: 1 to 4
+      static const int kBits[] = {16, 16, 20, 24, 32};
+      bits_ = kBits[in.mFormatFlags <= 4 ? in.mFormatFlags : 0];
+    }
     AudioStreamBasicDescription f = {};
     f.mSampleRate = in.mSampleRate;
     f.mFormatID = kAudioFormatLinearPCM;
@@ -305,6 +316,13 @@ class ExtDecoder : public PcmDecoder {
     f.mBytesPerFrame = f.mBytesPerPacket = UInt32(4 * channels_);
     f.mFramesPerPacket = 1;
     if (ExtAudioFileSetProperty(file_, kExtAudioFileProperty_ClientDataFormat, sizeof f, &f) != noErr) return false;
+    if (channels_ > 2) {
+      AudioConverterRef converter = nullptr;
+      sz = sizeof converter;
+      if (ExtAudioFileGetProperty(file_, kExtAudioFileProperty_AudioConverter, &sz, &converter) == noErr && converter) {
+        UseAndroidOrder(converter, channels_);
+      }
+    }
     SInt64 total = 0;
     sz = sizeof total;
     if (ExtAudioFileGetProperty(file_, kExtAudioFileProperty_FileLengthFrames, &sz, &total) == noErr) frames_ = total;
@@ -312,6 +330,7 @@ class ExtDecoder : public PcmDecoder {
   }
   int rate() const override { return rate_; }
   int channels() const override { return channels_; }
+  int bits() const override { return bits_; }
   int64_t frames() const override { return frames_; }
   int Read(float* out, int max_frames) override {
     AudioBufferList list;
@@ -328,7 +347,7 @@ class ExtDecoder : public PcmDecoder {
  private:
   ExtAudioFileRef file_ = nullptr;
   std::string temp_;
-  int rate_ = 0, channels_ = 0;
+  int rate_ = 0, channels_ = 0, bits_ = 16;
   int64_t frames_ = -1;
 };
 

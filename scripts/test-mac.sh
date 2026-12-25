@@ -728,6 +728,57 @@ for want in "create: true same true$" "blur: off by 0 0 0 0 0, in place \[0, 0, 
   grep -q "\[renderscript\] $want" "$log/renderscript.log" || fail "renderscript: $want" renderscript
 done
 echo "ok   renderscript checks"
+# Decoders: FLAC, AMR, G.711, Dolby, all kinds of AAC and six channels by the tones that come out, VP9 and AV1 by
+# their colors, in memory and on a Surface; tags and covers; surround sound on two speakers.
+ANDROPKG_TEST_SCRIPT="wait 60000; exit" run codecs "\[codecs\] done" $(apk codecs)
+for want in "list: c2.android.flac c2.android.amrnb c2.android.amrwb c2.android.g711.alaw c2.android.g711.mlaw c2.apple.ac3 c2.apple.eac3 c2.apple.alac c2.android.aac(6)" \
+    "flac: 11025 frames of 44100 Hz x2, the same; float 11025 frames of 44100 Hz x2, the same; its file 11025 frames of 44100 Hz x2, the same$" \
+    "adts: 1024 a frame, 44100 Hz 440/880 Hz$" "he-aac: 32000 Hz 440/880 Hz, 44100 Hz 440/880 Hz, 44100 Hz 440/880 Hz, v2 44100 Hz x2 440/880 Hz$" \
+    "six channels: aac 300/500/700/60/1100/1300 Hz, ac3 300/500/700/60/1100/1300 Hz, eac3 300/500/700/60/1100/1300 Hz, opus 300/500/700/60/1100/1300 Hz$" \
+    "amr: 3520 frames of 8000 Hz x1, 6400 frames of 16000 Hz x1$" \
+    "g711: alaw -5504 -32256 -8 -848 5504 32256 8 848, mulaw -32124 -5372 -716 0 32124 5372 716 0$" \
+    "raw: 3 same 2 same 21 same 22 same 4 same$" "held back: after some, all came true, on true$" \
+    "tags: .*|andropkg|.*|3|2026-12-25|2026|Test|null|audio/ogg|yes; Tone|andropkg|Codecs|7|2025|2025|Test|Various|audio/flac|yes|250 ms, cover true$" \
+    "center: peak -9 dB$" "played: sound pool 0 300/500/700+/60+/1100/1300, player 300/500/700+/60+/1100/1300$"; do
+  grep -q "\[codecs\] $want" "$log/codecs.log" || fail "codecs: $want" codecs
+done
+# (VP9 and AV1 only where the chip decodes them.)
+for film in "vp9: video/x-vnd.on2.vp9" "vp9 deep: video/x-vnd.on2.vp9" "av1: video/av01" "av1 deep: video/av01"; do
+  grep -q "\[codecs\] list: .*none of ${film#*: }" "$log/codecs.log" && continue
+  grep -q "\[codecs\] $film 256x192 25 frames, 81 145 41 126, from the middle 13 at 480, on a surface ok ok ok ok$" "$log/codecs.log" ||
+    fail "codecs: $film" codecs
+done
+echo "ok   codec checks"
+
+# MediaExtractor: films and sound files of all kinds, packet by packet (number/keys, bytes, checksum, last time);
+# their formats; the sound without what the encoder added; seeks; one track of two; every kind of source; the
+# network; a film of 3 GB; files cut off; mistakes.
+ANDROPKG_TEST_SCRIPT="wait 60000; exit" run extractor "\[extractor\] done" $(apk extractor)
+film="video/avc 50/2 11410 1732b327" sound="audio/mp4a-latm 95/95 15893 d9584b8a"
+web="video/webm 2; video/x-vnd.on2.vp9 50/2 19626 c9e6c739 1960000; audio/opus 101/101 16023 3eba03f7 2001000"
+for want in "film: video/mp4 2; $film 1960000; $sound 1984000" "film_frag: video/mp4 2; $film 2040000; $sound 2064000" \
+    "film_h264: video/x-matroska 2; $film 1960000; $sound 2005000" "film_vp9: $web" "film_live: $web" \
+    "hdr: video/mp4 1; video/hevc 5/1 1191 b4f16250 160000" "tone_mp3: audio/mpeg 1; audio/mpeg 40/40 6194 7caf778b 1018775" \
+    "tone_aac: audio/mp4 1; audio/mp4a-latm 45/45 7585 763e7d16 998458" "tone_vorbis: audio/ogg 1; audio/vorbis 45/45 6899 bc7d5874 998458" \
+    "tone_opus: audio/ogg 1; audio/opus 51/51 7623 8d171cef 993500" "pcm24_mov: audio/mp4 1; audio/raw 3/3 33075 2667864c 247664" \
+    "amr: audio/3gpp 8000 1 180000 -1; audio/amr-wb 16000 1 200000 -1" \
+    "film's format: video/avc 1 96 64 90 128 64 4 3 25 2000000 45640 8 1; audio/mp4a-latm 2 rus 48000 2 2026666 62735 2 1024 256" \
+    "hdr's format: video/hevc 6 6 2 2 34000 16000 13250 34500 7500 3000 15635 16450 1000 50 1000 400" \
+    "sound of tone_mp3: 44100 frames of 44100 Hz from 25056, tone at 4410" "sound of tone_aac: 44100 frames of 44100 Hz from 0, tone at 4410" \
+    "sound of tone_vorbis: 44100 frames of 44100 Hz from 0, tone at 4410" "sound of tone_opus: 48648 frames of 48000 Hz from 0, tone at 4800" \
+    "sound of film: 96000 frames of 48000 Hz from 0, tone at 4800" "sound of film_h264: 97280 frames of 48000 Hz from 0, tone at 5824" \
+    "sound of film_vp9: 96648 frames of 48000 Hz from 0, tone at 4800" \
+    "seeks: 0:0/0:0/0:0 0:0/1:405333/0:0 0:0/1:618666/1:597333 0:0/0:1000000/0:1000000 1:981333/0:1000000/0:1000000 1:981333/1:1002666/0:1000000 0:1000000/1:1706666/0:1000000 0:1000000/-1:-1/0:1000000 0:1000000/-1:-1/0:1000000 1:-21333/0:0/0:0" \
+    "one track: none -1 -1 -1; sound 1 42666; with pictures 0 0; pictures 50; end -1 -1 -1 -1 -1 false; back 1000000 100 true true" \
+    "sources: part of a file true, descriptor true, in the apk true, resource true, file uri true" \
+    "app's source: true true true true true true true true true true; wav audio/x-wav 1; audio/raw 3/3 20000 38f92ff1 1024000; Failed to instantiate extractor." \
+    "network: true header from the app; true header from the app; not found: IOException" \
+    "large: 3054 MB: 1000 at 59000000 #59, sound 16384 true to 3600000000 at 2999296000; at once, in little memory; from the network the same, little of it" \
+    "cut off: video/avc 25/1 5660 1040000; audio/mp4a-latm 45/45 7058 997333; video/avc 25/1 5660 960000; audio/mp4a-latm 45/45 7058 938000; video/x-vnd.on2.vp9 25/1 10043 960000; audio/opus 50/50 7470 981000; audio/mpeg 17/17 2968 417959; audio/vorbis 0/0 0 0" \
+    "errors: noise IOException, empty IOException, half a film IOException, missing IOException, track IllegalArgumentException, select IllegalArgumentException, small IllegalArgumentException, offset IllegalArgumentException, twice fine, released IllegalStateException"; do
+  grep -qF "[extractor] $want" "$log/extractor.log" || fail "extractor: $want" extractor
+done
+echo "ok   extractor checks"
 # Every getter of the SDK, on all services and what they give, on views and classes: nothing fails or is null
 # that isn't on a phone, too (tests/apps/sdk has the list).
 ANDROPKG_TEST_CAMERA=1 ANDROPKG_TEST_MIC=1 ANDROPKG_TEST_BLUETOOTH=1 ANDROPKG_TEST_SPEECH=1 ANDROPKG_TEST_CONTACTS="" \

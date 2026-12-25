@@ -27,6 +27,7 @@
 
 #include "audio_effects.h"
 #include "audio_session.h"
+#include "channels.h"
 #include "host_permissions.h"
 #include "jni_defaults.h"
 #include "volume_shaper.h"
@@ -120,8 +121,9 @@ dispatch_queue_t NullSink() {
 
 class Track {
  public:
-  Track(JNIEnv* env, jobject weak, int rate, int src_channels, int format, int capacity_frames, int mode, int session)
-      : rate_(rate), src_channels_(src_channels), out_channels_(std::min(src_channels, 2)), format_(format),
+  Track(JNIEnv* env, jobject weak, int rate, int src_channels, uint32_t mask, int format, int capacity_frames, int mode,
+        int session)
+      : rate_(rate), src_channels_(src_channels), out_channels_(std::min(src_channels, 2)), mix_(src_channels, mask), format_(format),
         mode_(mode), capacity_(std::max(capacity_frames, 256)) {
     weak_ = env->NewGlobalRef(weak);
     if (mode_ == kModeStatic) {
@@ -317,8 +319,9 @@ class Track {
       int room = capacity_ - StaticFrames();
       int n = std::min(frames, room);
       for (int i = 0; i < n; i++) {
-        const uint8_t* f = data + size_t(i) * src_channels_ * bps;
-        for (int c = 0; c < out_channels_; c++) static_.push_back(SampleAt(f + c * bps, format));
+        float frame[2];
+        ReadFrame(data + size_t(i) * src_channels_ * bps, format, bps, frame);
+        static_.insert(static_.end(), frame, frame + out_channels_);
       }
       return n * src_channels_;
     }
@@ -332,9 +335,7 @@ class Track {
       }
       int n = std::min(frames - done, room);
       for (int i = 0; i < n; i++) {
-        const uint8_t* f = data + size_t(done + i) * src_channels_ * bps;
-        float* dst = &ring_[size_t(write_ % capacity_) * out_channels_];
-        for (int c = 0; c < out_channels_; c++) dst[c] = SampleAt(f + c * bps, format);
+        ReadFrame(data + size_t(done + i) * src_channels_ * bps, format, bps, &ring_[size_t(write_ % capacity_) * out_channels_]);
         write_++;
       }
       done += n;
@@ -344,6 +345,17 @@ class Track {
 
  private:
   enum State { kStopped, kPlaying, kPaused, kFlushed };
+
+  /// A frame of the app's; one with many channels as two.
+  void ReadFrame(const uint8_t* f, int format, int bps, float* to) const {
+    if (src_channels_ <= 2) {
+      for (int c = 0; c < out_channels_; c++) to[c] = SampleAt(f + c * bps, format);
+      return;
+    }
+    float all[32];
+    for (int c = 0; c < src_channels_; c++) all[c] = SampleAt(f + c * bps, format);
+    mix_.Frame(all, to);
+  }
 
   int Available() const { return int(write_ - read_); }
   int StaticFrames() const { return int(static_.size() / out_channels_); }
@@ -608,7 +620,9 @@ class Track {
   }
 
   jobject weak_ = nullptr;
-  const int rate_, src_channels_, out_channels_, format_, mode_, capacity_;
+  const int rate_, src_channels_, out_channels_;
+  const andropkg_media::StereoMix mix_;
+  const int format_, mode_, capacity_;
   bool ok_ = false;
   AudioQueueRef queue_ = nullptr;
   AudioQueueBufferRef buffers_[kBuffers] = {};
@@ -799,7 +813,7 @@ jint at_setup(JNIEnv* env, jobject thiz, jobject weak, jobject /*attributes*/, j
     session = andropkg_new_audio_session();
     env->SetIntArrayRegion(jsession, 0, 1, &session);
   }
-  auto* t = new Track(env, weak, rate, channels, format, buffer_bytes / (channels * bps), mode, session);
+  auto* t = new Track(env, weak, rate, channels, uint32_t(position_mask), format, buffer_bytes / (channels * bps), mode, session);
   if (!t->ok()) {
     t->ReleaseRef(env);
     delete t;

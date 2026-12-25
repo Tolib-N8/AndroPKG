@@ -18,6 +18,7 @@
 
 #include "audio_effects.h"
 #include "audio_session.h"
+#include "channels.h"
 #include "decoder.h"
 #include "jni_defaults.h"
 
@@ -114,10 +115,13 @@ class Pool {
       int status = 1;  // nonzero: load error
       if (dec) {
         sample->rate = dec->rate();
-        sample->channels = dec->channels();
-        std::vector<float> chunk(size_t(4096) * sample->channels);
+        const int all = dec->channels();
+        const andropkg_media::StereoMix mix(all);
+        sample->channels = std::min(all, 2);
+        std::vector<float> chunk(size_t(4096) * all);
         if (dec->frames() > 0) sample->pcm.reserve(size_t(dec->frames()) * sample->channels);
         for (int n; (n = dec->Read(chunk.data(), 4096)) > 0;) {
+          if (all > 2) for (int i = 0; i < n; i++) mix.Frame(&chunk[size_t(i) * all], &chunk[size_t(i) * 2]);
           sample->pcm.insert(sample->pcm.end(), chunk.begin(), chunk.begin() + long(n) * sample->channels);
         }
         sample->frames = int64_t(sample->pcm.size()) / sample->channels;

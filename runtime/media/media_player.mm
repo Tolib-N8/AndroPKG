@@ -33,9 +33,11 @@
 
 #include "audio_effects.h"
 #include "audio_session.h"
+#include "channels.h"
 #include "volume_shaper.h"
 #include "decoder.h"
 #include "jni_defaults.h"
+#include "tags.h"
 
 #include "andropkg/paths.h"
 
@@ -119,14 +121,15 @@ class PcmBackend {
     if (queue_) AudioQueueDispose(queue_, true);
   }
 
-  bool Open(const char* path) {
+  /// `alone`: nothing else plays it (AVPlayer does more with more than two channels: they are heard from around).
+  bool Open(const char* path, bool alone) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     dec_ = andropkg_media::OpenDecoder(fd, 0, -1);
     close(fd);
-    if (!dec_) return false;
-    if (dec_->channels() > 2) return false;
-    channels_ = dec_->channels();
+    if (!dec_ || (dec_->channels() > 2 && !alone)) return false;
+    channels_ = std::min(dec_->channels(), 2);
+    mix_ = andropkg_media::StereoMix(dec_->channels());
     AudioStreamBasicDescription f = {};
     f.mSampleRate = dec_->rate();
     f.mFormatID = kAudioFormatLinearPCM;
@@ -288,12 +291,14 @@ class PcmBackend {
   /// Decodes into `b` and enqueues it; false (buffer stays free) at the end of the stream.
   bool FillLocked(AudioQueueBufferRef b) {
     float* out = static_cast<float*>(b->mAudioData);
-    const int src = dec_->channels();
+    const size_t src = size_t(dec_->channels());
     int n = 0;
     while (!eos_ && n < buffer_frames_) {
       int got = dec_->Read(scratch_.data(), buffer_frames_ - n);
       for (int i = 0; i < got; i++) {
-        for (int c = 0; c < channels_; c++) out[(n + i) * channels_ + c] = scratch_[size_t(i) * size_t(src) + size_t(c)];
+        const float* f = &scratch_[size_t(i) * src];
+        if (src > 2) mix_.Frame(f, out + (n + i) * channels_);
+        else std::copy(f, f + src, out + (n + i) * channels_);
       }
       if (got > 0) {
         n += got;
@@ -351,6 +356,7 @@ class PcmBackend {
 
   const Effects effects_;
   std::unique_ptr<andropkg_media::PcmDecoder> dec_;
+  andropkg_media::StereoMix mix_{2};
   AudioQueueRef queue_ = nullptr;
   std::vector<AudioQueueBufferRef> all_;
   std::set<AudioQueueBufferRef> free_;
@@ -528,9 +534,9 @@ static void PostToSurface(int64_t surface, CVPixelBufferRef frame) {
   if (!_url) return kErrorIo;
   const bool ogg = [_mime isEqualToString:@"audio/ogg"];
   auto pcm = ogg || (_url.isFileURL && [_mime hasPrefix:@"audio/"]) ? std::make_shared<PcmBackend>(effects_) : nullptr;
-  if (pcm && !pcm->Open(_url.fileSystemRepresentation)) {
+  if (pcm && !pcm->Open(_url.fileSystemRepresentation, ogg)) {
     if (ogg) return kErrorUnsupported;
-    pcm = nullptr;  // (AVPlayer knows more: more than two channels, for one)
+    pcm = nullptr;
   }
   if (pcm) {
     pcm->SetVolume(_volume * shaped_);
@@ -1126,10 +1132,16 @@ const JNINativeMethod kMediaPlayer[] = {
 @property(nonatomic, strong) NSString* tempPath;
 @property(nonatomic) int64_t oggDurationMs;
 @property(nonatomic) int oggRate;
+@property(nonatomic) int oggBitrate;
+@property(nonatomic, readonly) andropkg_media::Tags* tags;  // of Ogg and FLAC files
 - (NSArray<NSValue*>*)frameTimes;  // when each of the video's frames is shown
 @end
 @implementation AndropkgRetriever {
   NSArray<NSValue*>* _frameTimes;
+  andropkg_media::Tags _tags;
+}
+- (andropkg_media::Tags*)tags {
+  return &_tags;
 }
 - (NSArray<NSValue*>*)frameTimes {
   if (_frameTimes) return _frameTimes;
@@ -1153,6 +1165,8 @@ const JNINativeMethod kMediaPlayer[] = {
 }
 - (void)clear {
   _frameTimes = nil;
+  _tags = {};
+  _oggRate = 0;
   if (_tempPath) unlink(_tempPath.fileSystemRepresentation);
   _tempPath = nil;
   _asset = nil;
@@ -1201,10 +1215,16 @@ void mr_setDataSourceFd(JNIEnv* env, jobject thiz, jobject fdObj, jlong offset, 
   if (!r || !ResolveFd(env, fdObj, offset, length, &src)) return;
   [r clear];
   r.tempPath = src.tempPath;
-  if ([src.mime isEqualToString:@"audio/ogg"]) {  // AVFoundation can't read it: the decoder can
-    int fd = open(src.url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-    auto dec = fd >= 0 ? andropkg_media::OpenDecoder(fd, 0, -1) : nullptr;
-    if (fd >= 0) close(fd);
+  const bool ogg = [src.mime isEqualToString:@"audio/ogg"];
+  int fd = ogg || [src.mime isEqualToString:@"audio/flac"] ? open(src.url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC) : -1;
+  if (fd >= 0) andropkg_media::ReadTags(fd, 0, -1, r.tags);
+  auto dec = ogg && fd >= 0 ? andropkg_media::OpenDecoder(fd, 0, -1) : nullptr;
+  struct stat st = {};
+  if (fd >= 0) {
+    fstat(fd, &st);
+    close(fd);
+  }
+  if (ogg) {  // AVFoundation can't read it: the decoder can
     if (!dec) {
       Throw(env, "java/lang/IllegalArgumentException", "unsupported format");
       return;
@@ -1212,6 +1232,7 @@ void mr_setDataSourceFd(JNIEnv* env, jobject thiz, jobject fdObj, jlong offset, 
     r.mime = src.mime;
     r.oggDurationMs = dec->frames() > 0 ? dec->frames() * 1000 / dec->rate() : -1;
     r.oggRate = dec->rate();
+    r.oggBitrate = r.oggDurationMs > 0 ? int(st.st_size * 8000 / r.oggDurationMs) : 0;
     return;
   }
   if (src.unsupported) {
@@ -1265,15 +1286,49 @@ NSString* PairOf(AVMetadataItem* item) {
   return StringOf(item);
 }
 
+// What a Vorbis comment is called that has the answer (as Android's extractors take them).
+const char* TagOf(int key) {
+  switch (key) {
+    case 0: return "TRACKNUMBER";
+    case 1: return "ALBUM";
+    case 2: return "ARTIST";
+    case 3: return "AUTHOR";
+    case 4: return "COMPOSER";
+    case 5: return "DATE";
+    case 6: return "GENRE";
+    case 7: return "TITLE";
+    case 8: return "YEAR";
+    case 11: return "LYRICIST";
+    case 13: return "ALBUMARTIST";
+    case 14: return "DISCNUMBER";
+    case 15: return "COMPILATION";
+  }
+  return nullptr;
+}
+
+NSString* FromTags(const andropkg_media::Tags& tags, int key) {
+  const char* name = TagOf(key);
+  const std::string* v = name ? tags.Find(name) : nullptr;
+  if (!v && key == 13) v = tags.Find("ALBUM ARTIST");
+  if (!v && key == 8) v = tags.Find("DATE");
+  NSString* s = v ? [[NSString alloc] initWithBytes:v->data() length:v->size() encoding:NSUTF8StringEncoding] : nil;
+  if (key == 8 && s.length > 4) s = [s substringToIndex:4];
+  return s.length ? s : nil;
+}
+
 jstring mr_extract(JNIEnv* env, jobject thiz, jint key) {
   AndropkgRetriever* r = GetRetriever(env, thiz);
+  if (!r) return nullptr;
+  if (NSString* tag = FromTags(*r.tags, key)) return env->NewStringUTF(tag.UTF8String);
   AVURLAsset* a = r.asset;
   if (!a && r.oggRate > 0) {
     NSString* v = nil;
     switch (key) {
       case 9: v = r.oggDurationMs >= 0 ? [NSString stringWithFormat:@"%lld", (long long)r.oggDurationMs] : nil; break;
+      case 10: v = @"1"; break;
       case 12: v = r.mime; break;
       case 16: v = @"yes"; break;
+      case 20: v = r.oggBitrate ? [NSString stringWithFormat:@"%d", r.oggBitrate] : nil; break;
       case 38: v = [NSString stringWithFormat:@"%d", r.oggRate]; break;
     }
     return v ? env->NewStringUTF(v.UTF8String) : nullptr;
@@ -1471,11 +1526,14 @@ jobject mr_frameAtIndex(JNIEnv* env, jobject thiz, jint index, jint count, jobje
 
 jbyteArray mr_picture(JNIEnv* env, jobject thiz, jint) {
   AndropkgRetriever* r = GetRetriever(env, thiz);
-  if (!r.asset) return nullptr;
-  NSArray<AVMetadataItem*>* all = [r.asset.commonMetadata arrayByAddingObjectsFromArray:r.asset.metadata];
-  AVMetadataItem* art = Find(all, @[ AVMetadataCommonIdentifierArtwork, AVMetadataIdentifierID3MetadataAttachedPicture,
-                                     AVMetadataIdentifieriTunesMetadataCoverArt ]);
-  NSData* d = art.dataValue;
+  if (!r) return nullptr;
+  const std::vector<uint8_t>& picture = r.tags->picture;
+  NSData* d = [NSData dataWithBytes:picture.data() length:picture.size()];
+  if (!d.length && r.asset) {
+    NSArray<AVMetadataItem*>* all = [r.asset.commonMetadata arrayByAddingObjectsFromArray:r.asset.metadata];
+    d = Find(all, @[ AVMetadataCommonIdentifierArtwork, AVMetadataIdentifierID3MetadataAttachedPicture,
+                     AVMetadataIdentifieriTunesMetadataCoverArt ]).dataValue;
+  }
   if (!d.length) return nullptr;
   jbyteArray out = env->NewByteArray(jsize(d.length));
   env->SetByteArrayRegion(out, 0, jsize(d.length), static_cast<const jbyte*>(d.bytes));

@@ -16,6 +16,12 @@ inline jlong StubInt(JNIEnv*, jobject) { return 0; }  // fills x0: right for Z/B
 inline jfloat StubFloat(JNIEnv*, jobject) { return 0.f; }
 inline jdouble StubDouble(JNIEnv*, jobject) { return 0.0; }
 inline jobject StubObject(JNIEnv*, jobject) { return nullptr; }
+inline jobject StubBundle(JNIEnv* env, jobject) {  // getMetrics(): nothing to tell
+  jclass c = env->FindClass("android/os/PersistableBundle");
+  jobject bundle = env->NewObject(c, env->GetMethodID(c, "<init>", "()V"));
+  env->DeleteLocalRef(c);
+  return bundle;
+}
 
 inline std::string Descriptor(JNIEnv* env, jclass type) {
   jclass cls = env->FindClass("java/lang/Class");
@@ -78,7 +84,9 @@ inline int RegisterNativeDefaults(JNIEnv* env, const char* class_name) {
       case 'V': fn = reinterpret_cast<void*>(StubVoid); break;
       case 'F': fn = reinterpret_cast<void*>(StubFloat); break;
       case 'D': fn = reinterpret_cast<void*>(StubDouble); break;
-      case 'L': case '[': fn = reinterpret_cast<void*>(StubObject); break;
+      case 'L': case '[':
+        fn = ret == "Landroid/os/PersistableBundle;" ? reinterpret_cast<void*>(StubBundle) : reinterpret_cast<void*>(StubObject);
+        break;
       default: fn = reinterpret_cast<void*>(StubInt); break;
     }
     jstring jn = static_cast<jstring>(env->CallObjectMethod(m, getName));

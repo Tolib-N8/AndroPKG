@@ -100,6 +100,35 @@ class JMap {
   jmethodID put_;
 };
 
+/// What a getMetrics() returns.
+class Metrics {
+ public:
+  explicit Metrics(JNIEnv* env) : env_(env) {
+    jclass c = env->FindClass("android/os/PersistableBundle");
+    bundle_ = env->NewObject(c, env->GetMethodID(c, "<init>", "()V"));
+    put_int_ = env->GetMethodID(c, "putInt", "(Ljava/lang/String;I)V");
+    put_string_ = env->GetMethodID(c, "putString", "(Ljava/lang/String;Ljava/lang/String;)V");
+    env->DeleteLocalRef(c);
+  }
+  void Put(const char* k, int v) {
+    jstring key = env_->NewStringUTF(k);
+    env_->CallVoidMethod(bundle_, put_int_, key, jint(v));
+    env_->DeleteLocalRef(key);
+  }
+  void Put(const char* k, const std::string& v) {
+    jstring key = env_->NewStringUTF(k), value = env_->NewStringUTF(v.c_str());
+    env_->CallVoidMethod(bundle_, put_string_, key, value);
+    env_->DeleteLocalRef(key);
+    env_->DeleteLocalRef(value);
+  }
+  jobject get() const { return bundle_; }
+
+ private:
+  JNIEnv* env_;
+  jobject bundle_;
+  jmethodID put_int_, put_string_;
+};
+
 /// MediaFormat keys/values (as native_configure / setParameters pass them).
 struct Format {
   std::map<std::string, int64_t> ints;    // (a float: its whole part)

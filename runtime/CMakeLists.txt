@@ -228,6 +228,9 @@ add_library(andropkg_audio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_track.
             ${CMAKE_CURRENT_SOURCE_DIR}/media/calendar.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_effects.cc)
 add_library(andropkg_media_player OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/media/media_player.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/decoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_codec.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/tags.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/media_extractor.cc
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer_mp4.cc
+            ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer_matroska.cc ${CMAKE_CURRENT_SOURCE_DIR}/media/demuxer_streams.cc
             ${CMAKE_CURRENT_SOURCE_DIR}/media/codec_encoder.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/encoders.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/container_writer.mm ${CMAKE_CURRENT_SOURCE_DIR}/media/media_recorder.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/media/image_core.mm
