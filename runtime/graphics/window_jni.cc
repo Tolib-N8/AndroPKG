@@ -46,6 +46,7 @@
 #include "hardware_buffer.h"
 #include <android/hardware_buffer_jni.h>
 #include "surface_consumer.h"
+#include "vsync.h"
 #include "web_layers.h"
 #include "../media/attached_env.h"
 #include <CoreVideo/CoreVideo.h>
@@ -97,7 +98,7 @@ extern "C" __attribute__((visibility("default"))) void andropkg_set_frame_sink(F
 
 namespace {
 void InjectTouch(int action, float x, float y);
-void InjectPointer(int action, int id, float x, float y);
+void InjectPointer(int action, int id, float x, float y, int64_t timeNs = 0);
 void InjectText(const char* utf8);
 void InjectDeleteBackward();
 void InjectEnter();
@@ -205,6 +206,11 @@ extern "C" __attribute__((visibility("default"))) void andropkg_inject_touch(int
 extern "C" __attribute__((visibility("default"))) void andropkg_inject_pointer(int action, int id, float x, float y) {
   InjectPointer(action, id, x, y);
 }
+/// ... at a time of the screen's own clock (ns of mach_absolute_time), in order.
+extern "C" __attribute__((visibility("default"))) void andropkg_inject_pointer_at(int action, int id, float x, float y,
+                                                                                  int64_t time_ns) {
+  InjectPointer(action, id, x, y, time_ns);
+}
 
 namespace {
 
@@ -230,6 +236,11 @@ int gLastW = 0, gLastH = 0;
 bool TestsEnabled() {
   static const bool on = getenv("ANDROPKG_TEST_SCRIPT") != nullptr;
   return on;
+}
+// Whether the script looks at what is shown.
+bool TestsLook() {
+  const char* script = getenv("ANDROPKG_TEST_SCRIPT");
+  return script != nullptr && (strstr(script, "pixel ") != nullptr || strstr(script, "shot ") != nullptr);
 }
 
 void MaybeStartTests();
@@ -275,6 +286,7 @@ struct WindowSurface {
   sk_sp<SkImage> videoImage;
   CVPixelBufferRef videoBuffer = nullptr;
   bool videoAlpha = false;  // its alpha counts (drawn with OpenGL)
+  std::atomic<float> frameRate{0};  // Surface.setFrameRate (Layer::frameRate)
   void SetVideoBuffer(CVPixelBufferRef pb, bool alpha = false) {
     videoAlpha = alpha;
     if (pb) CVPixelBufferRetain(pb);
@@ -591,6 +603,10 @@ void bbq_mergeWithNext(JNIEnv*, jclass, jlong, jlong t, jlong) { andropkg_graphi
 jboolean s_isValid(JNIEnv*, jclass, jlong ptr) { return ptr != 0; }
 jint s_getWidth(JNIEnv*, jclass, jlong ptr) { return Ptr<WindowSurface>(ptr)->width; }
 jint s_getHeight(JNIEnv*, jclass, jlong ptr) { return Ptr<WindowSurface>(ptr)->height; }
+jint s_setFrameRate(JNIEnv*, jclass, jlong ptr, jfloat hz, jint compatibility, jint) {
+  Ptr<WindowSurface>(ptr)->frameRate = andropkg_graphics::FrameRateVote(hz, compatibility);  // (with its next frame)
+  return 0;
+}
 jlong s_getNextFrameNumber(JNIEnv*, jclass, jlong ptr) { return static_cast<jlong>(Ptr<WindowSurface>(ptr)->frames + 1); }
 jlong s_fromSurfaceControl(JNIEnv*, jclass, jlong /*surface*/, jlong sc) {
   return reinterpret_cast<jlong>(Ptr<Layer>(sc)->Surface());
@@ -980,8 +996,14 @@ NDK_EXPORT int32_t ANativeWindow_setBuffersGeometry(ANativeWindow* w, int32_t wi
 NDK_EXPORT int32_t ANativeWindow_setBuffersTransform(ANativeWindow*, int32_t) { return 0; }
 NDK_EXPORT int32_t ANativeWindow_setBuffersDataSpace(ANativeWindow*, int32_t) { return 0; }
 NDK_EXPORT int32_t ANativeWindow_getBuffersDataSpace(ANativeWindow*) { return 0; }
-NDK_EXPORT int32_t ANativeWindow_setFrameRate(ANativeWindow*, float, int8_t) { return 0; }
-NDK_EXPORT int32_t ANativeWindow_setFrameRateWithChangeStrategy(ANativeWindow*, float, int8_t, int8_t) { return 0; }
+NDK_EXPORT int32_t ANativeWindow_setFrameRateWithChangeStrategy(ANativeWindow* w, float hz, int8_t compatibility, int8_t) {
+  if (w == nullptr || !(hz >= 0)) return -22;  // BAD_VALUE
+  reinterpret_cast<WindowSurface*>(w)->frameRate = andropkg_graphics::FrameRateVote(hz, compatibility);
+  return 0;
+}
+NDK_EXPORT int32_t ANativeWindow_setFrameRate(ANativeWindow* w, float hz, int8_t compatibility) {
+  return ANativeWindow_setFrameRateWithChangeStrategy(w, hz, compatibility, 0);
+}
 NDK_EXPORT void ANativeWindow_tryAllocateBuffers(ANativeWindow*) {}
 
 NDK_EXPORT int32_t ANativeWindow_lock(ANativeWindow* w, ANativeWindow_Buffer* out, ARect* dirty) {
@@ -1066,8 +1088,6 @@ extern "C" __attribute__((visibility("default"))) bool andropkg_window_is_consum
 
 // ---- vsync (Choreographer) ---------------------------------------------------------------
 
-constexpr nsecs_t kVsyncPeriod = 1000000000LL / 60;
-
 struct {
   jmethodID dispatchVsync;
   jfieldID preferredFrameTimelineIndex, frameTimelinesLength, frameInterval, frameTimelines;
@@ -1092,30 +1112,36 @@ class VsyncReceiver : public android::MessageHandler {
   void Schedule() {
     if (pending_) return;
     pending_ = true;
-    nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
-    nsecs_t next = (now / kVsyncPeriod + 1) * kVsyncPeriod;
-    if (getenv("ANDROPKG_DEBUG_VSYNC")) ALOGI("vsync: schedule now=%lld next=%lld", (long long)now, (long long)next);
-    queue_->getLooper()->sendMessageAtTime(next, this, android::Message(0));
+    andropkg_vsync::AtNext([self = android::sp<VsyncReceiver>(this)](const andropkg_vsync::Tick& t) {
+      self->tick_ = t;  // (seen by the message)
+      self->queue_->getLooper()->sendMessage(self, android::Message(0));
+    });
   }
 
   void handleMessage(const android::Message&) override {
     pending_ = false;
-    if (getenv("ANDROPKG_DEBUG_VSYNC")) ALOGI("vsync: tick %lld", (long long)frame_);
+    const andropkg_vsync::Tick tick = tick_;
+    static const bool debug = getenv("ANDROPKG_DEBUG_VSYNC") != nullptr;
+    if (debug) {
+      ALOGI("vsync: tick %lld, %.2f ms after the last, period %.2f, late %.2f", (long long)frame_, (tick.time - before_) / 1e6,
+            tick.period / 1e6, (systemTime(SYSTEM_TIME_MONOTONIC) - tick.time) / 1e6);
+      before_ = tick.time;
+    }
     JNIEnv* env = android::AndroidRuntime::getJNIEnv();
     jobject receiver = env->CallObjectMethod(receiver_, gVsync.referenceGet);
     jobject data = env->CallObjectMethod(data_, gVsync.referenceGet);
     if (receiver && data) {
-      nsecs_t ts = MonotonicNow();
+      const nsecs_t ts = MonotonicNow() - (systemTime(SYSTEM_TIME_MONOTONIC) - tick.time);
       frame_++;
       env->SetIntField(data, gVsync.preferredFrameTimelineIndex, 0);
       env->SetIntField(data, gVsync.frameTimelinesLength, 1);
-      env->SetLongField(data, gVsync.frameInterval, kVsyncPeriod);
+      env->SetLongField(data, gVsync.frameInterval, tick.period);
       jobjectArray timelines = static_cast<jobjectArray>(env->GetObjectField(data, gVsync.frameTimelines));
       if (timelines && env->GetArrayLength(timelines) > 0) {
         jobject t = env->GetObjectArrayElement(timelines, 0);
         env->SetLongField(t, gVsync.ftVsyncId, frame_);
-        env->SetLongField(t, gVsync.ftExpectedPresentationTime, ts + kVsyncPeriod);
-        env->SetLongField(t, gVsync.ftDeadline, ts + kVsyncPeriod);
+        env->SetLongField(t, gVsync.ftExpectedPresentationTime, ts + tick.period);
+        env->SetLongField(t, gVsync.ftDeadline, ts + tick.period);
         env->DeleteLocalRef(t);
       }
       if (timelines) env->DeleteLocalRef(timelines);
@@ -1132,7 +1158,8 @@ class VsyncReceiver : public android::MessageHandler {
   jobject data_;
   android::sp<android::MessageQueue> queue_;
   bool pending_ = false;
-  int64_t frame_ = 0;
+  andropkg_vsync::Tick tick_ = {};
+  int64_t frame_ = 0, before_ = 0;
 
  public:
   int64_t frame() const { return frame_; }
@@ -1153,13 +1180,12 @@ void der_scheduleVsync(JNIEnv*, jclass, jlong ptr) { reinterpret_cast<VsyncRecei
 
 // The vsync a frame would land on now (Choreographer.getVsyncEventData, back animations).
 jobject der_getLatestVsyncEventData(JNIEnv* env, jclass, jlong ptr) {
-  nsecs_t ts = MonotonicNow();
-  nsecs_t next = (ts / kVsyncPeriod + 1) * kVsyncPeriod;
+  const nsecs_t period = andropkg_vsync::Period(), next = MonotonicNow() + period;
   jlong id = ptr ? reinterpret_cast<VsyncReceiver*>(ptr)->frame() + 1 : 1;
   jobject t = env->NewObject(gVsync.timelineClass, gVsync.timelineCtor, id, static_cast<jlong>(next),
                              static_cast<jlong>(next));
   jobjectArray arr = env->NewObjectArray(1, gVsync.timelineClass, t);
-  jobject data = env->NewObject(gVsync.dataClass, gVsync.dataCtor, arr, 0, 1, static_cast<jlong>(kVsyncPeriod));
+  jobject data = env->NewObject(gVsync.dataClass, gVsync.dataCtor, arr, 0, 1, static_cast<jlong>(period));
   env->DeleteLocalRef(t);
   env->DeleteLocalRef(arr);
   return data;
@@ -1174,6 +1200,7 @@ struct {
   jclass keyEventClass;
   jmethodID keyEventCtor;  // KeyEvent(downTime, eventTime, action, code, repeat, meta, device, scancode, flags, source)
   jmethodID onFocusEvent;  // InputEventReceiver.onFocusEvent(boolean)
+  jmethodID onBatchedInputEventPending;  // InputEventReceiver.onBatchedInputEventPending(int source)
   jmethodID offsetLocation, setActionButton;
   jmethodID obtain;   // MotionEvent.obtain(down, time, action, count, PointerProperties[], PointerCoords[], ...)
   jmethodID addBatch; // MotionEvent.addBatch(long eventTime, PointerCoords[], int meta)
@@ -1314,6 +1341,19 @@ class InputReceiver : public android::MessageHandler {
         e = pending_.front();
         pending_.pop_front();
       }
+      if (e.kind == TouchEvent::kTouch && (e.action == 2 || e.action == 7 /* ACTION_HOVER_MOVE */)) {
+        // Moves wait for the next frame.
+        if (!moves_.empty() && !SameFingers(moves_.back(), e)) {
+          Moved(env, -1);
+          seen_[0].timeNs = made_.timeNs = 0;
+        }
+        if (e.timeNs == 0) e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
+        if (!moves_.empty() && moves_.back().timeNs == e.timeNs) moves_.pop_back();  // (fingers are told of one by one)
+        Heard(e);
+        moves_.push_back(std::move(e));
+        continue;
+      }
+      Moved(env, -1);
       if (e.kind == TouchEvent::kVisibility) {
         if (InitHostApp(env)) {
           env->CallStaticVoidMethod(gHostApp.clazz, gHostApp.setVisible, static_cast<jboolean>(e.action != 0));
@@ -1386,11 +1426,100 @@ class InputReceiver : public android::MessageHandler {
       }
       // Event times are the host's, not the dispatch time: while the UI thread is busy moves
       // queue up, and stamping them "now" made VelocityTracker see huge speeds (flings jumped).
-      // Queued moves are batched into one MotionEvent with history, as InputConsumer does.
-      jlong when = (e.timeNs ? e.timeNs : systemTime(SYSTEM_TIME_MONOTONIC)) / 1000000;  // uptimeMillis
-      if (e.action == 0 /* ACTION_DOWN */) down_time_ = when;
-      DispatchPointers(env, e, when);
+      if (e.timeNs == 0) e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
+      if (e.action == 0 /* ACTION_DOWN */) down_time_ = e.timeNs / 1000000;
+      // (Other fingers from now on.)
+      seen_[0] = e.action == 0 || (e.action & 0xff) == 5 /* POINTER_DOWN */ ? Seen(e) : Seen();
+      seen_[1].timeNs = made_.timeNs = 0;
+      DispatchPointers(env, {std::move(e)});
     }
+    AskForFrame(env);
+  }
+
+  // InputEventReceiver.consumeBatchedInputEvents: the moves for the frame of that time (System.nanoTime's;
+  // -1: all there are) become one MotionEvent, with those before the last as its history. As InputConsumer
+  // does it, the last is where the fingers were a moment before the frame, between two that the screen has
+  // seen or a little further on: however touches and frames fall, a list moves evenly with the finger.
+  bool Consume(JNIEnv* env, int64_t frame) {
+    asked_ = false;
+    if (frame >= 0) {
+      frame -= MonotonicNow() - systemTime(SYSTEM_TIME_MONOTONIC);
+      if (moves_.empty() && seen_[0].timeNs != 0) missed_ = std::max(missed_, frame - seen_[0].timeNs);
+    }
+    const bool some = Moved(env, frame);
+    AskForFrame(env);
+    return some;
+  }
+
+  void AskForFrame(JNIEnv* env) {
+    if (moves_.empty() || asked_) return;
+    asked_ = true;
+    if (jobject receiver = env->CallObjectMethod(receiver_, gVsync.referenceGet)) {
+      env->CallVoidMethod(receiver, gInput.onBatchedInputEventPending, moves_.back().source);
+      env->DeleteLocalRef(receiver);
+    }
+    queue_->raiseAndClearException(env, "onBatchedInputEventPending");
+  }
+
+  bool Moved(JNIEnv* env, int64_t frame) {
+    static const bool resample = getenv("ANDROPKG_NO_RESAMPLING") == nullptr;
+    if (moves_.empty()) return false;
+    const bool finger = moves_.front().tool == 1 && moves_.front().action == 2 && resample && frame >= 0;
+    int64_t at = frame < 0 ? INT64_MAX : finger ? frame - std::clamp(behind_, kLeastBehind, kMostBehind) : frame;
+    size_t n = 0;
+    while (n < moves_.size() && moves_[n].timeNs <= at) n++;
+    if (finger) {
+      missed_ = std::max(missed_, frame - moves_.back().timeNs);
+    } else if (n == 0) {
+      return false;
+    }
+    const TouchEvent like = moves_.front();
+    std::vector<TouchEvent> now(moves_.begin(), moves_.begin() + static_cast<ptrdiff_t>(n));
+    moves_.erase(moves_.begin(), moves_.begin() + static_cast<ptrdiff_t>(n));
+    for (TouchEvent& e : now) {
+      seen_[1] = std::exchange(seen_[0], Seen(e));
+      // Not back to where they were before the place that was made up for them.
+      if (e.timeNs >= made_.timeNs && !seen_[0].Still(seen_[1])) made_.timeNs = 0;
+      if (made_.timeNs != 0) made_.Put(&e);
+    }
+    if (finger) {
+      const Seen &last = seen_[0], &before = seen_[1];
+      Seen next;
+      if (!moves_.empty()) next = Seen(moves_.front());
+      const Seen* other = nullptr;
+      if (last.timeNs == 0) {
+      } else if (next.timeNs != 0) {
+        if (next.timeNs - last.timeNs >= 2 * kMs) other = &next;
+      } else if (before.timeNs != 0 && last.timeNs - before.timeNs >= 2 * kMs && last.timeNs - before.timeNs <= 20 * kMs) {
+        other = &before;
+        at = std::min(at, last.timeNs + std::min((last.timeNs - before.timeNs) / 2, kMostAhead));
+      }
+      if (other != nullptr && at > last.timeNs && at > made_.timeNs) {
+        const float part = static_cast<float>(at - last.timeNs) / static_cast<float>(other->timeNs - last.timeNs);
+        made_ = last;
+        made_.timeNs = at;
+        for (int i = 0; i < last.pointers; i++) {
+          made_.x[i] += (other->x[i] - last.x[i]) * part;
+          made_.y[i] += (other->y[i] - last.y[i]) * part;
+        }
+        now.push_back(like);
+        now.back().timeNs = at;
+        made_.Put(&now.back());
+      }
+    }
+    if (now.empty()) return false;
+    DispatchPointers(env, now);
+    return true;
+  }
+
+  // A place of moving fingers has come: whether the frames before it lacked it. The more of them are to
+  // come late, the longer before the frame is the time that is looked at (behind_); it gets shorter by and by.
+  void Heard(const TouchEvent& e) {
+    const int64_t before = moves_.empty() ? seen_[0].timeNs : moves_.back().timeNs, step = e.timeNs - before;
+    if (missed_ > 0 && before != 0 && step > 0 && step <= 20 * kMs) {
+      behind_ = std::clamp(std::max(behind_ - kMs / 50, missed_ - std::min(step / 2, kMostAhead)), kLeastBehind, kMostBehind);
+    }
+    missed_ = 0;
   }
 
   // Keys as InputDispatcher sends them: one held down repeats; a window that loses the focus
@@ -1498,15 +1627,10 @@ class InputReceiver : public android::MessageHandler {
     for (int i = 0; i < a.pointers; i++) if (a.ids[i] != b.ids[i]) return false;
     return true;
   }
-  void DispatchPointers(JNIEnv* env, const TouchEvent& e, jlong when) {
-    std::vector<TouchEvent> batch;
-    if (e.action == 2 || e.action == 7 /* ACTION_HOVER_MOVE */) {
-      std::lock_guard<std::mutex> g(lock_);
-      while (!pending_.empty() && pending_.front().kind == TouchEvent::kTouch && SameFingers(pending_.front(), e)) {
-        batch.push_back(pending_.front());
-        pending_.pop_front();
-      }
-    }
+  // (Moves: all but the last are its history.)
+  void DispatchPointers(JNIEnv* env, const std::vector<TouchEvent>& events) {
+    const TouchEvent& e = events.front();
+    const jlong when = e.timeNs / 1000000;  // uptimeMillis
     jobjectArray props = env->NewObjectArray(e.pointers, gInput.propsClass, nullptr);
     for (int i = 0; i < e.pointers; i++) {
       jobject p = env->NewObject(gInput.propsClass, gInput.propsCtor);
@@ -1531,25 +1655,24 @@ class InputReceiver : public android::MessageHandler {
       static const bool corrected = (andropkg_fix_pointer_dispatch(env), true);
       (void)corrected;
     }
-    for (const TouchEvent& b : batch) {
-      jobjectArray bc = Coords(env, b);
-      jlong t = std::max<jlong>(when, (b.timeNs ? b.timeNs : systemTime(SYSTEM_TIME_MONOTONIC)) / 1000000);
-      env->CallVoidMethod(ev, gInput.addBatch, t, bc, 0);
+    for (size_t i = 1; i < events.size(); i++) {
+      jobjectArray bc = Coords(env, events[i]);
+      env->CallVoidMethod(ev, gInput.addBatch, std::max<jlong>(when, events[i].timeNs / 1000000), bc, 0);
       env->DeleteLocalRef(bc);
     }
     if (e.ox != 0 || e.oy != 0) env->CallVoidMethod(ev, gInput.offsetLocation, -e.ox, -e.oy);
     jobject receiver = env->CallObjectMethod(receiver_, gVsync.referenceGet);
     if (receiver) {
       if (e.action == 0) web_kept_ = false;
-      gDispatchedWeb = e.web;
+      void* const web = gDispatchedWeb = events.back().web;
       gWebGotIt = false;
       env->CallVoidMethod(receiver, gInput.dispatchInputEvent, ++seq_, ev);
       env->DeleteLocalRef(receiver);
       gDispatchedWeb = nullptr;
       // A touch on a page that its WebView never got is not for the page.
-      if (e.web && !gWebGotIt && !web_kept_ && e.action != 1 && e.action != 3) {
+      if (web && !gWebGotIt && !web_kept_ && e.action != 1 && e.action != 3) {
         web_kept_ = true;
-        andropkg_web_untouch(e.web);
+        andropkg_web_untouch(web);
       }
     }
     env->DeleteLocalRef(ev);
@@ -1563,6 +1686,31 @@ class InputReceiver : public android::MessageHandler {
   std::deque<TouchEvent> pending_;
   static constexpr int kRepeat = 1;  // (a Message's `what`)
   jlong down_time_ = 0;
+  // On the UI thread: the moves of the same fingers that wait for a frame, which Java was asked for; the
+  // last two places the screen has seen them in, and the last that was made up (its time is 0: none).
+  std::deque<TouchEvent> moves_;
+  bool asked_ = false;
+  struct Seen {
+    int64_t timeNs = 0;
+    int pointers = 0;
+    float x[TouchEvent::kMaxPointers], y[TouchEvent::kMaxPointers];
+    Seen() = default;
+    explicit Seen(const TouchEvent& e) : timeNs(e.timeNs), pointers(e.pointers) {
+      std::copy_n(e.px, pointers, x);
+      std::copy_n(e.py, pointers, y);
+    }
+    bool Still(const Seen& o) const {
+      return o.timeNs != 0 && o.pointers == pointers && std::equal(x, x + pointers, o.x) && std::equal(y, y + pointers, o.y);
+    }
+    void Put(TouchEvent* e) const {
+      std::copy_n(x, pointers, e->px);
+      std::copy_n(y, pointers, e->py);
+    }
+  } seen_[2], made_;
+  static constexpr int64_t kMs = 1000000;
+  static constexpr int64_t kLeastBehind = 5 * kMs, kMostBehind = 16 * kMs, kMostAhead = 8 * kMs;  // (InputConsumer: 5, 8)
+  int64_t behind_ = kLeastBehind;
+  int64_t missed_ = 0;  // how old the newest place was at a frame since then
   jint seq_ = 0;
   bool web_kept_ = false;  // the page under the current touches was told that they aren't its
   // Keys, by (device, key code): down; the one that repeats; dispatched and not finished, by
@@ -1836,17 +1984,24 @@ void ComposeLocked() {
   std::reverse(drawn.begin(), drawn.end());  // bottom first
   std::map<HostWindow*, std::vector<ChildLayer>> children;
   bool anyChildren = false;
+  float hz = 0;
+  auto votes = [&hz](Layer* l) {
+    hz = std::max({hz, l->frameRate, l->surface ? l->surface->frameRate.load() : 0.f});
+  };
   for (HostWindow* w : drawn) {
     children[w] = LayerTree(w->layer).Take();
     anyChildren |= !children[w].empty();
+    votes(w->layer);
+    for (const ChildLayer& c : children[w]) votes(c.path.back());
   }
+  andropkg_vsync::SetSurfaceRate(hz);
   if (!gHostVisible) return;  // (nobody looks, and iOS lets no app use the GPU)
   if (andropkg_gpu::Enabled()) {
     std::lock_guard<andropkg_gpu::Lock> gpuLock(andropkg_gpu::Mutex());
     // A copy in memory only when someone looks at it: no layer (the Mac), tests, test taps, and
     // the first frame when the runner wants to check it.
     static uint64_t shown = 0;
-    static const bool keepFrames = TestsEnabled() || getenv("ANDROPKG_TEST_TAP") || getenv("ANDROPKG_FRAME_PNG");
+    static const bool keepFrames = TestsLook() || getenv("ANDROPKG_TEST_TAP") || getenv("ANDROPKG_FRAME_PNG");
     static const bool keepFirst = getenv("ANDROPKG_KEEP_FRAME") != nullptr;
     const bool first = shown++ == 0;
     bool readback = !andropkg_gpu::PresentsToLayer() || keepFrames || (first && keepFirst);
@@ -1885,8 +2040,9 @@ void ComposeLocked() {
       if (readback) {
         Present(gScreen.data(), gDisplayW, gDisplayH, gDisplayW * 4);
         if (andropkg_gpu::PresentsToLayer() && !keepFrames) std::vector<uint32_t>().swap(gScreen);
-      } else if (FrameSink sink = first ? gSink.load() : nullptr) {
-        sink(nullptr, gDisplayW, gDisplayH, 0, gSinkCtx);
+      } else {
+        if (FrameSink sink = first ? gSink.load() : nullptr) sink(nullptr, gDisplayW, gDisplayH, 0, gSinkCtx);
+        if (TestsEnabled()) MaybeStartTests();
       }
       return;
     }
@@ -2285,6 +2441,8 @@ void wm_displayDrawn(JNIEnv*, jclass) {
 
 jint wm_deviceRotation(JNIEnv*, jclass) { return gDeviceRotation.load(); }
 
+void wm_setFrameRate(JNIEnv*, jclass, jfloat hz) { andropkg_vsync::SetRate(hz); }
+
 void wm_removeWindow(JNIEnv*, jclass, jint id) {
   andropkg_graphics::LayerRef before;
   std::lock_guard<std::mutex> g(gWmLock);
@@ -2320,6 +2478,7 @@ void andropkg_graphics::RegisterWindowManager(void* jniEnv) {
       {"nativeSetDisplay", "(III)V", reinterpret_cast<void*>(wm_setDisplay)},
       {"nativeDisplayDrawn", "()V", reinterpret_cast<void*>(wm_displayDrawn)},
       {"nativeDeviceRotation", "()I", reinterpret_cast<void*>(wm_deviceRotation)},
+      {"nativeSetFrameRate", "(F)V", reinterpret_cast<void*>(wm_setFrameRate)},
   };
   if (env->RegisterNatives(c, kMethods, sizeof kMethods / sizeof *kMethods) == JNI_OK) {
     done = true;
@@ -2373,12 +2532,16 @@ void ier_finishInputEvent(JNIEnv* env, jclass, jlong ptr, jint seq, jboolean han
   reinterpret_cast<InputReceiver*>(ptr)->Finished(env, seq, handled);
 }
 
+jboolean ier_consumeBatched(JNIEnv* env, jclass, jlong ptr, jlong frame) {
+  return reinterpret_cast<InputReceiver*>(ptr)->Consume(env, frame);
+}
+
 // A touch by one finger, a mouse or a stylus.
 void InjectTouch(TouchEvent e) {
   int action = e.action;
   e.web = gTouchingWeb;
   float x = e.px[0] = e.x, y = e.py[0] = e.y;
-  e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
+  if (e.timeNs == 0) e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
   std::lock_guard<std::mutex> g(gWmLock);
   if (action == 0 /* DOWN */) {
     gTouchTarget = -1;
@@ -2528,7 +2691,7 @@ void InjectStylus(int action, float x, float y, float pressure, float tilt, floa
 // Fingers down now (multi-touch), by id, in the order they went down. Under gWmLock.
 std::vector<std::pair<int, std::pair<float, float>>> gFingers;
 
-void InjectPointer(int action, int id, float x, float y) {
+void InjectPointer(int action, int id, float x, float y, int64_t timeNs) {
   auto find = [&]() {
     for (size_t i = 0; i < gFingers.size(); i++) if (gFingers[i].first == id) return (int)i;
     return -1;
@@ -2549,7 +2712,7 @@ void InjectPointer(int action, int id, float x, float y) {
     } else {
       TouchEvent e;
       e.web = gTouchingWeb;
-      e.timeNs = systemTime(SYSTEM_TIME_MONOTONIC);
+      e.timeNs = timeNs ? timeNs : systemTime(SYSTEM_TIME_MONOTONIC);
       e.pointers = (int)gFingers.size();
       for (int i = 0; i < e.pointers; i++) {
         e.ids[i] = gFingers[i].first;
@@ -2577,6 +2740,7 @@ void InjectPointer(int action, int id, float x, float y) {
   e.action = action;
   e.x = x;
   e.y = y;
+  e.timeNs = timeNs;
   e.ids[0] = id;
   InjectTouch(e);
 }
@@ -2639,6 +2803,7 @@ void PostHostEvent(const TouchEvent& e) {
 void SetHostVisible(bool visible) {
   if (visible) andropkg_gpu::SetVisible(true);
   if (gHostVisible.exchange(visible) != visible && !visible) andropkg_gpu::SetVisible(false);
+  andropkg_vsync::SetVisible(visible);
   TouchEvent e;
   e.kind = TouchEvent::kVisibility;
   e.action = visible ? 1 : 0;
@@ -2771,6 +2936,21 @@ void Swipe(float x, float y, float x2, float y2) {
   InjectTouch(1, x2, y2);
 }
 
+// A finger as a screen tells of it: seen every 1/120 s, which the app hears of a few ms later, now more, now less.
+void Glide(float x, float y, float x2, float y2, int ms) {
+  const int64_t begun = systemTime(SYSTEM_TIME_MONOTONIC), length = ms * int64_t{1000000}, step = 1000000000 / 120;
+  InjectPointer(0, 0, x, y, begun);
+  int i = 0;
+  for (int64_t t = step; t < length; t += step) {
+    const int64_t heard = begun + t + (2 + (++i * 7) % 11) * 1000000LL - systemTime(SYSTEM_TIME_MONOTONIC);
+    if (heard > 0) usleep(static_cast<useconds_t>(heard / 1000));
+    const float part = static_cast<float>(t) / static_cast<float>(length);
+    InjectPointer(2, 0, x + (x2 - x) * part, y + (y2 - y) * part, begun + t);
+  }
+  usleep(20 * 1000);
+  InjectPointer(1, 0, x2, y2);
+}
+
 extern "C" void andropkg_sensor_push(int type, const float* values, int count);
 extern "C" void andropkg_sensor_push_accuracy(int type, const float* values, int count, int accuracy);
 extern "C" void andropkg_media_command(const char* cmd, long long arg);
@@ -2824,6 +3004,7 @@ void RunTestScript(std::string script) {
     size_t sp = cmd.find(' ');
     std::string op = cmd.substr(0, sp), arg = sp == std::string::npos ? "" : cmd.substr(sp + 1);
     float x = 0, y = 0, x2 = 0, y2 = 0;
+    int duration = 0;
     ALOGI("test: %s", cmd.c_str());
     if (op == "wait") {
       usleep(static_cast<useconds_t>(atoi(arg.c_str())) * 1000);
@@ -2848,6 +3029,8 @@ void RunTestScript(std::string script) {
       InjectTouch(1, x, y);
     } else if (op == "swipe" && sscanf(arg.c_str(), "%f,%f,%f,%f", &x, &y, &x2, &y2) == 4) {
       Swipe(x, y, x2, y2);
+    } else if (op == "glide" && sscanf(arg.c_str(), "%f,%f,%f,%f,%d", &x, &y, &x2, &y2, &duration) == 5) {
+      Glide(x, y, x2, y2, duration);
     } else if (op == "pinch" && sscanf(arg.c_str(), "%f,%f,%f,%f", &x, &y, &x2, &y2) == 4) {
       Pinch(x, y, x2, y2);
     } else if (op == "type") {
@@ -3414,10 +3597,14 @@ void RendererProxy::Drawn() {
 // next picture, `delay` ns from now. It is off when the views have asked for one meanwhile.
 void DrawOwnFrame(JNIEnv* env, const std::weak_ptr<RendererProxy>& renderer, WindowSurface* s, uint32_t generation);
 void PostOwnFrame(const RendererRef& p, WindowSurface* s, uint32_t generation, nsecs_t delay) {
-  const nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
-  const nsecs_t vsync = ((now - kVsyncPeriod / 4) / kVsyncPeriod + 1) * kVsyncPeriod + kVsyncPeriod / 4;
   auto draw = [p = std::weak_ptr(p), s, generation](JNIEnv* env) { DrawOwnFrame(env, p, s, generation); };
-  RenderThread::Get().PostAt(std::max(vsync, now + delay), draw);
+  if (delay > andropkg_vsync::Period()) {
+    RenderThread::Get().PostAt(systemTime(SYSTEM_TIME_MONOTONIC) + delay, std::move(draw));
+    return;
+  }
+  andropkg_vsync::AtNext([draw = std::move(draw)](const andropkg_vsync::Tick& t) {
+    RenderThread::Get().PostAt(t.time + t.period / 4, draw);
+  });
 }
 void DrawOwnFrame(JNIEnv* env, const std::weak_ptr<RendererProxy>& renderer, WindowSurface* s, uint32_t generation) {
   Frame frame;
@@ -4375,6 +4562,7 @@ int register_andropkg_window(JNIEnv* env) {
       M("nativeIsValid", "(J)Z", s_isValid),
       M("nativeGetWidth", "(J)I", s_getWidth),
       M("nativeGetHeight", "(J)I", s_getHeight),
+      M("nativeSetFrameRate", "(JFII)I", s_setFrameRate),
       M("nativeGetNextFrameNumber", "(J)J", s_getNextFrameNumber),
       M("nativeGetFromSurfaceControl", "(JJ)J", s_fromSurfaceControl),
       M("nativeCreateFromSurfaceControl", "(J)J", s_createFromSurfaceControl),
@@ -4406,6 +4594,7 @@ int register_andropkg_window(JNIEnv* env) {
   jclass ier = env->FindClass("android/view/InputEventReceiver");
   gInput.dispatchInputEvent = env->GetMethodID(ier, "dispatchInputEvent", "(ILandroid/view/InputEvent;)V");
   gInput.onFocusEvent = env->GetMethodID(ier, "onFocusEvent", "(Z)V");
+  gInput.onBatchedInputEventPending = env->GetMethodID(ier, "onBatchedInputEventPending", "(I)V");
   gInput.offsetLocation = env->GetMethodID(me, "offsetLocation", "(FF)V");
   gInput.obtain = env->GetStaticMethodID(me, "obtain",
       "(JJII[Landroid/view/MotionEvent$PointerProperties;[Landroid/view/MotionEvent$PointerCoords;IIFFIIII)Landroid/view/MotionEvent;");
@@ -4433,6 +4622,7 @@ int register_andropkg_window(JNIEnv* env) {
         ier_init),
       M("nativeDispose", "(J)V", ier_dispose),
       M("nativeFinishInputEvent", "(JIZ)V", ier_finishInputEvent),
+      M("nativeConsumeBatchedInputEvents", "(JJ)Z", ier_consumeBatched),
   };
   REGISTER("android/view/InputEventReceiver", kInputEventReceiver);
   return 0;

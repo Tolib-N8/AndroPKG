@@ -179,6 +179,7 @@ TARGETS = [
                         f"{ANDROPKG}/runtime/graphics/gif_movie.cc",
                         f"{ANDROPKG}/runtime/graphics/pdf_renderer.cc",
                         f"{ANDROPKG}/runtime/graphics/surface_control.cc",
+                        f"{ANDROPKG}/runtime/graphics/vsync.cc",
                         f"{ANDROPKG}/runtime/graphics/ime.cc",
                         f"{ANDROPKG}/runtime/graphics/ndk_graphics.cc",
                         f"{ANDROPKG}/runtime/graphics/hardware_buffer.cc",

@@ -7,7 +7,7 @@ import android.os.IInterface;
 import android.util.Log;
 import android.view.Display;
 import android.view.DisplayCutout;
-import java.lang.reflect.Array;
+import android.view.WindowManager;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -20,7 +20,6 @@ final class DisplayManagerImpl {
     final int naturalWidth = intProp("andropkg.display.width", 1080);
     final int naturalHeight = intProp("andropkg.display.height", 2400);
     final int dpi = intProp("andropkg.display.dpi", 420);
-    final float refreshRate = 60f;
     // System bars: the host's safe area (iOS status bar / Dynamic Island, home indicator), in
     // pixels. Default (macOS dev loop): a 24 dp status bar, no navigation bar. Held sideways, an
     // iPhone has no status bar and a lower home indicator.
@@ -38,6 +37,12 @@ final class DisplayManagerImpl {
     volatile int insetTop = portraitTop, insetBottom = portraitBottom;
     volatile DisplayCutout cutout = cutout();
 
+    // Pictures a second: what the front window wants (0: as many as there are), and what there are.
+    private float wanted;
+    private volatile float refreshRate = HostSettings.hz();
+    private float told = 60;  // to the screen's clock (vsync.h), once there is one
+    private boolean clock;
+
     private final List<Object> callbacks = new ArrayList<>();  // IDisplayManagerCallback
 
     void rotate(int to) {
@@ -49,6 +54,46 @@ final class DisplayManagerImpl {
         insetTop = width > height ? landscapeTop : portraitTop;
         insetBottom = width > height ? landscapeBottom : portraitBottom;
         cutout = cutout();
+    }
+
+    // ---- the refresh rate: 120 Hz with ProMotion, but 60 in low power mode, or if the app wants that
+
+    private static final int MODE_60 = 1, MODE_MOST = 2;
+
+    private static Display.Mode[] modes(int width, int height) {
+        float most = HostSettings.mostHz();
+        if (most <= 60) return new Display.Mode[] {mode(MODE_60, width, height, most)};
+        return new Display.Mode[] {mode(MODE_60, width, height, 60, most), mode(MODE_MOST, width, height, most, 60)};
+    }
+    private static Display.Mode mode(int id, int width, int height, float hz, float... others) {
+        return (Display.Mode) Hidden.newInstance(Display.Mode.class, id, width, height, hz, others, new int[0]);
+    }
+
+    /** The visible windows, the top one last: LayoutParams.preferredDisplayModeId and preferredRefreshRate. */
+    void windows(Iterable<WindowManager.LayoutParams> visible) {
+        float want = 0;
+        for (WindowManager.LayoutParams a : visible) {
+            if (a.preferredDisplayModeId == MODE_60) want = 60;
+            else if (a.preferredDisplayModeId == MODE_MOST) want = HostSettings.mostHz();
+            else if (a.preferredRefreshRate > 0) want = a.preferredRefreshRate;
+        }
+        wanted = want;
+        updateRate();
+    }
+
+    void updateRate() {
+        float hz = wanted > 0 && wanted < 61 ? Math.min(60, HostSettings.hz()) : HostSettings.hz();
+        if (clock && hz != told) WindowManagerImpl.nativeSetFrameRate(told = hz);
+        if (hz == refreshRate) return;
+        refreshRate = hz;
+        changed();
+    }
+
+    /** The first window has a surface: WindowManagerImpl has its natives. */
+    void hasSurface() {
+        if (clock) return;
+        clock = true;
+        updateRate();
     }
 
     /** What an app window can use: the display without the navigation bar and the cutout. */
@@ -133,9 +178,8 @@ final class DisplayManagerImpl {
     public Object getDisplayInfo(int displayId) {
         if (displayId != Display.DEFAULT_DISPLAY) return null;
         Object info = Hidden.newInstance(Hidden.cls("android.view.DisplayInfo"));
-        Object mode = Hidden.newInstance(Display.Mode.class, 1, naturalWidth, naturalHeight, refreshRate);
-        Object modes = Array.newInstance(Display.Mode.class, 1);
-        Array.set(modes, 0, mode);
+        final float hz = refreshRate;
+        Display.Mode[] modes = modes(naturalWidth, naturalHeight);
         set(info, "layerStack", 0);
         set(info, "type", 1 /* Display.TYPE_INTERNAL */);
         set(info, "displayId", Display.DEFAULT_DISPLAY);
@@ -153,9 +197,9 @@ final class DisplayManagerImpl {
         set(info, "rotation", rotation);
         set(info, "displayCutout", cutout);
         set(info, "displayShape", shape());
-        set(info, "modeId", 1);
-        set(info, "defaultModeId", 1);
-        set(info, "renderFrameRate", refreshRate);
+        set(info, "modeId", hz > 60 ? MODE_MOST : MODE_60);
+        set(info, "defaultModeId", modes[modes.length - 1].getModeId());
+        set(info, "renderFrameRate", hz);
         set(info, "supportedModes", modes);
         set(info, "colorMode", 0);
         set(info, "supportedColorModes", new int[] {0});
@@ -165,7 +209,7 @@ final class DisplayManagerImpl {
         set(info, "logicalDensityDpi", dpi);
         set(info, "physicalXDpi", (float) dpi);
         set(info, "physicalYDpi", (float) dpi);
-        set(info, "presentationDeadlineNanos", 1_000_000_000L / 60);
+        set(info, "presentationDeadlineNanos", (long) (1_000_000_000 / hz));
         set(info, "state", Display.STATE_ON);
         set(info, "committedState", Display.STATE_ON);
         set(info, "ownerPackageName", "");

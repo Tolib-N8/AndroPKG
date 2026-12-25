@@ -407,6 +407,7 @@ final class WindowManagerImpl {
                 if (w.sc == null) {
                     w.sc = new SurfaceControl.Builder().setName("andropkg:" + w.attrs.getTitle())
                             .setBufferSize(sw, sh).build();
+                    display.hasSurface();
                     result |= (int) Hidden.getField(Hidden.cls("android.view.WindowManagerGlobal"),
                             "RELAYOUT_RES_FIRST_TIME");
                 }
@@ -577,6 +578,7 @@ final class WindowManagerImpl {
                 if (w.visible) attrs.add(w.attrs);
             }
             PowerImpl.INSTANCE.windows(attrs);
+            display.windows(attrs);
         }
 
         public boolean performHapticFeedback(int constant, boolean always) { return VibratorImpl.INSTANCE.feedback(constant); }
@@ -599,6 +601,9 @@ final class WindowManagerImpl {
 
     /** ... or now, drawn or not. */
     static native void nativeDisplayDrawn();
+
+    /** The display's pictures a second, as many as are wanted. */
+    static native void nativeSetFrameRate(float hz);
 
     /** How the device is held (Surface.ROTATION_*). */
     static native int nativeDeviceRotation();

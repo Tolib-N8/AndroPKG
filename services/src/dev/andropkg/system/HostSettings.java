@@ -20,7 +20,8 @@ import java.util.function.Supplier;
 
 /**
  * What the user has set on the iPhone, as Android's own settings: the languages and the region,
- * the time zone, 12 or 24 hours, dark mode, the size and weight of text. The host tells them when
+ * the time zone, 12 or 24 hours, dark mode, the size and weight of text; and how often its screen
+ * shows another picture, which low power mode changes. The host tells them when
  * it starts the runtime (-Dandropkg.phone) and whenever they change, as "name=value ...": see
  * main.mm. Over them come the app's own choices: its language (LocaleManager) and its night mode
  * (UiModeManager).
@@ -33,6 +34,8 @@ final class HostSettings {
     private static String zone = "GMT";
     private static boolean hour24 = true, night, bold, keyboard;
     private static float fontScale = 1;
+    /** Pictures a second: now, and at most. */
+    private static volatile float hz = 60, mostHz = 60;
 
     private static LocaleList appLocales = LocaleList.getEmptyLocaleList();
     private static int appNight = UiModeManager.MODE_NIGHT_AUTO;  // (follows the phone)
@@ -51,6 +54,11 @@ final class HostSettings {
                 case "night": night = v.equals("1"); break;
                 case "font": fontScale = Float.parseFloat(v); break;
                 case "bold": bold = v.equals("1"); break;
+                case "hz":
+                    String[] rates = v.split("/");
+                    hz = Float.parseFloat(rates[0]);
+                    mostHz = Math.max(hz, Float.parseFloat(rates[rates.length - 1]));
+                    break;
                 case "kbd":
                     keyboard = v.equals("1");
                     InputManagerImpl.INSTANCE.present(InputManagerImpl.KEYBOARD, keyboard);
@@ -103,6 +111,8 @@ final class HostSettings {
     static LocaleList phoneLocales() { return locales; }
     static LocaleList appLocales() { return appLocales; }
     static float fontScale() { return fontScale; }
+    static float hz() { return hz; }
+    static float mostHz() { return mostHz; }
     static String hours() { return hour24 ? "24" : "12"; }
     static int nightMode() { return night ? UiModeManager.MODE_NIGHT_YES : UiModeManager.MODE_NIGHT_NO; }
 
@@ -122,6 +132,7 @@ final class HostSettings {
         boolean oldHours = hour24, oldNight = night, oldBold = bold, oldKeyboard = keyboard;
         float oldFont = fontScale;
         read(settings);
+        WindowManagerImpl.display.updateRate();
         boolean language = !locales.equals(oldLocales), time = !zone.equals(oldZone);
         boolean look = night != oldNight || bold != oldBold || fontScale != oldFont || keyboard != oldKeyboard;
         if (!language && !time && hour24 == oldHours && !look) return;

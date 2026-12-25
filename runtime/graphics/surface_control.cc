@@ -19,6 +19,7 @@
 
 #include "../media/ndk_env.h"
 #include "layers.h"
+#include "vsync.h"
 
 using andropkg_graphics::Layer;
 using andropkg_graphics::LayerRef;
@@ -181,6 +182,9 @@ void tx_flags(JNIEnv*, jclass, jlong t, jlong l, jint flags, jint mask) {
 }
 void tx_alpha(JNIEnv*, jclass, jlong t, jlong l, jfloat a) { T(t)->Set(L(l), &Layer::alpha, a); }
 void tx_cornerRadius(JNIEnv*, jclass, jlong t, jlong l, jfloat r) { T(t)->Set(L(l), &Layer::cornerRadius, r); }
+void tx_frameRate(JNIEnv*, jclass, jlong t, jlong l, jfloat hz, jint compatibility, jint) {
+  T(t)->Set(L(l), &Layer::frameRate, andropkg_graphics::FrameRateVote(hz, compatibility));
+}
 void tx_crop(JNIEnv*, jclass, jlong t, jlong l, jint left, jint top, jint right, jint bottom) {
   SetCrop(T(t), L(l), SkIRect::MakeLTRB(left, top, right, bottom));
 }
@@ -259,6 +263,7 @@ int andropkg_graphics::RegisterSurfaceControl(void* jniEnv) {
       M("nativeSetFlags", "(JJII)V", tx_flags),
       M("nativeSetAlpha", "(JJF)V", tx_alpha),
       M("nativeSetCornerRadius", "(JJF)V", tx_cornerRadius),
+      M("nativeSetFrameRate", "(JJFII)V", tx_frameRate),
       M("nativeSetWindowCrop", "(JJIIII)V", tx_crop),
       M("nativeSetMatrix", "(JJFFFF)V", tx_matrix),
       M("nativeSetScale", "(JJFF)V", tx_scale),
@@ -353,10 +358,11 @@ void ApplyDue() {
 }  // namespace
 
 EXPORT void ASurfaceTransaction_apply(ASurfaceTransaction* t) {
-  constexpr int64_t kFrame = 1000000000 / 60, kMost = 1000000000;
+  constexpr int64_t kMost = 1000000000;
+  const int64_t frame = andropkg_vsync::Period();
   int64_t left = t->presentTime - systemTime(SYSTEM_TIME_MONOTONIC);
   std::unique_lock<std::mutex> g(gLaterLock);
-  if (gLater.empty() && (left < kFrame || left > kMost)) {
+  if (gLater.empty() && (left < frame || left > kMost)) {
     g.unlock();
     andropkg_graphics::Apply(t);
     return;
@@ -364,7 +370,7 @@ EXPORT void ASurfaceTransaction_apply(ASurfaceTransaction* t) {
   bool first = gLater.empty();
   gLater.push_back(std::make_shared<Transaction>());
   gLater.back()->Merge(t);
-  gLater.back()->presentTime -= kFrame / 2;  // (composing takes its time)
+  gLater.back()->presentTime -= frame / 2;  // (composing takes its time)
   g.unlock();
   if (first) ApplyDue();
 }
@@ -435,15 +441,22 @@ EXPORT void ASurfaceTransaction_setBufferAlpha(ASurfaceTransaction* t, ASurfaceC
 }
 EXPORT void ASurfaceTransaction_setDesiredPresentTime(ASurfaceTransaction* t, int64_t time) { t->presentTime = time; }
 
-// The whole picture is composed each time, in sRGB, at the display's own rate.
+EXPORT void ASurfaceTransaction_setFrameRateWithChangeStrategy(ASurfaceTransaction* t, ASurfaceControl* c, float hz,
+                                                               int8_t compatibility, int8_t) {
+  t->Set(c, &Layer::frameRate, andropkg_graphics::FrameRateVote(hz, compatibility));
+}
+EXPORT void ASurfaceTransaction_setFrameRate(ASurfaceTransaction* t, ASurfaceControl* c, float hz, int8_t compatibility) {
+  ASurfaceTransaction_setFrameRateWithChangeStrategy(t, c, hz, compatibility, 0);
+}
+EXPORT void ASurfaceTransaction_clearFrameRate(ASurfaceTransaction* t, ASurfaceControl* c) {
+  t->Set(c, &Layer::frameRate, 0.f);
+}
+
+// The whole picture is composed each time, in sRGB.
 EXPORT void ASurfaceTransaction_setDamageRegion(ASurfaceTransaction*, ASurfaceControl*, const ARect*, uint32_t) {}
 EXPORT void ASurfaceTransaction_setBufferDataSpace(ASurfaceTransaction*, ASurfaceControl*, int) {}
 EXPORT void ASurfaceTransaction_setHdrMetadata_smpte2086(ASurfaceTransaction*, ASurfaceControl*, AHdrMetadata_smpte2086*) {}
 EXPORT void ASurfaceTransaction_setHdrMetadata_cta861_3(ASurfaceTransaction*, ASurfaceControl*, AHdrMetadata_cta861_3*) {}
 EXPORT void ASurfaceTransaction_setExtendedRangeBrightness(ASurfaceTransaction*, ASurfaceControl*, float, float) {}
-EXPORT void ASurfaceTransaction_setFrameRate(ASurfaceTransaction*, ASurfaceControl*, float, int8_t) {}
-EXPORT void ASurfaceTransaction_setFrameRateWithChangeStrategy(ASurfaceTransaction*, ASurfaceControl*, float, int8_t,
-                                                               int8_t) {}
-EXPORT void ASurfaceTransaction_clearFrameRate(ASurfaceTransaction*, ASurfaceControl*) {}
 EXPORT void ASurfaceTransaction_setEnableBackPressure(ASurfaceTransaction*, ASurfaceControl*, bool) {}
 EXPORT void ASurfaceTransaction_setFrameTimeline(ASurfaceTransaction*, int64_t) {}

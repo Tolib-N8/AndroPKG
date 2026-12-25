@@ -1,5 +1,6 @@
 // andropkg: Ganesh on Metal (see gpu_metal.h).
 #include "gpu_metal.h"
+#include "vsync.h"
 
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
@@ -8,7 +9,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <mutex>
 
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColorSpace.h"
@@ -62,6 +65,45 @@ State& S() {
     return st;
   }();
   return *s;
+}
+
+// ANDROPKG_LOG_FRAMES: how evenly frames come on the screen, a line for each second of them: how many
+// came one, two, three or more 120ths of a second after the one before (after 100 ms without any it begins
+// anew), and from their last command to the end of the GPU's work and to the screen, on average and at most.
+void LogFrame(id<CAMetalDrawable> drawable, id<MTLCommandBuffer> last) {
+  static std::mutex lock;
+  static struct {
+    CFTimeInterval begun = 0, before = 0;
+    int frames = 0, after[4] = {};
+    double gpu = 0, gpuMost = 0, screen = 0, screenMost = 0;
+  } log;
+  const CFTimeInterval drawn = CACurrentMediaTime();
+  [last addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+    const double ms = (cb.GPUEndTime - drawn) * 1000;
+    std::lock_guard<std::mutex> g(lock);
+    log.gpu += ms;
+    log.gpuMost = std::max(log.gpuMost, ms);
+  }];
+  [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+    const CFTimeInterval at = d.presentedTime;
+    if (at == 0) return;  // (never shown)
+    std::lock_guard<std::mutex> g(lock);
+    const double ms = (at - drawn) * 1000, since = at - log.before;
+    if (log.frames > 0 && (at - log.begun >= 1 || since > 0.1)) {
+      fprintf(stderr, "andropkg-frames: %d in %.2f s; after 1/2/3/more: %d/%d/%d/%d; GPU %.1f (%.1f) ms, screen %.1f (%.1f) ms\n",
+              log.frames, log.before - log.begun, log.after[0], log.after[1], log.after[2], log.after[3],
+              log.gpu / log.frames, log.gpuMost, log.screen / log.frames, log.screenMost);
+      log = {};
+    }
+    if (log.frames++ == 0) {
+      log.begun = at;
+    } else {
+      log.after[std::clamp(static_cast<int>(since * 120 + 0.5), 1, 4) - 1]++;
+    }
+    log.before = at;
+    log.screen += ms;
+    log.screenMost = std::max(log.screenMost, ms);
+  }];
 }
 
 }  // namespace
@@ -142,12 +184,17 @@ void EndFrame(uint32_t* readback) {
   if (!s.frame) return;
   // All pending work, not just the frame's: window surfaces' copy-on-write copies and their
   // old textures only go once the work referencing them is submitted.
+  // (This is where Skia takes the drawable, and waits if the screen has all three.)
+  const CFTimeInterval begun = CACurrentMediaTime();
   s.context->flushAndSubmit();
+  if ((CACurrentMediaTime() - begun) * 2e9 > andropkg_vsync::Period()) andropkg_vsync::ScreenFull();
   if (s.drawable != nullptr) {
     id<CAMetalDrawable> drawable = (__bridge_transfer id<CAMetalDrawable>)s.drawable;  // balances Skia's retain
     s.drawable = nullptr;
     id<MTLCommandBuffer> cb = [s.queue commandBuffer];
     [cb presentDrawable:drawable];
+    static const bool logFrames = getenv("ANDROPKG_LOG_FRAMES") != nullptr;
+    if (logFrames) LogFrame(drawable, cb);
     [cb commit];
   }
   if (s.frame != s.offscreen) s.frame.reset();

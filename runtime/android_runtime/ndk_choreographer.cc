@@ -1,5 +1,5 @@
 // andropkg: the NDK's AChoreographer (libandroid): frame callbacks on the calling thread's
-// Looper, in step with the framework's Choreographer (window_jni.cc: the same 60 Hz grid).
+// Looper, in step with the framework's Choreographer: both go by the screen's clock (vsync.h).
 // Game engines pace their own render threads with it (Swappy, Unity, Unreal).
 #include "bionic_availability.h"
 #include <android/choreographer.h>
@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <mutex>
 #include <vector>
+
+#include "../graphics/vsync.h"
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
 
@@ -23,11 +25,14 @@ struct AChoreographerFrameCallbackData {
 
 namespace {
 
-constexpr nsecs_t kVsyncPeriod = 1000000000LL / 60;  // window_jni.cc
-
 class Choreographer : public android::MessageHandler {
  public:
   explicit Choreographer(sp<Looper> looper) : looper_(std::move(looper)) {}
+  void onFirstRef() override {
+    andropkg_vsync::OnRate([me = android::wp<Choreographer>(this)](int64_t) {
+      if (sp<Choreographer> c = me.promote()) c->looper_->sendMessage(c, android::Message(kRefresh));
+    });
+  }
 
   struct Callback {
     AChoreographer_frameCallback fn;
@@ -48,12 +53,12 @@ class Choreographer : public android::MessageHandler {
   struct Refresh {
     AChoreographer_refreshRateCallback fn;
     void* data;
-    bool told;
+    int64_t told;  // the period
   };
   void Watch(AChoreographer_refreshRateCallback fn, void* data) {
     std::lock_guard<std::mutex> l(lock_);
     for (const Refresh& r : refresh_) if (r.fn == fn && r.data == data) return;
-    refresh_.push_back({fn, data, false});
+    refresh_.push_back({fn, data, 0});
     looper_->sendMessage(this, android::Message(kRefresh));
   }
   void Unwatch(AChoreographer_refreshRateCallback fn, void* data) {
@@ -64,20 +69,30 @@ class Choreographer : public android::MessageHandler {
   }
 
   void handleMessage(const android::Message& m) override {
-    if (m.what == kRefresh) {  // a new listener hears the rate once: it never changes here
+    if (m.what == kRefresh) {  // a new listener hears the rate, and all when it is another one
+      const int64_t period = andropkg_vsync::Period();
       std::vector<Refresh> tell;
       {
         std::lock_guard<std::mutex> l(lock_);
-        for (Refresh& r : refresh_) if (!r.told) r.told = true, tell.push_back(r);
+        for (Refresh& r : refresh_) if (std::exchange(r.told, period) != period) tell.push_back(r);
       }
-      for (const Refresh& r : tell) r.fn(kVsyncPeriod, r.data);
+      for (const Refresh& r : tell) r.fn(period, r.data);
+      return;
+    }
+    if (m.what == kDue) {
+      std::lock_guard<std::mutex> l(lock_);
+      later_ = 0;
+      if (!callbacks_.empty()) ScheduleLocked();
       return;
     }
     std::vector<Callback> now;
+    nsecs_t late, period;
     {
       std::lock_guard<std::mutex> l(lock_);
-      scheduled_ = 0;
-      nsecs_t t = systemTime(SYSTEM_TIME_MONOTONIC);
+      scheduled_ = false;
+      const nsecs_t t = systemTime(SYSTEM_TIME_MONOTONIC);
+      late = t - tick_.time;
+      period = tick_.period;
       auto later = std::stable_partition(callbacks_.begin(), callbacks_.end(),
                                          [&](const Callback& c) { return c.due <= t; });
       now.assign(callbacks_.begin(), later);
@@ -86,7 +101,7 @@ class Choreographer : public android::MessageHandler {
     }
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);  // the clock an app compares it with (System.nanoTime)
-    AChoreographerFrameCallbackData d{ts.tv_sec * 1000000000LL + ts.tv_nsec, kVsyncPeriod, ++frame_};
+    AChoreographerFrameCallbackData d{ts.tv_sec * 1000000000LL + ts.tv_nsec - late, period, ++frame_};
     for (const Callback& c : now) {
       if (c.vsync) c.vsync(&d, c.data);
       else if (c.fn64) c.fn64(d.frame_time, c.data);
@@ -95,24 +110,37 @@ class Choreographer : public android::MessageHandler {
   }
 
  private:
-  enum { kFrame, kRefresh };
+  enum { kFrame, kRefresh, kDue };
 
   // The tick after the earliest callback's time.
   void ScheduleLocked() {
+    if (scheduled_) return;
     nsecs_t due = callbacks_.front().due;
     for (const Callback& c : callbacks_) due = std::min(due, c.due);
-    nsecs_t at = (std::max(due, systemTime(SYSTEM_TIME_MONOTONIC)) / kVsyncPeriod + 1) * kVsyncPeriod;
-    if (scheduled_ != 0 && scheduled_ <= at) return;
-    if (scheduled_ != 0) looper_->removeMessages(this, kFrame);
-    scheduled_ = at;
-    looper_->sendMessageAtTime(at, this, android::Message(kFrame));
+    if (due > systemTime(SYSTEM_TIME_MONOTONIC)) {
+      if (later_ != 0 && later_ <= due) return;
+      if (later_ != 0) looper_->removeMessages(this, kDue);
+      later_ = due;
+      looper_->sendMessageAtTime(due, this, android::Message(kDue));
+      return;
+    }
+    scheduled_ = true;
+    andropkg_vsync::AtNext([me = sp<Choreographer>(this)](const andropkg_vsync::Tick& t) {
+      {
+        std::lock_guard<std::mutex> l(me->lock_);
+        me->tick_ = t;
+      }
+      me->looper_->sendMessage(me, android::Message(kFrame));
+    });
   }
 
   sp<Looper> looper_;
   std::mutex lock_;
   std::vector<Callback> callbacks_;
   std::vector<Refresh> refresh_;
-  nsecs_t scheduled_ = 0;
+  bool scheduled_ = false;  // for the next tick
+  nsecs_t later_ = 0;       // when to ask for one
+  andropkg_vsync::Tick tick_ = {};
   int64_t frame_ = 0;
 };
 

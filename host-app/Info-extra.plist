@@ -7,6 +7,9 @@
 	     the Files app. (Xcode does not generate this key from INFOPLIST_KEY_UIFileSharingEnabled.) -->
 	<key>UIFileSharingEnabled</key>
 	<true/>
+	<!-- Up to 120 pictures a second on an iPhone with ProMotion (without it, iOS keeps to 60). -->
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<!-- Asked when an Android app asks for its CAMERA permission, or opens the camera. -->
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>The Android app wants to use Bluetooth devices around you.</string>

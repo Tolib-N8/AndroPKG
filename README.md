@@ -49,7 +49,7 @@ ART starts, and uses the memory of a native app.
 |---|---|
 | **Runtime** | Android 14 ART + libcore on iOS. Machine code compiled ahead of time (dex2oat), nterp assembly interpreter for the rest, a boot image of the framework, concurrent copying GC with read barriers, JNI, threads, ICU, tzdata. |
 | **Framework** | `framework.jar` and `framework-res` in one process. Activities, fragments, services, broadcasts, content providers, settings, accounts, keystore, notifications. |
-| **UI** | Views and Jetpack Compose. Multi-touch with batched history, the iOS keyboard as the input method (autocorrection, dictation, marked text, password and number fields, windows that make room for it), hardware keyboards, mice and trackpads, Apple Pencil, game controllers, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur, RenderScript's built-in kernels. |
+| **UI** | Views and Jetpack Compose. Up to 120 frames a second on iPhones with ProMotion. Multi-touch, resampled to the time of each frame, the iOS keyboard as the input method (autocorrection, dictation, marked text, password and number fields, windows that make room for it), hardware keyboards, mice and trackpads, Apple Pencil, game controllers, dialogs and popups, multi-window composition, `RenderNode`, `RenderEffect` blur, RenderScript's built-in kernels. |
 | **Graphics** | Views record display lists (`RenderNode`), and hwui plays what changed through **Skia Ganesh on Metal**, double-buffered per window, into a `CAMetalLayer`: elevation shadows, outlines, ripples, animated vectors and images, hardware layers. GLES 2/3 for NDK and `GLSurfaceView` (with ETC1), frames shown without a copy in memory. `SurfaceView`, `TextureView`, `SurfaceControl` layers, `SurfaceTexture` as an external texture, and `HardwareBuffer`s as EGL images. |
 | **Native code** | Unmodified NDK `.so` files: ELF in Mach-O, bionic ABI on Darwin, TLS, Linux system calls and signals (Go, Unity, Mono), libraries built for 4 KB pages relaid out for 16 KB pages. The NDK's media and camera libraries (`AMediaCodec`, `AImageReader`, `ACameraManager`, ...) on the same codecs and cameras as Java's. |
 | **Media** | `MediaCodec`:<br>• AAC (LC to xHE), MP3, Opus, Vorbis, FLAC, ALAC, Dolby (AC-3, E-AC-3), G.711.<br>• **H.264 and HEVC, and VP9 and AV1 where the chip has them, through VideoToolbox**, zero-copy to the GPU.<br>• Encoders: H.264, HEVC, AAC, Opus.<br><br>`MediaExtractor` for MP4 (also in fragments), WebM/Matroska, Ogg, MP3, AAC, AMR, FLAC and WAV, from files, the app's own sources and the network, piece by piece; `MediaPlayer`/`VideoView` for all of these.<br><br>**Recording:** `AudioRecord`, `MediaRecorder` and `MediaMuxer` (MP4, 3GP, Ogg).<br><br>AudioTrack, AAudio and OpenSL ES on Core Audio, with audio effects, audio focus, calls, headphones and the volume.<br><br>ExoPlayer/Media3 work.<br><br>**Camera2** and the old `Camera` API on AVCaptureSession: previews (also as OpenGL textures), YUV analysis, photos. |
@@ -74,8 +74,8 @@ ART starts, and uses the memory of a native app.
 - **From F-Droid**, compiled, on an iPhone 16 Pro: AntennaPod, NewPipe, Feeder, Loop Habit Tracker, Shattered Pixel Dungeon and
   Mindustry; Element up to its sign-in.
 
-A corpus of 54 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
-media, video, camera, recording, system intents, notifications, settings, the network, downloads, service discovery, Bluetooth, contacts, calendars, speech, printing, NDK, signals, GLES, WebView and GPU memory, and one of them calls every getter of the Android SDK. It runs on every change.
+A corpus of 55 test apps (`tests/apps/`) covers lifecycle, widgets, input, the keyboard, multi-touch, multi-window, storage,
+media, video, camera, recording, refresh rates, system intents, notifications, settings, the network, downloads, service discovery, Bluetooth, contacts, calendars, speech, printing, NDK, signals, GLES, WebView and GPU memory, and one of them calls every getter of the Android SDK. It runs on every change.
 
 ## How it works
 
@@ -140,6 +140,16 @@ Some of the less obvious pieces:
     address at which iOS loaded it. That takes 2 ms.
   - The same image fits the iPhone and the Mac. Without it, or if it doesn't match the jars, the
     framework's classes are loaded one by one, as before.
+- **The screen's own clock.**
+  - Everything that draws frame by frame waits for the same tick: `Choreographer`, the NDK's, the
+    render thread's own animations, and games in `eglSwapBuffers`. On the iPhone the tick is the
+    screen's (`CADisplayLink`), 120 times a second with ProMotion, and it stops when nobody waits for a
+    frame. In the background a timer takes over, because Android's clock never stops.
+  - Apps see a display with modes of 60 and 120 Hz. It changes to 60 in low power mode, and when the
+    app wants that: for its window, or with `Surface.setFrameRate`.
+  - A finger's moves are collected until the frame, and its place is worked out for the time of the
+    frame, as Android does it. How far back that time lies follows how late touches come. So a list
+    moves evenly however touches and frames fall.
 - **nterp on Mach-O.**
   - ART's assembly interpreter is generated from its templates and ported from ELF/GNU-as to
     Apple's assembler at build time (`tools/nterp_macho.py`).
@@ -183,6 +193,17 @@ From the start of ART to an app's first frame (compiled apps, medians of a few s
 | Shattered Pixel Dungeon | 0.37 s | **0.33 s** |
 
 The first start after an installation takes 0.3 to 0.9 s.
+
+Frames, with the screen at 120 Hz and held at 60 (compiled apps; the frames come evenly at both):
+
+| | 60 Hz | 120 Hz |
+|---|---|---|
+| Shattered Pixel Dungeon: from drawing a frame to the screen | 31 ms | **15 ms** |
+| ... the processor's power for it | 0.03 W | 0.06 W |
+| Scrolling a list: the processor's power for it | 0.02 W | 0.05 W |
+| The GPU's part of a frame | 1.5 to 2.7 ms | 1.5 to 2.7 ms |
+
+While nothing moves, no frames are drawn and the clock stands still.
 
 A small app uses about 150 MB of memory, and 75 MB in the background.
 
@@ -248,7 +269,10 @@ scripts/package-ipa.sh --version 1.0
 | `ANDROPKG_RENDER_SCALE=3` | Render at native resolution. |
 | `ANDROPKG_LOG_THROWS=<lines>` | Log every thrown exception, with stack depth `<lines>`. |
 | `ANDROPKG_LOG_MEDIA=1` | Trace MediaCodec, MediaExtractor and MediaPlayer. |
-| `ANDROPKG_LOG_MEMORY=1` | Log the app footprint, what it consists of, and GPU memory. |
+| `ANDROPKG_LOG_MEMORY=1` | Log the app footprint, what it consists of, GPU memory, and the load of the processor. |
+| `ANDROPKG_LOG_FRAMES=1` | Log how evenly frames come on the screen, and what a game's frames are spent on (iPhone). |
+| `ANDROPKG_HZ=60` | Hold a 120 Hz screen at 60, to compare. |
+| `ANDROPKG_NO_RESAMPLING=1` | Give apps a finger's moves as they come, not as of the time of the frame. |
 | `ANDROPKG_LOG_RENDERNODES=1` | Dump the RenderNode trees drawn by software canvases. |
 | `ANDROPKG_NO_VDEX_CACHE=1` | Use the verification caches read-only (`=2`: not at all). |
 | `ANDROPKG_NO_PREVERIFY=1` | Build without verifying classes ahead of time. |
@@ -295,6 +319,7 @@ The full list with milestones is in [**docs/ROADMAP.md**](docs/ROADMAP.md). In s
     itself, the first time they open;
   - ✅ memory that goes back to iOS when it asks for it;
   - ✅ a boot image: the framework's classes ready to use, a small app's first frame after 0.17 s;
+  - ✅ 120 frames a second on iPhones with ProMotion, for apps and games, and touches in step with them;
   - ⏳ the same for the classes of the app itself.
 - 🔄 **Real apps:**
   - ✅ iOS's side of Android's services: notifications, camera, recording, contacts, calendars, Bluetooth LE,
