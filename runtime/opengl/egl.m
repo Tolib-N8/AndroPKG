@@ -77,6 +77,7 @@ static struct {
     void (*setTimestamp)(void *, int64_t);
     bool (*isConsumer)(void *), (*keepsAlpha)(void *), (*takesFrames)(void *);
     void (*postFrame)(void *, void *);
+    int64_t (*pace)(int64_t, int);  // the screen's clock (vsync.h)
 } W;
 static void *g_gl;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
@@ -91,6 +92,7 @@ static void init_once(void) {
     W.keepsAlpha = dlsym(RTLD_DEFAULT, "andropkg_window_keeps_alpha");
     W.takesFrames = dlsym(RTLD_DEFAULT, "andropkg_window_takes_gl_frames");
     W.postFrame = dlsym(RTLD_DEFAULT, "andropkg_window_post_gl_frame");
+    W.pace = dlsym(RTLD_DEFAULT, "andropkg_vsync_pace");
     g_gl = dlopen(GL_FRAMEWORK, RTLD_NOW | RTLD_GLOBAL);
     if (!g_gl) ndk_log(NDK_LOG_ERROR, "GLES: %s", dlerror());
 }
@@ -177,7 +179,7 @@ typedef struct Surface {
     GLuint fbo, color, depth;
     int interval;
     bool consumer;  // an ImageReader's or an encoder's: no display to wait for
-    uint64_t next_frame_ns;
+    int64_t shown;  // the last frame, by the screen's clock
     uint8_t *readback;
     size_t readback_size;
 } Surface;
@@ -641,12 +643,6 @@ NDK_EXPORT EGLSurface bionic_eglGetCurrentSurface(EGLint which) {
     return s ? (EGLSurface)s : EGL_NO_SURFACE;
 }
 
-static uint64_t now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
 // Reads the surface back into its window (bottom-up rows).
 static void present(Surface *s) {
     size_t row = (size_t)s->w * 4, need = row * (size_t)s->h;
@@ -801,13 +797,41 @@ static bool share(Surface *s) {
 static bool share(Surface *s) { return false; }
 #endif
 
+// ANDROPKG_LOG_FRAMES: what a second's frames are spent on, on average and at most: the app's own work,
+// handing the frame over, the wait for the screen.
+static void log_swap(uint64_t begun, uint64_t shared) {
+    static __thread uint64_t since, before, sum[3], most[3];
+    static __thread int frames;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t took[3] = {before ? begun - before : 0, shared - begun, now - shared};
+    before = now;
+    if (!since) since = now;
+    for (int i = 0; i < 3; i++) {
+        sum[i] += took[i];
+        if (took[i] > most[i]) most[i] = took[i];
+    }
+    frames++;
+    if (now - since < 1000000000ull) return;
+    fprintf(stderr, "andropkg-gl: %d frames in %.2f s; app %.1f (%.1f) ms, swap %.1f (%.1f) ms, wait %.1f (%.1f) ms\n", frames,
+            (now - since) / 1e9, sum[0] / 1e6 / frames, most[0] / 1e6, sum[1] / 1e6 / frames, most[1] / 1e6,
+            sum[2] / 1e6 / frames, most[2] / 1e6);
+    since = now;
+    frames = 0;
+    memset(sum, 0, sizeof sum);
+    memset(most, 0, sizeof most);
+}
+
 NDK_EXPORT EGLBoolean bionic_eglSwapBuffers(EGLDisplay d, EGLSurface surface) {
     if (!dpy_ok(d)) return EGL_FALSE;
     Surface *s = (Surface *)surface;
     if (!s) return fail(EGL_BAD_SURFACE);
     if (!t_ctx || s != t_draw) return fail(EGL_BAD_SURFACE);
     if (!s->window) return EGL_TRUE;  // pbuffer, or a window already destroyed
+    static int log_frames = -1;
+    if (log_frames < 0) log_frames = getenv("ANDROPKG_LOG_FRAMES") != NULL;
+    uint64_t begun = log_frames ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0, shared = begun;
     if (s->fbo && !share(s)) present(s);
+    if (log_frames) shared = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     // The window may have been resized: the next frame is drawn at its new size.
     int nw = W.getWidth(s->window), nh = W.getHeight(s->window);
     if (nw != s->w || nh != s->h) {
@@ -818,17 +842,9 @@ NDK_EXPORT EGLBoolean bionic_eglSwapBuffers(EGLDisplay d, EGLSurface surface) {
         ensure_fbo(s);
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
     }
-    // Pace to the display (60 Hz) like a real swap chain: games loop on eglSwapBuffers.
-    if (s->interval > 0 && !s->consumer) {
-        uint64_t period = 16666667ull * (uint64_t)s->interval, now = now_ns();
-        if (s->next_frame_ns > now) {
-            uint64_t wait = s->next_frame_ns - now;
-            struct timespec ts = {(time_t)(wait / 1000000000ull), (long)(wait % 1000000000ull)};
-            nanosleep(&ts, NULL);
-            now = s->next_frame_ns;
-        }
-        s->next_frame_ns = (s->next_frame_ns && now - s->next_frame_ns < period ? s->next_frame_ns : now) + period;
-    }
+    // Pace to the display like a real swap chain: games loop on eglSwapBuffers.
+    if (s->interval > 0 && !s->consumer && W.pace) s->shown = W.pace(s->shown, s->interval);
+    if (log_frames) log_swap(begun, shared);
     return EGL_TRUE;
 }
 NDK_EXPORT EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d, EGLSurface s, const EGLint *r, EGLint n) {

@@ -142,7 +142,10 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
 - ✅ libffi closures without JIT (JNA, Element's Matrix crypto): the converter redirects an
   image's `ffi_closure_alloc`/`ffi_closure_free` to an allocator whose trampolines are
   pre-signed, and replaces reads of `CTR_EL0` (forbidden on Apple) with a constant.
-- ✅ Multi-touch: pointer down/up, moves with every finger, batched history.
+- ✅ Multi-touch: pointer down/up, moves with every finger, batched history. Moves come once a frame,
+  resampled to its time (Android's `InputConsumer`), with the times and the places in between that iOS
+  gives. In a test, a finger that glides evenly moves as evenly from frame to frame at 120 Hz though
+  its touches come 2 to 12 ms late; without this, its speed is off by 90 %.
 - ✅ JobScheduler: apps' background work (WorkManager) runs, as Yandex Music's library sync.
 - ✅ Video decoders hold back input when their output piles up (no runaway memory).
 - ✅ Hardware keyboards (typing in the user's layout, shortcuts with ⌘ as Ctrl, focus by Tab and
@@ -301,7 +304,7 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
   - ✅ Third-party code tried with it: D8, Google's dexer, gives the same output as on a computer,
     10 times faster than interpreted. Seven apps from F-Droid (AntennaPod, NewPipe, Feeder, Loop
     Habit Tracker, Shattered Pixel Dungeon, Mindustry, Element) run compiled on the Mac and on the
-    iPhone: first frame after 0.3 to 1.9 s, the games at 60 frames a second.
+    iPhone: first frame after 0.3 to 1.9 s.
 - ✅ **A boot image** (`scripts/boot-image.sh`): the framework's classes, methods, strings and
   objects as they are after loading, 21 MB that the start maps instead of making them anew.
   - ✅ It holds data only, at a fixed address in the reference arena; the machine code stays in its
@@ -312,6 +315,16 @@ Real apps drive this work. Each app's failures turn into general fixes and regre
     again and again, and counting network traffic on the main thread). The first start after an
     installation: 0.3 to 0.5 s instead of 1.0.
   - ⏳ App images: the same for an app's own classes, 1,000 in a small app.
+- ✅ **120 Hz** (ProMotion). One clock for `Choreographer`, `AChoreographer`, the render thread and
+  `eglSwapBuffers` (`runtime/graphics/vsync.cc`), which on the iPhone is the screen's, through a
+  `CADisplayLink` that stops when nobody waits for a frame.
+  - ✅ On an iPhone 16 Pro a scrolled list, Shattered Pixel Dungeon and Mindustry show 120 frames a
+    second, each 8.3 ms after the one before. The processor's load stays small: 0.05 W for the list
+    (0.02 at 60 Hz), 0.06 for the game (0.03).
+  - ✅ Games draw a frame when the last one is shown, not when the screen's queue has room: 15 ms from
+    there to the screen, 31 at 60 Hz.
+  - ✅ Apps see the modes 60 and 120 Hz, and choose with `preferredRefreshRate`,
+    `preferredDisplayModeId` or `setFrameRate`; low power mode is 60, and they are told.
 - ✅ **A hardware renderer.** Views record what they draw into display lists once; a frame plays
   them on the GPU and draws only what changed: elevation shadows, outlines, reveals, ripples and
   animated vectors, hardware layers, animated images, frame callbacks and metrics. Drawing a

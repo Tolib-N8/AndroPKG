@@ -53,7 +53,7 @@ static bool GpuRendering() {
   return on;
 }
 static void (*g_inject_touch)(int action, float x, float y);
-static void (*g_inject_pointer)(int action, int id, float x, float y);  // multi-touch
+static void (*g_inject_pointer)(int action, int id, float x, float y, int64_t time);  // multi-touch
 static void (*g_inject_key)(int action, int keycode);
 static void* (*g_web_at)(float x, float y);  // the web page there, below the frame (runtime/graphics/web_layers.h)
 static void (*g_touching_web)(void* view);
@@ -104,7 +104,17 @@ static UIGestureRecognizer* g_back;  // (edgeSwipe:)
   CGPoint p = [self pixels:[t locationInView:self]];
   float x = static_cast<float>(p.x), y = static_cast<float>(p.y);
   if (g_inject_pointer) {
-    g_inject_pointer(action, finger.intValue, x, y);
+    // The screen feels for a finger more often than it tells the app: those places too, for as long as
+    // there is one finger (with more, each of them would have its own times).
+    if (action == 2 && _fingers.count == 1) {
+      for (UITouch* c in [event coalescedTouchesForTouch:t]) {
+        if (c.timestamp >= t.timestamp) continue;
+        CGPoint q = [self pixels:[c locationInView:self]];
+        g_inject_pointer(2, finger.intValue, static_cast<float>(q.x), static_cast<float>(q.y),
+                         static_cast<int64_t>(c.timestamp * 1e9));
+      }
+    }
+    g_inject_pointer(action, finger.intValue, x, y, static_cast<int64_t>(t.timestamp * 1e9));
   } else if (g_inject_touch && finger.intValue == 0) {
     g_inject_touch(action, x, y);
   }
@@ -388,11 +398,16 @@ static NSString* PhoneSettings() {
   // Text sizes as Android's: 1 is iOS's default, up to 2 with the accessibility sizes.
   CGFloat body = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledValueForValue:100
                                                               compatibleWithTraitCollection:t] / 100;
-  return [NSString stringWithFormat:@"locales=%@ zone=%@ hour24=%d night=%d font=%.2f bold=%d%@",
+  // (Low power mode shows 60 pictures a second. ANDROPKG_HZ: to compare.)
+  NSInteger most = UIScreen.mainScreen.maximumFramesPerSecond, hz = most;
+  if (NSProcessInfo.processInfo.lowPowerModeEnabled) hz = MIN(hz, 60);
+  if (const char* test = getenv("ANDROPKG_HZ")) hz = MIN(MAX(atoi(test), 30), most);
+  return [NSString stringWithFormat:@"locales=%@ zone=%@ hour24=%d night=%d font=%.2f bold=%d hz=%ld/%ld%@",
                                     [locales componentsJoinedByString:@","], NSTimeZone.systemTimeZone.name,
                                     [hours rangeOfString:@"a"].location == NSNotFound,
                                     t.userInterfaceStyle == UIUserInterfaceStyleDark, MIN(MAX(body, 0.85), 2.0),
-                                    t.legibilityWeight == UILegibilityWeightBold, AndropkgInputSettings()];
+                                    t.legibilityWeight == UILegibilityWeightBold, static_cast<long>(hz),
+                                    static_cast<long>(most), AndropkgInputSettings()];
 }
 
 static void PhoneChanged() {
@@ -443,13 +458,56 @@ static void WatchPhone(UIViewController* vc) {
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) PhoneChanged();
   };
   for (NSNotificationName n in @[ NSCurrentLocaleDidChangeNotification, NSSystemTimeZoneDidChangeNotification,
-                                  UIApplicationDidBecomeActiveNotification ]) {
+                                  NSProcessInfoPowerStateDidChangeNotification, UIApplicationDidBecomeActiveNotification ]) {
     [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(NSNotification*) { changed(); }];
   }
   [vc registerForTraitChanges:@[ UITraitUserInterfaceStyle.class, UITraitPreferredContentSizeCategory.class,
                                  UITraitLegibilityWeight.class ]
                   withHandler:^(id<UITraitEnvironment>, UITraitCollection*) { changed(); }];
+}
+
+// The screen's clock for the runtime (runtime/graphics/vsync.h): it ticks while an app waits for its
+// next frame, on a thread of its own, since the main one has views and web pages to see to.
+@interface ScreenClock : NSObject
+@end
+static bool (*g_vsync)(int64_t time, int64_t period);
+static CADisplayLink* g_screen_link;
+static CFRunLoopRef g_screen_loop;
+@implementation ScreenClock
+- (void)tick:(CADisplayLink*)link {
+  const CFTimeInterval period = link.targetTimestamp - link.timestamp;
+  if (!g_vsync(static_cast<int64_t>(link.timestamp * 1e9), static_cast<int64_t>(period * 1e9))) link.paused = YES;
+}
+- (void)run:(dispatch_semaphore_t)ready {
+  g_screen_loop = CFRunLoopGetCurrent();
+  g_screen_link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+  g_screen_link.paused = YES;
+  [g_screen_link addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
+  dispatch_semaphore_signal(ready);
+  CFRunLoopRun();
+}
+@end
+
+static void RunScreen(float hz) {  // (any thread)
+  CFRunLoopPerformBlock(g_screen_loop, kCFRunLoopDefaultMode, ^{
+    g_screen_link.preferredFrameRateRange = CAFrameRateRangeMake(hz > 60 ? 80 : MIN(hz, 30), hz, hz);
+    g_screen_link.paused = NO;
+  });
+  CFRunLoopWakeUp(g_screen_loop);
+}
+
+static void InstallScreenClock() {
+  auto set = Runtime<void (*)(void (*)(float))>("andropkg_set_vsync_source");
+  g_vsync = Runtime<bool (*)(int64_t, int64_t)>("andropkg_vsync_tick");
+  if (!set || !g_vsync || getenv("ANDROPKG_NO_SCREEN_CLOCK")) return;
+  dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+  NSThread* t = [[NSThread alloc] initWithTarget:[ScreenClock new] selector:@selector(run:) object:ready];
+  t.name = @"screen clock";
+  t.qualityOfService = NSQualityOfServiceUserInteractive;
+  [t start];
+  dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+  set(RunScreen);
 }
 
 static void DeviceTurned() {  // (main thread; again when the runtime is there)
@@ -567,11 +625,12 @@ static int RunDex(NSString* dex_path, const char* main_class, const std::vector<
     }
   }
   g_inject_touch = Runtime<void (*)(int, float, float)>("andropkg_inject_touch");
-  g_inject_pointer = Runtime<void (*)(int, int, float, float)>("andropkg_inject_pointer");
+  g_inject_pointer = Runtime<void (*)(int, int, float, float, int64_t)>("andropkg_inject_pointer_at");
   g_inject_key = Runtime<void (*)(int, int)>("andropkg_inject_key");
   g_web_at = Runtime<void* (*)(float, float)>("andropkg_web_at");
   g_touching_web = Runtime<void (*)(void*)>("andropkg_touching_web");
 
+  InstallScreenClock();
   InstallSensors();
   InstallRotation();
   dispatch_async(dispatch_get_main_queue(), ^{ AndropkgWatchInputDevices(^{ PhoneChanged(); }); });
@@ -972,7 +1031,7 @@ static NSString* MemoryByKind() {
   g_inset_bottom = static_cast<int>(safe.bottom * scale);
   g_landscape_bottom = safe.bottom > 0 ? static_cast<int>(21 * scale) : 0;
   g_cutout = safe.top > 24 ? g_inset_top : 0;
-  if (getenv("ANDROPKG_LOG_MEMORY")) {  // the app's footprint (what jetsam counts) every 2 s
+  if (getenv("ANDROPKG_LOG_MEMORY")) {  // the app's footprint (what jetsam counts) every 2 s, and its load
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 10);
@@ -984,6 +1043,24 @@ static NSString* MemoryByKind() {
                                        vm.phys_footprint >> 20,
                                        static_cast<unsigned long long>(os_proc_available_memory()) >> 20,
                                        vm.ledger_tag_graphics_footprint >> 20, MemoryByKind()]);
+      }
+      static CFTimeInterval before = 0;
+      static double cpu_before = 0, energy_before = 0;
+      task_power_info_v2_data_t power = {};
+      rusage used = {};
+      count = TASK_POWER_INFO_V2_COUNT;
+      getrusage(RUSAGE_SELF, &used);
+      if (task_info(mach_task_self(), TASK_POWER_INFO_V2, reinterpret_cast<task_info_t>(&power), &count) == KERN_SUCCESS) {
+        const CFTimeInterval now = CACurrentMediaTime();
+        const double cpu = used.ru_utime.tv_sec + used.ru_stime.tv_sec + (used.ru_utime.tv_usec + used.ru_stime.tv_usec) / 1e6;
+        const double energy = power.task_energy / 1e9;  // (the CPU's, in joules)
+        if (before) {
+          Log([NSString stringWithFormat:@"load: CPU %.0f %% of a core, %.0f mW", (cpu - cpu_before) / (now - before) * 100,
+                                         (energy - energy_before) / (now - before) * 1000]);
+        }
+        before = now;
+        cpu_before = cpu;
+        energy_before = energy;
       }
     });
     dispatch_resume(timer);

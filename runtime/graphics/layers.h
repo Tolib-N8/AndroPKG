@@ -35,6 +35,7 @@ struct Layer {
   int z = 0;
   float x = 0, y = 0, matrix[4] = {1, 0, 0, 1};  // (x', y') = (m0 x + m1 y, m2 x + m3 y), then moved
   float alpha = 1, cornerRadius = 0;
+  float frameRate = 0;  // that it asks the display for (setFrameRate; 0: whatever it has)
   bool hidden = false, opaque = false, cropped = false;
   SkIRect crop = SkIRect::MakeEmpty();  // in its own coordinates
   bool placed = false;                  // the picture (of any size) is drawn over `destination`
@@ -107,6 +108,10 @@ struct Transaction {
   void Clear();
   ~Transaction() { Clear(); }
 };
+
+// ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_*: a film's rate (FIXED_SOURCE) is not the display's to
+// have, its pictures come when they are due.
+inline float FrameRateVote(float hz, int compatibility) { return compatibility == 1 || !(hz >= 1) ? 0 : hz; }
 
 // Applies it, and it is empty. `compose`: shows it now, else with the frame that is to come next.
 void Apply(Transaction* t, bool compose = true);

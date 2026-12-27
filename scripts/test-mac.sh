@@ -1011,8 +1011,23 @@ done
 [ "$(grep -c "touches kept from the page" "$log/web-layers.log")" = 3 ] || fail "web layers: touches kept from the page" web-layers
 echo "ok   web layers checks"
 # Multi-touch: a two-finger pinch (POINTER_DOWN/UP, moves with both fingers, ScaleGestureDetector).
-ANDROPKG_TEST_SCRIPT="wait 1500; pinch 540,1200,200,700; wait 500; exit" run touch \
-  "TouchTest.*pointers=2 pointerDown=1 pointerUp=1 twoFingerMoves=true zoomed=true" $(apk touch)
+ANDROPKG_TEST_SCRIPT="wait 1500; pinch 540,1200,200,700; wait 500; glide 540,2000,540,500,900; wait 500; glide 540,500,540,2000,900; wait 500; exit" \
+  run touch "TouchTest.*pointers=2 pointerDown=1 pointerUp=1 twoFingerMoves=true zoomed=true" \
+  "-Dandropkg.phone=locales=en-US zone=GMT hz=120/120" $(apk touch)
+# (The first shows how late touches come; from then on a finger's way is even.)
+grep "glide: " "$log/touch.log" | tail -1 | grep -q "frames>30=true even=true" || fail "touch: a finger that glides moves unevenly" touch
+# A display of 120 Hz (ProMotion), as apps see it and as frames come: the window, then a surface wants less;
+# low power mode and back.
+ANDROPKG_TEST_SCRIPT="wait 7500; phone hz=60/120; wait 1500; phone hz=120/120; wait 1200; exit" \
+  run refresh "\[refresh\] ready" "-Dandropkg.phone=locales=en-US zone=GMT hz=120/120" $(apk refresh)
+for want in "at first: 120 frames, display 120 mode 2 of 1=60 2=120" "window wants 60: 60 frames, display 60 mode 1 of 1=60 2=120" \
+    "window wants mode 2: 120 frames, display 120 mode 2" "window wants mode 1: 60 frames, display 60 mode 1" \
+    "window wants nothing: 120 frames" "surface wants 60: 60 frames, display 120" "a film of 24: 120 frames" \
+    "surface wants 30: 30 frames" "surface wants nothing: 120 frames" "told 5: 60 frames, display 60 mode 1" \
+    "told 6: 120 frames, display 120 mode 2"; do
+  grep -qF "$want" "$log/refresh.log" || fail "refresh: $want" refresh
+done
+echo "ok   refresh checks"
 
 # GPU memory: a window redrawn as fast as it can (no video) must not grow the Metal allocation
 # (autoreleased Metal objects on ART threads once leaked a display-sized texture per frame).
